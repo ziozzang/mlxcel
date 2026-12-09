@@ -215,3 +215,31 @@ pub async fn post_reload() -> Response {
             .into_response(),
     }
 }
+
+/// GET /v1/special/cache/disk
+pub async fn get_disk_cache_stats() -> Json<serde_json::Value> {
+    Json(serde_json::json!(super::disk_cache::global_disk_cache_stats()))
+}
+
+/// POST /v1/special/cache/disk/clear
+pub async fn post_disk_cache_clear() -> Response {
+    match super::disk_cache::global_disk_cache() {
+        Some(ctrl) => match ctrl.clear() {
+            Ok(cleared) => Json(serde_json::json!({
+                "status": "cleared",
+                "cleared_entries": cleared,
+            }))
+            .into_response(),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+        },
+        None => Json(serde_json::json!({
+            "status": "disabled",
+            "cleared_entries": 0,
+        }))
+        .into_response(),
+    }
+}

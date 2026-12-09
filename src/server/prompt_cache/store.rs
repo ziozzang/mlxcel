@@ -436,10 +436,13 @@ impl Inner {
         match oldest {
             Some(digest) => {
                 let before = self.total_bytes;
-                let removed = self.remove_entry(&digest).is_some();
+                let removed_pair = self.remove_entry(&digest);
                 let freed = before.saturating_sub(self.total_bytes);
-                if removed {
+                if let Some((bucket, entry)) = removed_pair {
                     self.evictions_lru = self.evictions_lru.saturating_add(1);
+                    if let Some(disk) = crate::special::disk_cache::global_disk_cache() {
+                        disk.spill_dense(digest, &bucket, &entry);
+                    }
                 }
                 freed
             }
@@ -509,6 +512,9 @@ impl Inner {
             Some(digest) => match self.remove_snapshot(&digest) {
                 Some((bucket, entry)) => {
                     self.snapshot_evictions_lru = self.snapshot_evictions_lru.saturating_add(1);
+                    if let Some(disk) = crate::special::disk_cache::global_disk_cache() {
+                        disk.spill_snapshot(digest, &bucket, &entry);
+                    }
                     Some(SnapshotEviction {
                         entry_bytes: entry.size_bytes,
                         tokens_len: entry.tokens.len(),
@@ -985,8 +991,12 @@ impl PromptCacheStore {
         // Speculatively account for the new bytes, then evict as needed.
         guard.total_bytes = guard.total_bytes.saturating_add(entry_bytes);
         let tokens_for_trie = entry.tokens.clone();
+        let entry_arc = Arc::new(entry);
+        let disk_spill = crate::special::disk_cache::global_disk_cache()
+            .filter(|d| d.mode() == crate::special::disk_cache::DiskCacheMode::WriteThrough)
+            .map(|d| (d, bucket.clone(), Arc::clone(&entry_arc)));
         let slot = EntrySlot {
-            entry: Arc::new(entry),
+            entry: entry_arc,
             resident_bytes: entry_bytes,
             bucket,
             sessionless: sessionless.clone(),
@@ -1006,6 +1016,10 @@ impl PromptCacheStore {
         // already beyond capacity, which is intentional — we never exceed
         // the configured budget.
         guard.enforce_caps(metrics.as_ref());
+        drop(guard);
+        if let Some((disk, spill_bucket, spill_entry)) = disk_spill {
+            disk.spill_dense(digest, &spill_bucket, &spill_entry);
+        }
         Ok(())
     }
 
@@ -1226,11 +1240,15 @@ impl PromptCacheStore {
         }
 
         guard.snapshot_bytes = guard.snapshot_bytes.saturating_add(entry_bytes);
+        let entry_arc = Arc::new(entry);
+        let disk_spill = crate::special::disk_cache::global_disk_cache()
+            .filter(|d| d.mode() == crate::special::disk_cache::DiskCacheMode::WriteThrough)
+            .map(|d| (d, bucket.clone(), Arc::clone(&entry_arc)));
         let session_key = bucket.session_key.clone();
         guard.snapshots.insert(
             digest,
             SnapshotSlot {
-                entry: Arc::new(entry),
+                entry: entry_arc,
                 bucket,
                 sessionless: sessionless.clone(),
             },
@@ -1243,6 +1261,10 @@ impl PromptCacheStore {
         let metrics = Arc::clone(&self.metrics);
         metrics.record_snapshot_insert(entry_bytes);
         guard.enforce_snapshot_caps(metrics.as_ref(), Some(&probe));
+        drop(guard);
+        if let Some((disk, spill_bucket, spill_entry)) = disk_spill {
+            disk.spill_snapshot(digest, &spill_bucket, &spill_entry);
+        }
         Ok(())
     }
 
@@ -1321,6 +1343,9 @@ impl PromptCacheStore {
                 Some(t) => t,
                 None => {
                     drop(guard);
+                    if let Some(hit) = self.try_l2_dense_lookup(key, tokens, min_len) {
+                        return Some(hit);
+                    }
                     return self.finalize_miss();
                 }
             };
@@ -1425,6 +1450,26 @@ impl PromptCacheStore {
                 None => (None, 0),
             }
         };
+
+        if entry.is_none() {
+            let min_len = self
+                .inner
+                .read()
+                .map(|g| g.config.min_prefix_tokens)
+                .unwrap_or(1);
+            if let Some((restored, l2_matched)) =
+                crate::special::disk_cache::global_disk_cache()
+                    .and_then(|d| d.load_matching_dense(key, tokens, min_len))
+            {
+                {
+                    let mut guard = self.inner.write().expect("prompt cache inner lock");
+                    guard.hits = guard.hits.saturating_add(1);
+                }
+                let metrics = Arc::clone(&self.metrics);
+                metrics.record_lookup(true, l2_matched);
+                return Some((Arc::new(restored), l2_matched));
+            }
+        }
 
         let metrics = Arc::clone(&self.metrics);
         match &entry {
@@ -1744,6 +1789,61 @@ impl PromptCacheStore {
             }
         };
 
+        if entry.is_none()
+            && let Some(disk) = crate::special::disk_cache::global_disk_cache()
+        {
+            let min_len = self
+                .inner
+                .read()
+                .map(|g| g.config.min_prefix_tokens)
+                .unwrap_or(1);
+            if let Some((restored, l2_matched)) = disk.load_matching_snapshot(key, tokens, min_len) {
+                let entry_arc = Arc::new(restored);
+                let l2_key = PromptCacheKey {
+                    model_id: key.model_id,
+                    lora_id: key.lora_id,
+                    template_sig: key.template_sig,
+                    session_key: key.session_key,
+                    mm_digest: key.mm_digest,
+                    rope_regime: key.rope_regime,
+                    tokens: &entry_arc.tokens,
+                    prefix_len: entry_arc.tokens.len(),
+                };
+                let l2_digest = l2_key.digest();
+                let l2_bucket = BucketKey::from_key(&l2_key);
+                let l2_bytes = entry_arc.size_bytes;
+                {
+                    let mut guard = self.inner.write().expect("prompt cache inner lock");
+                    if count {
+                        guard.snapshot_hits = guard.snapshot_hits.saturating_add(1);
+                    }
+                    if l2_bytes <= guard.config.snapshot_capacity_bytes
+                        && !guard.snapshots.contains_key(&l2_digest)
+                    {
+                        guard.snapshot_bytes = guard.snapshot_bytes.saturating_add(l2_bytes);
+                        guard.snapshots.insert(
+                            l2_digest,
+                            SnapshotSlot {
+                                entry: Arc::clone(&entry_arc),
+                                bucket: l2_bucket,
+                                sessionless: sessionless.clone(),
+                            },
+                        );
+                        let metrics = Arc::clone(&self.metrics);
+                        guard.enforce_snapshot_caps(metrics.as_ref(), None);
+                    }
+                }
+                if count {
+                    let metrics = Arc::clone(&self.metrics);
+                    metrics.record_snapshot_lookup(true, l2_matched);
+                }
+                return SnapshotLookupOutcome::Hit {
+                    entry: entry_arc,
+                    matched_len: l2_matched,
+                };
+            }
+        }
+
         if count {
             let metrics = Arc::clone(&self.metrics);
             match &entry {
@@ -1758,6 +1858,24 @@ impl PromptCacheStore {
                 None => SnapshotLookupOutcome::NoCandidate,
             },
         }
+    }
+
+    fn try_l2_dense_lookup(
+        &self,
+        key: &PromptCacheKey<'_>,
+        tokens: &[i32],
+        min_len: usize,
+    ) -> Option<(Arc<CacheEntry>, usize)> {
+        let disk = crate::special::disk_cache::global_disk_cache()?;
+        let (restored, matched_len) = disk.load_matching_dense(key, tokens, min_len)?;
+        {
+            let mut guard = self.inner.write().expect("prompt cache inner lock");
+            guard.lookups = guard.lookups.saturating_add(1);
+            guard.hits = guard.hits.saturating_add(1);
+        }
+        let metrics = Arc::clone(&self.metrics);
+        metrics.record_lookup(true, matched_len);
+        Some((Arc::new(restored), matched_len))
     }
 
     /// Account a lookup miss and return `None`. Factored out so the

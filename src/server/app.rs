@@ -615,6 +615,16 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         Method::GET,
         get(crate::special::finetune::get_finetune_job),
     ));
+    inventory.push(reg(
+        "/v1/special/cache/disk",
+        Method::GET,
+        get(crate::special::routes::get_disk_cache_stats),
+    ));
+    inventory.push(reg(
+        "/v1/special/cache/disk/clear",
+        Method::POST,
+        post(crate::special::routes::post_disk_cache_clear),
+    ));
 
     // Health check
     inventory.push(reg("/health", Method::GET, get(routes::health_check)));
