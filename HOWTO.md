@@ -1,6 +1,6 @@
 # `mlxcel` Special Dynamic Platform — HOWTO 가이드
 
-이 문서는 `special/qwen4-dynamic-platform` 브랜치에 추가된 **20개 독립 피처 커밋**의 빌드, 서버 기동, 설정, 실시간 API, 인서버 학습(N-gram PLE & Heretic), 동적 Looped Layer, 파라미터 ID 주소 체계·직결 패치, 3모드 범용 뉴런 검색기(`contrast`/`auto`/`xray`), 화이트박스 어댑터 역할 부검(`/scan/explain`), 실시간 액티베이션 감지기(나락·PII·19금), L2 디스크 캐시 오프로딩 사용법을 한눈에 정리한 실전 매뉴얼입니다.
+이 문서는 `special/qwen4-dynamic-platform` 브랜치에 추가된 **21개 독립 피처 커밋**의 빌드, 서버 기동, 설정, 실시간 API, 인서버 학습(N-gram PLE & Heretic), 동적 Looped Layer 및 자동 루프 최적화(`/scan/loop_optimize`), 파라미터 ID 주소 체계·직결 패치, 3모드 범용 뉴런 검색기(`contrast`/`auto`/`xray`), 화이트박스 어댑터 역할 부검(`/scan/explain`), 실시간 액티베이션 감지기(나락·PII·19금), L2 디스크 캐시 오프로딩 사용법을 한눈에 정리한 실전 매뉴얼입니다.
 
 > **핵심 설계 원칙**
 > - **단일 모델 VRAM · 재시작 0회**: 하나의 베이스 모델 위에서 수십 개의 가상 모델명(어댑터 밍글링·디코딩 정책·동적 레이어 루프)을 실시간으로 생성·수정·서빙합니다.
@@ -10,7 +10,7 @@
 ---
 
 ## 목차
-1. [커밋 맵 (20개 독립 피처)](#1-커밋-맵-20개-독립-피처)
+1. [커밋 맵 (21개 독립 피처)](#1-커밋-맵-21개-독립-피처)
 2. [빌드 및 서버 기동 (`xcrun metal` 자동 폴백 포함)](#2-빌드-및-서버-기동)
 3. [동적 프로파일 · 디코딩 정책 · 어댑터 밍글링](#3-동적-프로파일--디코딩-정책--어댑터-밍글링)
 4. [실시간 관리 REST API 레퍼런스](#4-실시간-관리-rest-api-레퍼런스)
@@ -25,7 +25,7 @@
 
 ---
 
-## 1. 커밋 맵 (20개 독립 피처)
+## 1. 커밋 맵 (21개 독립 피처)
 
 | # | 커밋 | 기능 요약 |
 |---|---|---|
@@ -49,6 +49,7 @@
 | 18 | `327559d` | 정규 파라미터 ID 주소 체계(`51.mlp#679`, `mlxcel://...`), 외과적 `param_patches`(`zero`/`scale`/`add`/`clamp`), 파일 없는 인라인 `monitors[].params` |
 | 19 | `bb28af3` | 범용 3모드 파라미터 검색기(`/v1/special/scan`: `contrast`/`auto`/`xray`), 직교화, Differential Causal Logit Lens, `/inspect` 현미경, `/baseline` |
 | 20 | `a2c1575` | 화이트박스 어댑터 역할 부검 API (`/v1/special/scan/explain`: 아틀라스 코사인 분해 + R² 설명률 + 인과 검증 + 자동 가지치기) |
+| 21 | `799c0c8` | `Qwen3.5`(+VLM) 동적 `layer_loops` 지원 및 태스크/프롬프트별 자동 루프 최적화기 (`/v1/special/scan/loop_optimize`) |
 
 ---
 
@@ -212,6 +213,7 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
 | `GET /v1/special/scan` / `GET /v1/special/scan/{job_id}` | 스캔 잡 목록 및 상세 Parameter ID 리포트 조회 |
 | `POST /v1/special/scan/inspect` | 단일 파라미터 ID 인과 현미경 (`+steer` / `zero` 토큰 변화·KL·샘플 비교) |
 | `POST /v1/special/scan/explain` | 화이트박스 어댑터 역할 부검 (아틀라스 기반 사이트별 역할 라벨링 · R² · 자동 가지치기 추천) |
+| `POST /v1/special/scan/loop_optimize` | 태스크/프롬프트별 자동 루프 최적화 (`layer_profile` · 파레토 후보 · `per_prompt_best` · 원클릭 핫마운트) |
 | `GET /v1/special/scan/baseline` / `POST` | X-Ray 역추적용 정상 분포 베이스라인 조회 및 (재)보정 |
 
 ### 실시간 프로파일 밍글링 / 핫스왑 예시
@@ -808,6 +810,19 @@ curl -X POST http://127.0.0.1:8000/v1/special/scan/explain \
     "verify_causal": true,
     "causal_top_n": 6
   }'
+
+# 6) 태스크/프롬프트별 자동 루프 최적화 (`/v1/special/scan/loop_optimize`, 커밋 799c0c8)
+# 전 레이어 루프 적합도(`continuity` + `reasoning_snr` + `update_ratio`)를 스캔하고,
+# 실제 루프 파레토 후보(`reasoning_logp_lift`, `entropy_drop`, `retain_kl`)와 프롬프트별 최적 블록(`per_prompt_best`)을 찾아 즉시 핫마운트합니다.
+curl -X POST http://127.0.0.1:8000/v1/special/scan/loop_optimize \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "block_widths": [4, 6, 8],
+    "repeats": [2],
+    "top_candidates": 8,
+    "max_retain_kl": 1.0,
+    "mount_as_model": "model-loop-optimized"
+  }'
 ```
 응답의 `ready_configs` (`monitor`, `kill_patch`, `steer_patch`)를 그대로 `POST /v1/special/profiles`에 붙여넣어 즉시 적용할 수 있습니다.
 
@@ -820,7 +835,7 @@ curl -X POST http://127.0.0.1:8000/v1/special/scan/explain \
 | **디코딩 정책 (`dual_temp`, `script_mask`, `default_reasoning_effort`)** | **모든 모델 100% 범용** |
 | **L2 NVMe 디스크 프롬프트 캐시 (`MLXCEL_DISK_CACHE_DIR`)** | **모든 모델 100% 범용** (Dense KV + Hybrid/SSM 스냅샷) |
 | **Rank-2 / Heretic · `ParamId` (`param_patches`) · 3모드 `/v1/special/scan` · 실시간 `monitors`** | `Qwen4Exp`(+VLM), `Llama3`, `Llama4`, `Qwen3`, `Qwen3Moe`, `Qwen3.5`, `Gemma3`(+VLM), `Gemma4`, 정적 Looped 3종(`Nanbeige`, `Inkling2`, `IQuestLoopCoder`) |
-| **동적 Looped Layer (`layer_loops`)** | `Qwen4Exp`(+VLM), `Llama3`, `Qwen3`, `Qwen3Moe`, `Gemma3`(+VLM) |
+| **동적 Looped Layer (`layer_loops`) & 자동 루프 최적화 (`/scan/loop_optimize`)** | `Qwen4Exp`(+VLM), `Qwen3.5`(+VLM), `Llama3`, `Qwen3`, `Qwen3Moe`, `Gemma3`(+VLM) |
 | **N-gram PLE 오버레이 & 인서버 PLE 학습/언러닝/삭제** | `Qwen4Exp` (+VLM) 전용 (N-gram PLE 테이블 내장 아키텍처) |
 | **Persona Cartridge (0-토큰 OOS 게이트 + L16..L32 CAA)** | `Qwen4Exp` (+VLM) |
 
