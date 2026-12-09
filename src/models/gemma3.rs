@@ -1242,11 +1242,17 @@ impl Gemma3Model {
         let n = self.layers.len();
         let active_schedule = crate::special::active_layer_schedule(n)
             .filter(|s| caches.len() == s.len());
+        let is_looped = active_schedule.is_some();
         let visits: Vec<usize> = match active_schedule {
             Some(s) => s,
             None => (0..n).collect(),
         };
         let total_visits = visits.len();
+        let mut mhc_state = if is_looped {
+            crate::special::pseudo_mhc::PseudoMhcState::from_active(n)
+        } else {
+            None
+        };
         if let Some(ext_mask) = external_mask {
             let sliding_ext_mask = if self.sliding_window_pattern > 1 {
                 external_mask_with_window_band(ext_mask, self.sliding_window)
@@ -1264,6 +1270,9 @@ impl Gemma3Model {
                     sliding_ext_mask.as_deref().unwrap_or(ext_mask)
                 };
                 h = self.layers[phys_idx].forward(&h, caches[visit_idx].as_interface(), Some(mask));
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
                 pipeline_hint(&h, visit_idx, total_visits);
             }
         } else if seq_len == 1 {
@@ -1271,6 +1280,9 @@ impl Gemma3Model {
                 let _layer_guard =
                     crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n);
                 h = self.layers[phys_idx].forward(&h, caches[visit_idx].as_interface(), None);
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
                 pipeline_hint(&h, visit_idx, total_visits);
             }
         } else {
@@ -1359,6 +1371,7 @@ impl Gemma3Model {
             && batch_caches.iter_mut().all(|c| c.as_mut().len() == schedule.len())
         {
             let total = schedule.len();
+            let mut mhc_state = crate::special::pseudo_mhc::PseudoMhcState::from_active(n);
             for (visit_idx, &phys_idx) in schedule.iter().enumerate() {
                 let _layer_guard =
                     crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n);
@@ -1367,6 +1380,9 @@ impl Gemma3Model {
                     .map(|caches| &mut caches.as_mut()[visit_idx])
                     .collect();
                 h = self.layers[phys_idx].forward_batched_decode(&h, &mut layer_caches);
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
                 pipeline_hint(&h, visit_idx, total);
             }
         } else {

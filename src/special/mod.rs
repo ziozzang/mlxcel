@@ -18,6 +18,7 @@ pub mod param_id;
 pub mod persona_cartridge;
 pub mod ple_overlay;
 pub mod ple_trainer;
+pub mod pseudo_mhc;
 pub mod rank2_adapter;
 pub mod registry;
 pub mod routes;
@@ -86,6 +87,23 @@ impl Drop for LayerLoopsOverrideGuard {
 pub fn enter_layer_loops_override(loops: Option<Arc<Vec<LayerLoopSpec>>>) -> LayerLoopsOverrideGuard {
     let prev = LAYER_LOOPS_OVERRIDE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), loops));
     LayerLoopsOverrideGuard { prev }
+}
+
+/// Return the active thread's declarative `LayerLoopSpec` list, if any.
+pub fn active_layer_loop_specs() -> Option<Arc<Vec<LayerLoopSpec>>> {
+    let overridden = LAYER_LOOPS_OVERRIDE.with(|slot| slot.borrow().clone());
+    if overridden.is_some() {
+        return overridden;
+    }
+    ACTIVE_PROFILE.with(|slot| {
+        let borrow = slot.borrow();
+        let prof = borrow.as_ref()?;
+        if prof.has_layer_loops() {
+            Some(Arc::clone(&prof.layer_loops))
+        } else {
+            None
+        }
+    })
 }
 
 /// Resolve the active dynamic virtual layer schedule for a model with `physical_layers`

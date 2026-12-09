@@ -1052,10 +1052,14 @@ impl Qwen3MoeModel {
         if let Some(schedule) = crate::special::active_layer_schedule(n)
             && caches.len() == schedule.len()
         {
+            let mut mhc_state = crate::special::pseudo_mhc::PseudoMhcState::from_active(n);
             for (visit_idx, &phys_idx) in schedule.iter().enumerate() {
                 let _layer_guard =
                     crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n);
                 h = self.layers[phys_idx].forward(&h, &mut caches[visit_idx], mask);
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
             }
         } else {
             for (i, layer) in self.layers.iter().enumerate() {

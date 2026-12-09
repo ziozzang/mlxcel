@@ -1729,6 +1729,7 @@ impl Qwen35Model {
             && caches.len() == schedule.len()
         {
             let phys_total = self.layers.len();
+            let mut mhc_state = crate::special::pseudo_mhc::PseudoMhcState::from_active(phys_total);
             for (visit_idx, (&phys_idx, cache)) in
                 schedule.iter().zip(caches.iter_mut()).enumerate()
             {
@@ -1744,6 +1745,9 @@ impl Qwen35Model {
                     fa_mask.as_deref()
                 };
                 h = layer.forward(&h, mask, cache, position_ids);
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
             }
         } else {
             for (layer_idx, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
@@ -3779,6 +3783,7 @@ impl Qwen35Model {
             && caches.len() == schedule.len()
         {
             let phys_total = self.layers.len();
+            let mut mhc_state = crate::special::pseudo_mhc::PseudoMhcState::from_active(phys_total);
             for (visit_idx, (&phys_idx, cache)) in
                 schedule.iter().zip(caches.iter_mut()).enumerate()
             {
@@ -3794,6 +3799,9 @@ impl Qwen35Model {
                     fa_mask.as_deref()
                 };
                 h = layer.forward(&h, mask, cache, position_ids);
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
             }
         } else {
             for (layer_idx, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {

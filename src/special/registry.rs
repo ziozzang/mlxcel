@@ -89,17 +89,49 @@ fn default_loop_repeats() -> usize {
     2
 }
 
-/// Dynamic layer-looping block (Repeat-Yourself / Test-Time Compute Layer Looping).
+/// Dynamic layer-looping block (Repeat-Yourself / Test-Time Compute Layer Looping)
+/// with optional **Pseudo-mHC** (Manifold-Constrained Hyper-Connections) doubly-stochastic
+/// stream mixing (`mhc_beta` in `(0.0, 1.0)`).
 ///
 /// Re-executes physical decoder layers `start..end` (`end` exclusive, clamped to the
 /// loaded model's depth) `repeats` times in sequence (`repeats >= 2` expands virtual
 /// depth; `repeats <= 1` or `start >= end` is a no-op).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerLoopSpec {
     pub start: usize,
     pub end: usize,
     #[serde(default = "default_loop_repeats")]
     pub repeats: usize,
+    /// Optional Pseudo-mHC Birkhoff doubly-stochastic mixing coefficient `beta ∈ (0, 1)`.
+    /// When omitted (or `>= 1.0`), uses standard full overwrite looping (`beta = 1.0`).
+    #[serde(default)]
+    pub mhc_beta: Option<f32>,
+    /// Optional Pseudo-mHC topology: `"birkhoff"` (default: 2x2 doubly-stochastic exchange)
+    /// or `"anchor"` (fixed Pass-1 anchor interpolation).
+    #[serde(default)]
+    pub mhc_mode: Option<String>,
+}
+
+impl PartialEq for LayerLoopSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.start == other.start
+            && self.end == other.end
+            && self.repeats == other.repeats
+            && self.mhc_beta.map(f32::to_bits) == other.mhc_beta.map(f32::to_bits)
+            && self.mhc_mode == other.mhc_mode
+    }
+}
+
+impl Eq for LayerLoopSpec {}
+
+impl Hash for LayerLoopSpec {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.start.hash(state);
+        self.end.hash(state);
+        self.repeats.hash(state);
+        self.mhc_beta.map(f32::to_bits).hash(state);
+        self.mhc_mode.hash(state);
+    }
 }
 
 /// Expand declarative `layer_loops` into a flat physical-layer visit schedule for a

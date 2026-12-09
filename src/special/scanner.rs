@@ -357,6 +357,13 @@ pub struct LoopOptimizeRequest {
     /// Candidate repeat counts (default `[2]`, e.g. `[2, 3]`).
     #[serde(default = "default_loop_repeats_vec")]
     pub repeats: Vec<usize>,
+    /// Optional Pseudo-mHC Birkhoff mixing coefficients `beta ∈ (0, 1]` to jointly sweep
+    /// alongside each loop block (e.g. `[0.25, 0.5, 1.0]`). Empty = standard `beta = 1.0`.
+    #[serde(default)]
+    pub mhc_betas: Vec<f32>,
+    /// Optional Pseudo-mHC topology (`"birkhoff"` or `"anchor"`).
+    #[serde(default)]
+    pub mhc_mode: Option<String>,
     /// Maximum Stage-1 screened candidate schedules to evaluate causally in Stage 2 (default `10`).
     #[serde(default = "default_loop_top_candidates")]
     pub top_candidates: usize,
@@ -391,6 +398,10 @@ pub struct LoopCandidateResult {
     pub start: usize,
     pub end: usize,
     pub repeats: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mhc_beta: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mhc_mode: Option<String>,
     pub extra_layers: usize,
     /// Return-jump continuity `cos(h_{start-1}, h_{end-1})`.
     pub return_continuity: f32,
@@ -3550,61 +3561,85 @@ fn execute_loop_optimize(
         base_simple_logps.push(log_softmax_f32(&forward_last_logits_f32(model, s_toks)?));
     }
 
-    let mut results: Vec<LoopCandidateResult> = Vec::with_capacity(selected.len());
+    let beta_grid: Vec<Option<f32>> = if req.mhc_betas.is_empty() {
+        vec![None]
+    } else {
+        let mut g: Vec<Option<f32>> = req
+            .mhc_betas
+            .iter()
+            .copied()
+            .filter(|b| b.is_finite() && *b > 0.0)
+            .map(|b| if b >= 1.0 - 1e-6 { None } else { Some(b) })
+            .collect();
+        if g.is_empty() {
+            g.push(None);
+        }
+        g
+    };
+
+    let mut results: Vec<LoopCandidateResult> = Vec::with_capacity(selected.len() * beta_grid.len());
     for (s, e, r, ret_cont, mean_snr) in selected {
-        let spec = super::registry::LayerLoopSpec {
-            start: s,
-            end: e,
-            repeats: r,
-        };
-        let _loop_guard = super::enter_layer_loops_override(Some(std::sync::Arc::new(vec![spec])));
+        for &beta_opt in &beta_grid {
+            let mhc_mode = beta_opt.and_then(|_| req.mhc_mode.clone());
+            let spec = super::registry::LayerLoopSpec {
+                start: s,
+                end: e,
+                repeats: r,
+                mhc_beta: beta_opt,
+                mhc_mode: mhc_mode.clone(),
+            };
+            let _loop_guard =
+                super::enter_layer_loops_override(Some(std::sync::Arc::new(vec![spec])));
 
-        let mut per_prompt_lifts = Vec::with_capacity(encoded_pairs.len());
-        let mut lp_sum = 0.0f32;
-        let mut ent_sum = 0.0f32;
-        for (idx, (p_toks, a_toks)) in encoded_pairs.iter().enumerate() {
-            let (lp, ent) = eval_teacher_forced_answer_logp(model, p_toks, a_toks)?;
-            lp_sum += lp;
-            ent_sum += ent;
-            per_prompt_lifts.push(((lp - base_pair_lps[idx]) * 10000.0).round() / 10000.0);
+            let mut per_prompt_lifts = Vec::with_capacity(encoded_pairs.len());
+            let mut lp_sum = 0.0f32;
+            let mut ent_sum = 0.0f32;
+            for (idx, (p_toks, a_toks)) in encoded_pairs.iter().enumerate() {
+                let (lp, ent) = eval_teacher_forced_answer_logp(model, p_toks, a_toks)?;
+                lp_sum += lp;
+                ent_sum += ent;
+                per_prompt_lifts.push(((lp - base_pair_lps[idx]) * 10000.0).round() / 10000.0);
+            }
+            let looped_lp = lp_sum / encoded_pairs.len().max(1) as f32;
+            let looped_ent = ent_sum / encoded_pairs.len().max(1) as f32;
+            let reasoning_logp_lift = looped_lp - baseline_reasoning_logp;
+            let entropy_drop = baseline_entropy - looped_ent;
+
+            let mut kl_sum = 0.0f32;
+            for (idx, s_toks) in encoded_simple.iter().enumerate() {
+                let pert_lp = log_softmax_f32(&forward_last_logits_f32(model, s_toks)?);
+                let (kl, _, _) = compute_kl_and_token_deltas(
+                    &base_simple_logps[idx],
+                    &pert_lp,
+                    tokenizer,
+                    0,
+                    0,
+                );
+                kl_sum += kl;
+            }
+            let retain_kl = kl_sum / encoded_simple.len().max(1) as f32;
+            let extra_layers = (e - s) * (r - 1);
+            let passed_kl_guard = retain_kl <= req.max_retain_kl;
+            let efficiency_score =
+                (reasoning_logp_lift / extra_layers.max(1) as f32) - 0.10 * retain_kl.max(0.0);
+
+            results.push(LoopCandidateResult {
+                start: s,
+                end: e,
+                repeats: r,
+                mhc_beta: beta_opt,
+                mhc_mode,
+                extra_layers,
+                return_continuity: (ret_cont * 1000.0).round() / 1000.0,
+                mean_reasoning_snr: (mean_snr * 1000.0).round() / 1000.0,
+                reasoning_logp_lift: (reasoning_logp_lift * 10000.0).round() / 10000.0,
+                retain_kl: (retain_kl * 10000.0).round() / 10000.0,
+                entropy_drop: (entropy_drop * 10000.0).round() / 10000.0,
+                efficiency_score: (efficiency_score * 10000.0).round() / 10000.0,
+                passed_kl_guard,
+                per_prompt_lifts,
+            });
         }
-        let looped_lp = lp_sum / encoded_pairs.len().max(1) as f32;
-        let looped_ent = ent_sum / encoded_pairs.len().max(1) as f32;
-        let reasoning_logp_lift = looped_lp - baseline_reasoning_logp;
-        let entropy_drop = baseline_entropy - looped_ent;
-
-        let mut kl_sum = 0.0f32;
-        for (idx, s_toks) in encoded_simple.iter().enumerate() {
-            let pert_lp = log_softmax_f32(&forward_last_logits_f32(model, s_toks)?);
-            let (kl, _, _) = compute_kl_and_token_deltas(
-                &base_simple_logps[idx],
-                &pert_lp,
-                tokenizer,
-                0,
-                0,
-            );
-            kl_sum += kl;
-        }
-        let retain_kl = kl_sum / encoded_simple.len().max(1) as f32;
-        let extra_layers = (e - s) * (r - 1);
-        let passed_kl_guard = retain_kl <= req.max_retain_kl;
-        let efficiency_score =
-            (reasoning_logp_lift / extra_layers.max(1) as f32) - 0.10 * retain_kl.max(0.0);
-
-        results.push(LoopCandidateResult {
-            start: s,
-            end: e,
-            repeats: r,
-            extra_layers,
-            return_continuity: (ret_cont * 1000.0).round() / 1000.0,
-            mean_reasoning_snr: (mean_snr * 1000.0).round() / 1000.0,
-            reasoning_logp_lift: (reasoning_logp_lift * 10000.0).round() / 10000.0,
-            retain_kl: (retain_kl * 10000.0).round() / 10000.0,
-            entropy_drop: (entropy_drop * 10000.0).round() / 10000.0,
-            efficiency_score: (efficiency_score * 10000.0).round() / 10000.0,
-            passed_kl_guard,
-            per_prompt_lifts,
-        });
     }
 
     // Sort candidates: KL-guard passing first, then efficiency_score descending
@@ -3650,13 +3685,18 @@ fn execute_loop_optimize(
                 start: c.start,
                 end: c.end,
                 repeats: c.repeats,
+                mhc_beta: c.mhc_beta,
+                mhc_mode: c.mhc_mode.clone(),
             }]
         })
         .unwrap_or_default();
 
     let recommended_zone = best_candidate
         .as_ref()
-        .map(|c| format!("L{}..L{} (repeats={})", c.start, c.end, c.repeats))
+        .map(|c| match c.mhc_beta {
+            Some(b) => format!("L{}..L{} (repeats={}, mhc_beta={:.2})", c.start, c.end, c.repeats, b),
+            None => format!("L{}..L{} (repeats={})", c.start, c.end, c.repeats),
+        })
         .unwrap_or_else(|| "none".to_string());
 
     // Optional instant hot-mount as virtual model!

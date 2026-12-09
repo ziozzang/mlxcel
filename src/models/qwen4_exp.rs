@@ -910,6 +910,7 @@ impl Qwen4ExpModel {
             && caches.len() == schedule.len()
         {
             let phys_total = self.layers.len();
+            let mut mhc_state = crate::special::pseudo_mhc::PseudoMhcState::from_active(phys_total);
             for (visit_idx, (&phys_idx, cache)) in
                 schedule.iter().zip(caches.iter_mut()).enumerate()
             {
@@ -928,6 +929,9 @@ impl Qwen4ExpModel {
                         capture.as_deref_mut(),
                     )
                 });
+                if let Some(ref mut mhc) = mhc_state {
+                    hidden = mhc.after_visit(visit_idx, hidden);
+                }
                 if let Some(taps) = taps.as_deref_mut() {
                     taps.record(self, visit_idx, &hidden);
                 }
