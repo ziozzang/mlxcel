@@ -29,6 +29,94 @@ pub enum FinetuneStatus {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LrSchedule {
+    /// Linear warmup + plateau (55%) + cosine decay to `lr_min` (default).
+    #[default]
+    WarmupCosine,
+    /// Linear warmup then constant `lr`.
+    Constant,
+    /// Linear warmup then linear decay to `lr_min`.
+    Linear,
+}
+
+/// Stopping & optimization criteria for live micro-module fine-tuning.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TrainingCriteria {
+    /// Stop once epoch-average loss reaches `<= target_loss` (alias: `early_stop_loss`).
+    #[serde(default, alias = "early_stop_loss")]
+    pub target_loss: Option<f32>,
+    /// Optional relative loss-reduction target (e.g. `0.05` = stop once `epoch_avg_loss / initial_loss <= 0.05`).
+    #[serde(default)]
+    pub target_loss_ratio: Option<f32>,
+    /// Plateau early-stopping threshold: minimum improvement required to reset `patience`.
+    #[serde(default)]
+    pub loss_delta_threshold: Option<f32>,
+    /// Number of consecutive evaluations without `>= loss_delta_threshold` improvement before stopping (default 3).
+    #[serde(default)]
+    pub patience: Option<usize>,
+    /// Minimum optimizer steps before any early-stopping criterion can trigger (default 1).
+    #[serde(default)]
+    pub min_steps: Option<usize>,
+    /// Maximum optimizer steps (overrides top-level `steps` when set).
+    #[serde(default)]
+    pub max_steps: Option<usize>,
+    /// Gradient L2 norm clipping threshold (default 5.0).
+    #[serde(default)]
+    pub grad_clip_norm: Option<f32>,
+}
+
+/// Mini-batch gradient accumulation and learning-rate schedule controls.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct BatchConfig {
+    /// Micro-steps (facts) accumulated before each AdamW optimizer update (alias: `batch_size`).
+    /// Each scheduler idle tick still executes 1 forward+backward micro-step so foreground
+    /// inference keeps low latency while gradients are averaged across `grad_accum_steps` facts.
+    #[serde(default, alias = "batch_size")]
+    pub grad_accum_steps: Option<usize>,
+    /// Learning-rate schedule (`warmup_cosine`, `constant`, `linear`).
+    #[serde(default)]
+    pub lr_schedule: Option<LrSchedule>,
+    /// Minimum learning-rate floor for decay schedules (default `0.2 * lr`).
+    #[serde(default)]
+    pub lr_min: Option<f32>,
+    /// Warmup optimizer steps (default `min(5, max_steps)`).
+    #[serde(default)]
+    pub warmup_steps: Option<usize>,
+    /// Deterministically shuffle fact order at each epoch boundary (default `false`).
+    #[serde(default)]
+    pub shuffle: Option<bool>,
+}
+
+/// Live training telemetry exposed on `GET /v1/special/finetune/{job_id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FinetuneProgress {
+    pub optimizer_step: usize,
+    pub max_steps: usize,
+    pub micro_step: usize,
+    pub grad_accum_steps: usize,
+    pub epoch: usize,
+    pub current_loss: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_avg_loss: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub epoch_avg_loss: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_loss: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_loss: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss_ratio: Option<f32>,
+    pub gnorm: f32,
+    pub delta_rms: f32,
+    pub lr: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_loss: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FinetuneRequest {
     pub module_type: AdapterKind,
@@ -57,6 +145,12 @@ pub struct FinetuneRequest {
     pub steps: usize,
     #[serde(default = "default_lr")]
     pub lr: f32,
+    /// Optional stopping/loss criteria (`target_loss`, `target_loss_ratio`, `loss_delta_threshold`, `patience`, `min_steps`, `max_steps`).
+    #[serde(default)]
+    pub criteria: Option<TrainingCriteria>,
+    /// Optional mini-batch gradient accumulation and LR schedule configuration.
+    #[serde(default)]
+    pub batch: Option<BatchConfig>,
     /// Optional base artifact path (e.g. for selective unlearning or incremental adapter delta).
     #[serde(default)]
     pub base_artifact: Option<String>,
@@ -93,6 +187,8 @@ pub struct FinetuneJob {
     pub elapsed_ms: Option<u64>,
     pub artifact_path: Option<String>,
     pub registry_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<FinetuneProgress>,
     pub metrics: Option<serde_json::Value>,
     pub error: Option<String>,
 }
@@ -183,6 +279,7 @@ pub async fn post_finetune(Json(req): Json<FinetuneRequest>) -> Response {
         elapsed_ms: None,
         artifact_path: None,
         registry_revision: None,
+        progress: None,
         metrics: None,
         error: None,
     };
@@ -255,6 +352,8 @@ fn run_finetune_job(job_id: String, req: FinetuneRequest) {
             "metrics_path": metrics_path.to_string_lossy(),
             "steps": req.steps,
             "lr": req.lr,
+            "criteria": req.criteria,
+            "batch": req.batch,
             "alpha": req.alpha,
             "gamma": req.gamma,
             "base_artifact": req.base_artifact,
@@ -357,6 +456,14 @@ fn run_finetune_job(job_id: String, req: FinetuneRequest) {
             });
         }
     }
+}
+
+/// Update live progress telemetry for an in-flight native training job.
+pub fn update_native_progress(job_id: &str, progress: FinetuneProgress, elapsed_ms: u64) {
+    update_job(job_id, |j| {
+        j.elapsed_ms = Some(elapsed_ms);
+        j.progress = Some(progress);
+    });
 }
 
 /// Finalize a native in-server training job (register adapter, auto hot-mount

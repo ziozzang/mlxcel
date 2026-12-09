@@ -33,7 +33,7 @@ use crate::LoadedModel;
 use crate::models::qwen4_exp::Qwen4ExpModel;
 use crate::tokenizer::MlxcelTokenizer;
 
-use super::finetune::FinetuneRequest;
+use super::finetune::{FinetuneProgress, FinetuneRequest, LrSchedule};
 
 thread_local! {
     static AUTOGRAD_ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -153,15 +153,173 @@ struct PreparedExample {
     answer_start: usize,
 }
 
+/// Resolved stopping criteria and mini-batch / LR schedule configuration.
+#[derive(Debug, Clone)]
+struct ResolvedTrainConfig {
+    no_think: bool,
+    raw_mode: bool,
+    l2_reg: f32,
+    target_loss: Option<f32>,
+    target_loss_ratio: Option<f32>,
+    loss_delta_threshold: Option<f32>,
+    patience: usize,
+    min_steps: usize,
+    max_steps: usize,
+    grad_clip_norm: f32,
+    grad_accum_steps: usize,
+    lr_schedule: LrSchedule,
+    lr_max: f64,
+    lr_min: f64,
+    warmup_steps: usize,
+    shuffle: bool,
+}
+
+impl ResolvedTrainConfig {
+    fn from_request(req: &FinetuneRequest) -> Self {
+        let td = &req.training_data;
+        let crit = req.criteria.as_ref();
+        let batch = req.batch.as_ref();
+
+        let td_f32 = |key: &str| td.get(key).and_then(|v| v.as_f64()).map(|v| v as f32);
+        let td_usize = |key: &str| td.get(key).and_then(|v| v.as_u64()).map(|v| v as usize);
+
+        let no_think = td.get("no_think").and_then(|v| v.as_bool()).unwrap_or(true);
+        let raw_mode = td.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
+        let l2_reg = td_f32("l2_reg").unwrap_or(1e-4).max(0.0);
+
+        let target_loss_ratio = crit
+            .and_then(|c| c.target_loss_ratio)
+            .or_else(|| td_f32("target_loss_ratio"))
+            .filter(|v| v.is_finite() && *v > 0.0);
+
+        let loss_delta_threshold = crit
+            .and_then(|c| c.loss_delta_threshold)
+            .or_else(|| td_f32("loss_delta_threshold"))
+            .filter(|v| v.is_finite() && *v > 0.0);
+
+        // Preserve default target_loss=0.05 only if no explicit target_loss/ratio/plateau was provided.
+        let explicit_target_loss = crit
+            .and_then(|c| c.target_loss)
+            .or_else(|| td_f32("target_loss"))
+            .or_else(|| td_f32("early_stop_loss"));
+        let target_loss = match explicit_target_loss {
+            Some(v) if v.is_finite() && v > 0.0 => Some(v),
+            Some(_) => None, // explicit 0 / negative disables absolute loss early-stop
+            None if target_loss_ratio.is_some() || loss_delta_threshold.is_some() => None,
+            None => Some(0.05),
+        };
+
+        let patience = crit
+            .and_then(|c| c.patience)
+            .or_else(|| td_usize("patience"))
+            .unwrap_or(3)
+            .max(1);
+
+        let max_steps = crit
+            .and_then(|c| c.max_steps)
+            .or_else(|| td_usize("max_steps"))
+            .unwrap_or(req.steps)
+            .max(1);
+
+        let min_steps = crit
+            .and_then(|c| c.min_steps)
+            .or_else(|| td_usize("min_steps"))
+            .unwrap_or(1)
+            .clamp(1, max_steps);
+
+        let grad_clip_norm = crit
+            .and_then(|c| c.grad_clip_norm)
+            .or_else(|| td_f32("grad_clip_norm"))
+            .unwrap_or(5.0)
+            .max(1e-6);
+
+        let grad_accum_steps = batch
+            .and_then(|b| b.grad_accum_steps)
+            .or_else(|| td_usize("grad_accum_steps"))
+            .or_else(|| td_usize("batch_size"))
+            .unwrap_or(1)
+            .max(1);
+
+        let lr_schedule = batch
+            .and_then(|b| b.lr_schedule)
+            .or_else(|| {
+                td.get("lr_schedule")
+                    .and_then(|v| serde_json::from_value::<LrSchedule>(v.clone()).ok())
+            })
+            .unwrap_or_default();
+
+        let lr_max = (req.lr as f64).max(1e-7);
+        let lr_min = batch
+            .and_then(|b| b.lr_min)
+            .or_else(|| td_f32("lr_min"))
+            .map(|v| (v as f64).clamp(0.0, lr_max))
+            .unwrap_or(lr_max * 0.2);
+
+        let warmup_steps = batch
+            .and_then(|b| b.warmup_steps)
+            .or_else(|| td_usize("warmup_steps"))
+            .unwrap_or_else(|| 5usize.min(max_steps));
+
+        let shuffle = batch
+            .and_then(|b| b.shuffle)
+            .or_else(|| td.get("shuffle").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+
+        Self {
+            no_think,
+            raw_mode,
+            l2_reg,
+            target_loss,
+            target_loss_ratio,
+            loss_delta_threshold,
+            patience,
+            min_steps,
+            max_steps,
+            grad_clip_norm,
+            grad_accum_steps,
+            lr_schedule,
+            lr_max,
+            lr_min,
+            warmup_steps,
+            shuffle,
+        }
+    }
+
+    fn lr_for_step(&self, opt_step: usize) -> f32 {
+        let step = opt_step.max(1);
+        if self.warmup_steps > 0 && step <= self.warmup_steps {
+            return (self.lr_max * (step as f64 / self.warmup_steps as f64)) as f32;
+        }
+        match self.lr_schedule {
+            LrSchedule::Constant => self.lr_max as f32,
+            LrSchedule::Linear => {
+                let denom = self.max_steps.saturating_sub(self.warmup_steps).max(1) as f64;
+                let prog = (step.saturating_sub(self.warmup_steps) as f64 / denom).clamp(0.0, 1.0);
+                (self.lr_max + (self.lr_min - self.lr_max) * prog) as f32
+            }
+            LrSchedule::WarmupCosine => {
+                let plateau_end = ((self.max_steps as f64) * 0.55)
+                    .round()
+                    .max(self.warmup_steps as f64) as usize;
+                if step <= plateau_end {
+                    self.lr_max as f32
+                } else {
+                    let denom = self.max_steps.saturating_sub(plateau_end).max(1) as f64;
+                    let prog = ((step - plateau_end) as f64 / denom).clamp(0.0, 1.0);
+                    let cosine = 0.5 * (1.0 + (std::f64::consts::PI * prog).cos());
+                    (self.lr_min + (self.lr_max - self.lr_min) * cosine) as f32
+                }
+            }
+        }
+    }
+}
+
 struct ActivePleJob {
     job_id: String,
     req: FinetuneRequest,
     artifact_path: PathBuf,
     facts: Vec<PleFact>,
-    no_think: bool,
-    raw_mode: bool,
-    l2_reg: f32,
-    early_stop_loss: f32,
+    cfg: ResolvedTrainConfig,
     started: Instant,
     // Populated lazily on first worker tick (once we have model + tokenizer):
     prepared: bool,
@@ -171,15 +329,30 @@ struct ActivePleJob {
     base_untouched_rows: BTreeMap<u32, Vec<u8>>,
     base_params: Vec<f32>,
     params: Vec<f32>,
+    best_params: Vec<f32>,
+    grad_accum: Vec<f32>,
     adam_m: Vec<f32>,
     adam_v: Vec<f32>,
     examples: Vec<PreparedExample>,
-    step: usize,
-    total_steps: usize,
+    example_order: Vec<usize>,
+    micro_step: usize,
+    opt_step: usize,
+    epoch: usize,
+    accum_count: usize,
+    accum_loss_sum: f32,
     initial_loss: Option<f32>,
+    initial_eval_loss: Option<f32>,
     last_loss: f32,
+    last_batch_avg_loss: Option<f32>,
+    last_epoch_avg_loss: Option<f32>,
+    best_eval_loss: Option<f32>,
+    no_improve_count: usize,
+    last_gnorm: f32,
+    last_delta_rms: f32,
+    last_lr: f32,
     epoch_loss_sum: f32,
     epoch_loss_count: usize,
+    stop_reason: Option<String>,
 }
 
 static HAS_WORK: AtomicBool = AtomicBool::new(false);
@@ -215,33 +388,15 @@ pub fn enqueue_native_ple_job(
     artifact_path: PathBuf,
     facts: Vec<PleFact>,
 ) {
-    let td = &req.training_data;
-    let no_think = td
-        .get("no_think")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let raw_mode = td.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
-    let l2_reg = td
-        .get("l2_reg")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .unwrap_or(1e-4);
-    let early_stop_loss = td
-        .get("early_stop_loss")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .unwrap_or(0.05);
-    let total_steps = req.steps.max(1);
+    let cfg = ResolvedTrainConfig::from_request(&req);
+    let last_lr = cfg.lr_for_step(1);
 
     let job = ActivePleJob {
         job_id,
         req,
         artifact_path,
         facts,
-        no_think,
-        raw_mode,
-        l2_reg,
-        early_stop_loss,
+        cfg,
         started: Instant::now(),
         prepared: false,
         row_width: 0,
@@ -250,15 +405,30 @@ pub fn enqueue_native_ple_job(
         base_untouched_rows: BTreeMap::new(),
         base_params: Vec::new(),
         params: Vec::new(),
+        best_params: Vec::new(),
+        grad_accum: Vec::new(),
         adam_m: Vec::new(),
         adam_v: Vec::new(),
         examples: Vec::new(),
-        step: 0,
-        total_steps,
+        example_order: Vec::new(),
+        micro_step: 0,
+        opt_step: 0,
+        epoch: 0,
+        accum_count: 0,
+        accum_loss_sum: 0.0,
         initial_loss: None,
+        initial_eval_loss: None,
         last_loss: 0.0,
+        last_batch_avg_loss: None,
+        last_epoch_avg_loss: None,
+        best_eval_loss: None,
+        no_improve_count: 0,
+        last_gnorm: 0.0,
+        last_delta_rms: 0.0,
+        last_lr,
         epoch_loss_sum: 0.0,
         epoch_loss_count: 0,
+        stop_reason: None,
     };
 
     if let Ok(mut q) = queue().lock() {
@@ -319,17 +489,29 @@ pub fn run_one_step(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
             adapter = %job.req.adapter_name,
             facts = job.examples.len(),
             trainable_rows = job.row_ids.len(),
-            total_steps = job.total_steps,
+            max_steps = job.cfg.max_steps,
+            min_steps = job.cfg.min_steps,
+            grad_accum_steps = job.cfg.grad_accum_steps,
+            target_loss = ?job.cfg.target_loss,
+            target_loss_ratio = ?job.cfg.target_loss_ratio,
+            loss_delta_threshold = ?job.cfg.loss_delta_threshold,
+            patience = job.cfg.patience,
             lr = job.req.lr,
+            lr_schedule = ?job.cfg.lr_schedule,
             "started native in-server Qwen4 N-gram PLE training"
         );
     }
 
-    // 2. Run 1 exact MLX VJP + AdamW step
-    let step_res = execute_adamw_step(&mut job, qwen4);
+    // 2. Run 1 time-sliced micro-step (forward + VJP backward, plus AdamW step every `grad_accum_steps`)
+    let step_res = execute_micro_step(&mut job, qwen4);
     match step_res {
         Ok(early_stop) => {
-            let done = early_stop || job.step >= job.total_steps;
+            if !early_stop && job.opt_step >= job.cfg.max_steps {
+                job.stop_reason = Some("max_steps_reached".to_string());
+            }
+            let elapsed = job.started.elapsed().as_millis() as u64;
+            super::finetune::update_native_progress(&job.job_id, build_progress(&job), elapsed);
+            let done = early_stop || job.opt_step >= job.cfg.max_steps;
             if done {
                 let res = finalize_sple(&job);
                 let elapsed = job.started.elapsed().as_millis() as u64;
@@ -337,7 +519,7 @@ pub fn run_one_step(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
                 refresh_has_work();
             } else {
                 // Re-queue at front so this job finishes cleanly while still
-                // yielding to any foreground inference requests between steps!
+                // yielding to any foreground inference requests between micro-steps!
                 if let Ok(mut q) = queue().lock() {
                     q.push_front(job);
                     HAS_WORK.store(true, Ordering::Release);
@@ -375,7 +557,7 @@ fn prepare_job(
     let mut examples = Vec::with_capacity(job.facts.len());
 
     for fact in &job.facts {
-        let (prefix_str, question_str, bridge_str, answer_str) = if job.raw_mode {
+        let (prefix_str, question_str, bridge_str, answer_str) = if job.cfg.raw_mode {
             (
                 String::new(),
                 fact.prompt.clone(),
@@ -384,7 +566,7 @@ fn prepare_job(
             )
         } else {
             let mut prefix = String::from("<|im_start|>system\n");
-            if job.no_think {
+            if job.cfg.no_think {
                 prefix.push_str("Reasoning effort is set to off.");
             } else {
                 prefix.push_str("Reasoning effort is set to high.");
@@ -396,7 +578,7 @@ fn prepare_job(
                 prefix.push_str(sys.trim());
             }
             prefix.push_str("<|im_end|>\n<|im_start|>user\n");
-            let bridge = if job.no_think {
+            let bridge = if job.cfg.no_think {
                 "<|im_end|>\n<|im_start|>assistant\n<think></think>".to_string()
             } else {
                 "<|im_end|>\n<|im_start|>assistant\n<think>".to_string()
@@ -493,15 +675,123 @@ fn prepare_job(
     job.row_ids = row_ids;
     job.row_map = row_map;
     job.base_params = init_params.clone();
+    job.best_params = init_params.clone();
     job.params = init_params;
+    job.grad_accum = vec![0.0; n_params];
     job.adam_m = vec![0.0; n_params];
     job.adam_v = vec![0.0; n_params];
+    job.example_order = (0..examples.len()).collect();
     job.examples = examples;
     Ok(())
 }
 
-fn execute_adamw_step(job: &mut ActivePleJob, qwen4: &Qwen4ExpModel) -> Result<bool> {
-    let ex = &job.examples[job.step % job.examples.len()];
+fn deterministic_shuffle(order: &mut [usize], epoch_seed: u64) {
+    let n = order.len();
+    if n <= 1 {
+        return;
+    }
+    let mut state = epoch_seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
+    for i in (1..n).rev() {
+        // splitmix64 step
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let j = (z as usize) % (i + 1);
+        order.swap(i, j);
+    }
+}
+
+/// Evaluate stopping criteria on the latest evaluation window loss (`eval_loss`).
+/// Returns `Some(stop_reason)` when training should stop early.
+fn evaluate_stopping_criteria(
+    cfg: &ResolvedTrainConfig,
+    opt_step: usize,
+    eval_loss: f32,
+    initial_eval_loss: &mut Option<f32>,
+    best_eval_loss: &mut Option<f32>,
+    no_improve_count: &mut usize,
+) -> (bool, Option<String>) {
+    if initial_eval_loss.is_none() {
+        *initial_eval_loss = Some(eval_loss);
+    }
+    let delta_thresh = cfg.loss_delta_threshold.unwrap_or(0.0);
+    let improved = match *best_eval_loss {
+        None => true,
+        Some(best) => eval_loss + delta_thresh < best,
+    };
+    if improved {
+        *best_eval_loss = Some(eval_loss);
+        *no_improve_count = 0;
+    } else {
+        if best_eval_loss.is_some_and(|best| eval_loss < best) {
+            *best_eval_loss = Some(eval_loss);
+        }
+        // Do not penalize plateau patience while LR is still warming up.
+        if opt_step > cfg.warmup_steps {
+            *no_improve_count += 1;
+        }
+    }
+
+    if opt_step < cfg.min_steps {
+        return (improved, None);
+    }
+    if let Some(target) = cfg.target_loss
+        && eval_loss <= target
+    {
+        return (improved, Some("target_loss_reached".to_string()));
+    }
+    if let Some(target_ratio) = cfg.target_loss_ratio
+        && let Some(init) = *initial_eval_loss
+        && init > 1e-8
+        && (eval_loss / init) <= target_ratio
+    {
+        return (improved, Some("target_loss_ratio_reached".to_string()));
+    }
+    if cfg.loss_delta_threshold.is_some() && *no_improve_count >= cfg.patience {
+        return (improved, Some("loss_plateau_early_stop".to_string()));
+    }
+    (improved, None)
+}
+
+fn build_progress(job: &ActivePleJob) -> FinetuneProgress {
+    let ref_initial = job.initial_eval_loss.or(job.initial_loss);
+    let cur_eval = job
+        .last_epoch_avg_loss
+        .or(job.last_batch_avg_loss)
+        .unwrap_or(job.last_loss);
+    let loss_ratio = ref_initial
+        .filter(|&init| init > 1e-8)
+        .map(|init| cur_eval / init);
+    FinetuneProgress {
+        optimizer_step: job.opt_step,
+        max_steps: job.cfg.max_steps,
+        micro_step: job.micro_step,
+        grad_accum_steps: job.cfg.grad_accum_steps,
+        epoch: job.epoch,
+        current_loss: job.last_loss,
+        batch_avg_loss: job.last_batch_avg_loss,
+        epoch_avg_loss: job.last_epoch_avg_loss,
+        best_loss: job.best_eval_loss,
+        initial_loss: ref_initial,
+        loss_ratio,
+        gnorm: job.last_gnorm,
+        delta_rms: job.last_delta_rms,
+        lr: job.last_lr,
+        target_loss: job.cfg.target_loss,
+        stop_reason: job.stop_reason.clone(),
+    }
+}
+
+fn execute_micro_step(job: &mut ActivePleJob, qwen4: &Qwen4ExpModel) -> Result<bool> {
+    let n_ex = job.examples.len();
+    let pos_in_epoch = job.micro_step % n_ex;
+    if pos_in_epoch == 0 && job.micro_step > 0 && job.cfg.shuffle {
+        deterministic_shuffle(&mut job.example_order, (job.epoch as u64) + 1);
+    }
+    let ex_idx = job.example_order[pos_in_epoch];
+    let ex = &job.examples[ex_idx];
     let k = job.row_ids.len() as i32;
     let width = job.row_width as i32;
     let l = ex.tokens.len() as i32;
@@ -513,7 +803,7 @@ fn execute_adamw_step(job: &mut ActivePleJob, qwen4: &Qwen4ExpModel) -> Result<b
     let targets_2d = mlxcel_core::from_slice_i32(&target_slice, &[t_ans, 1]);
     let primal = mlxcel_core::from_slice_f32(&job.params, &[k, width]);
     let base_arr = mlxcel_core::from_slice_f32(&job.base_params, &[k, width]);
-    let l2_reg = job.l2_reg;
+    let l2_reg = job.cfg.l2_reg;
     let row_map_ref = &job.row_map;
 
     let _autograd_guard = AutogradGuard::enter();
@@ -554,7 +844,7 @@ fn execute_adamw_step(job: &mut ActivePleJob, qwen4: &Qwen4ExpModel) -> Result<b
 
     let loss_val = mlxcel_core::item_f32(&loss_arr);
     if !loss_val.is_finite() {
-        bail!("non-finite loss {loss_val} at step {}", job.step);
+        bail!("non-finite loss {loss_val} at micro_step {}", job.micro_step);
     }
     let raw_grad = mlxcel_core::array_to_raw_bytes(&grad_arr);
     if raw_grad.len() != job.params.len() * 4 {
@@ -565,85 +855,24 @@ fn execute_adamw_step(job: &mut ActivePleJob, qwen4: &Qwen4ExpModel) -> Result<b
         );
     }
 
-    let mut grads: Vec<f32> = raw_grad
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-
-    // Diagnostics & gradient L2 norm clipping (max_norm = 5.0)
+    // Accumulate finite micro-step gradients into `grad_accum`
     let mut nan_count = 0usize;
     let mut nonzero_count = 0usize;
-    let mut norm_sq = 0.0f64;
-    for &g in &grads {
+    for (i, c) in raw_grad.chunks_exact(4).enumerate() {
+        let g = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         if !g.is_finite() {
             nan_count += 1;
         } else {
             if g != 0.0 {
                 nonzero_count += 1;
             }
-            norm_sq += (g as f64) * (g as f64);
-        }
-    }
-    let norm = norm_sq.sqrt();
-    if norm > 5.0 && norm.is_finite() {
-        let scale = (5.0 / norm) as f32;
-        for g in &mut grads {
-            if g.is_finite() {
-                *g *= scale;
-            }
+            job.grad_accum[i] += g;
         }
     }
 
-    // Warmup (5 steps) + plateau (55%) + cosine decay to 0.2 * lr
-    job.step += 1;
-    let lr_max = job.req.lr as f64;
-    let lr_min = lr_max * 0.2;
-    let warmup = 5usize.min(job.total_steps.max(1));
-    let plateau_end = ((job.total_steps as f64) * 0.55).round() as usize;
-    let lr = if job.step <= warmup {
-        (lr_max * (job.step as f64 / warmup as f64)) as f32
-    } else if job.step <= plateau_end {
-        lr_max as f32
-    } else {
-        let denom = job.total_steps.saturating_sub(plateau_end).max(1) as f64;
-        let prog = ((job.step - plateau_end) as f64 / denom).clamp(0.0, 1.0);
-        let cosine = 0.5 * (1.0 + (std::f64::consts::PI * prog).cos());
-        (lr_min + (lr_max - lr_min) * cosine) as f32
-    };
-
-    let beta1 = 0.9f32;
-    let beta2 = 0.999f32;
-    let eps = 1e-8f32;
-    let bc1 = 1.0 - beta1.powi(job.step as i32);
-    let bc2 = 1.0 - beta2.powi(job.step as i32);
-
-    for i in 0..job.params.len() {
-        let g = grads[i];
-        if !g.is_finite() {
-            continue;
-        }
-        job.adam_m[i] = beta1 * job.adam_m[i] + (1.0 - beta1) * g;
-        job.adam_v[i] = beta2 * job.adam_v[i] + (1.0 - beta2) * g * g;
-        let m_hat = job.adam_m[i] / bc1;
-        let v_hat = job.adam_v[i] / bc2;
-        job.params[i] -= lr * m_hat / (v_hat.sqrt() + eps);
-    }
-
-    let delta_rms = if job.params.is_empty() {
-        0.0f64
-    } else {
-        let sum_sq: f64 = job
-            .params
-            .iter()
-            .zip(job.base_params.iter())
-            .map(|(&p, &b)| {
-                let d = (p - b) as f64;
-                d * d
-            })
-            .sum();
-        (sum_sq / (job.params.len() as f64)).sqrt()
-    };
-
+    job.micro_step += 1;
+    job.accum_count += 1;
+    job.accum_loss_sum += loss_val;
     if job.initial_loss.is_none() {
         job.initial_loss = Some(loss_val);
     }
@@ -651,34 +880,140 @@ fn execute_adamw_step(job: &mut ActivePleJob, qwen4: &Qwen4ExpModel) -> Result<b
     job.epoch_loss_sum += loss_val;
     job.epoch_loss_count += 1;
 
-    if job.step == 1 || job.step.is_multiple_of(5) || job.step == job.total_steps {
-        tracing::info!(
-            job_id = %job.job_id,
-            step = job.step,
-            total = job.total_steps,
-            loss = format!("{loss_val:.4}"),
-            gnorm = format!("{norm:.4}"),
-            nonzero = nonzero_count,
-            nans = nan_count,
-            delta_rms = format!("{delta_rms:.4}"),
-            lr = format!("{lr:.5}"),
-            "native PLE training step"
-        );
-    }
-
-    // Check early-stop once a full epoch over all facts completes
-    let mut early_stop = false;
-    if job.epoch_loss_count >= job.examples.len() {
+    // Track full epoch completion
+    let mut completed_epoch_avg: Option<f32> = None;
+    if job.epoch_loss_count >= n_ex {
         let avg = job.epoch_loss_sum / (job.epoch_loss_count as f32);
         job.epoch_loss_sum = 0.0;
         job.epoch_loss_count = 0;
-        if avg <= job.early_stop_loss {
+        job.epoch += 1;
+        job.last_epoch_avg_loss = Some(avg);
+        completed_epoch_avg = Some(avg);
+    }
+
+    // Apply AdamW optimizer update once `grad_accum_steps` micro-steps have accumulated
+    let mut did_opt_step = false;
+    if job.accum_count >= job.cfg.grad_accum_steps {
+        did_opt_step = true;
+        let inv_accum = 1.0 / (job.accum_count as f32);
+        let mut norm_sq = 0.0f64;
+        for g in &mut job.grad_accum {
+            *g *= inv_accum;
+            if g.is_finite() {
+                norm_sq += (*g as f64) * (*g as f64);
+            }
+        }
+        let norm = norm_sq.sqrt();
+        let max_norm = job.cfg.grad_clip_norm as f64;
+        if norm > max_norm && norm.is_finite() {
+            let scale = (max_norm / norm) as f32;
+            for g in &mut job.grad_accum {
+                if g.is_finite() {
+                    *g *= scale;
+                }
+            }
+        }
+
+        job.opt_step += 1;
+        let lr = job.cfg.lr_for_step(job.opt_step);
+        let beta1 = 0.9f32;
+        let beta2 = 0.999f32;
+        let eps = 1e-8f32;
+        let bc1 = 1.0 - beta1.powi(job.opt_step as i32);
+        let bc2 = 1.0 - beta2.powi(job.opt_step as i32);
+
+        for i in 0..job.params.len() {
+            let g = job.grad_accum[i];
+            job.grad_accum[i] = 0.0;
+            if !g.is_finite() {
+                continue;
+            }
+            job.adam_m[i] = beta1 * job.adam_m[i] + (1.0 - beta1) * g;
+            job.adam_v[i] = beta2 * job.adam_v[i] + (1.0 - beta2) * g * g;
+            let m_hat = job.adam_m[i] / bc1;
+            let v_hat = job.adam_v[i] / bc2;
+            job.params[i] -= lr * m_hat / (v_hat.sqrt() + eps);
+        }
+
+        let batch_avg = job.accum_loss_sum * inv_accum;
+        job.accum_count = 0;
+        job.accum_loss_sum = 0.0;
+        job.last_batch_avg_loss = Some(batch_avg);
+        job.last_gnorm = norm as f32;
+        job.last_lr = lr;
+
+        let delta_rms = if job.params.is_empty() {
+            0.0f64
+        } else {
+            let sum_sq: f64 = job
+                .params
+                .iter()
+                .zip(job.base_params.iter())
+                .map(|(&p, &b)| {
+                    let d = (p - b) as f64;
+                    d * d
+                })
+                .sum();
+            (sum_sq / (job.params.len() as f64)).sqrt()
+        };
+        job.last_delta_rms = delta_rms as f32;
+
+        if job.opt_step == 1
+            || job.opt_step.is_multiple_of(5)
+            || job.opt_step == job.cfg.max_steps
+        {
             tracing::info!(
                 job_id = %job.job_id,
-                step = job.step,
-                epoch_avg_loss = format!("{avg:.4}"),
-                "native PLE training converged early"
+                opt_step = job.opt_step,
+                max_steps = job.cfg.max_steps,
+                micro_step = job.micro_step,
+                batch_loss = format!("{batch_avg:.4}"),
+                gnorm = format!("{norm:.4}"),
+                nonzero = nonzero_count,
+                nans = nan_count,
+                delta_rms = format!("{delta_rms:.4}"),
+                lr = format!("{lr:.5}"),
+                "native PLE training step"
             );
+        }
+    }
+
+    // Evaluate stopping criteria on completed epoch OR full-batch optimizer step
+    let eval_loss = if let Some(avg) = completed_epoch_avg {
+        Some(avg)
+    } else if did_opt_step && job.cfg.grad_accum_steps >= n_ex {
+        job.last_batch_avg_loss
+    } else {
+        None
+    };
+
+    let mut early_stop = false;
+    if let Some(ev) = eval_loss {
+        let (improved, stop_reason) = evaluate_stopping_criteria(
+            &job.cfg,
+            job.opt_step,
+            ev,
+            &mut job.initial_eval_loss,
+            &mut job.best_eval_loss,
+            &mut job.no_improve_count,
+        );
+        if improved {
+            job.best_params.copy_from_slice(&job.params);
+        }
+        if let Some(reason) = stop_reason {
+            if reason == "loss_plateau_early_stop" && !job.best_params.is_empty() {
+                job.params.copy_from_slice(&job.best_params);
+            }
+            tracing::info!(
+                job_id = %job.job_id,
+                opt_step = job.opt_step,
+                micro_step = job.micro_step,
+                eval_loss = format!("{ev:.4}"),
+                best_loss = format!("{:.4}", job.best_eval_loss.unwrap_or(ev)),
+                reason = %reason,
+                "native PLE training stopped by criterion"
+            );
+            job.stop_reason = Some(reason);
             early_stop = true;
         }
     }
@@ -703,15 +1038,36 @@ fn finalize_sple(job: &ActivePleJob) -> Result<(PathBuf, serde_json::Value)> {
 
     write_sple_raw(&job.artifact_path, width * 2, &rows)?;
     let file_bytes = std::fs::metadata(&job.artifact_path)?.len();
+    let init_loss = job.initial_eval_loss.or(job.initial_loss).unwrap_or(job.last_loss);
+    let final_loss = job
+        .last_epoch_avg_loss
+        .or(job.last_batch_avg_loss)
+        .unwrap_or(job.last_loss);
+    let loss_ratio = if init_loss > 1e-8 {
+        Some(final_loss / init_loss)
+    } else {
+        None
+    };
     let metrics = serde_json::json!({
         "trainer": "native_mlx_vjp_in_server",
         "module_type": "ple_overlay",
         "facts": job.examples.len(),
         "trainable_rows": job.row_ids.len(),
         "rows_written": rows.len(),
-        "steps_run": job.step,
-        "initial_loss": job.initial_loss.unwrap_or(job.last_loss),
-        "final_loss": job.last_loss,
+        "steps_run": job.opt_step,
+        "micro_steps_run": job.micro_step,
+        "epochs_completed": job.epoch,
+        "grad_accum_steps": job.cfg.grad_accum_steps,
+        "lr_schedule": job.cfg.lr_schedule,
+        "target_loss": job.cfg.target_loss,
+        "target_loss_ratio": job.cfg.target_loss_ratio,
+        "loss_delta_threshold": job.cfg.loss_delta_threshold,
+        "patience": job.cfg.patience,
+        "initial_loss": init_loss,
+        "final_loss": final_loss,
+        "best_loss": job.best_eval_loss.unwrap_or(final_loss),
+        "loss_ratio": loss_ratio,
+        "stop_reason": job.stop_reason.clone().unwrap_or_else(|| "max_steps_reached".to_string()),
         "bytes": file_bytes,
     });
     Ok((job.artifact_path.clone(), metrics))
@@ -761,4 +1117,130 @@ fn write_sple_raw(path: &Path, row_bytes: usize, rows: &BTreeMap<u32, Vec<u8>>) 
     std::fs::write(&tmp, &buf)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::special::finetune::{BatchConfig, TrainingCriteria};
+    use crate::special::registry::AdapterKind;
+
+    fn base_req() -> FinetuneRequest {
+        FinetuneRequest {
+            module_type: AdapterKind::PleOverlay,
+            adapter_name: "unit_test".to_string(),
+            mount_as_model: None,
+            mingle_into_model: None,
+            description: None,
+            alpha: 1.0,
+            gamma: 0.35,
+            refusal_text: None,
+            policy: None,
+            steps: 50,
+            lr: 0.2,
+            criteria: None,
+            batch: None,
+            base_artifact: None,
+            model_path: None,
+            training_data: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn resolves_criteria_and_batch_config_with_fallbacks() {
+        let mut req = base_req();
+        req.criteria = Some(TrainingCriteria {
+            target_loss: Some(0.02),
+            target_loss_ratio: Some(0.05),
+            loss_delta_threshold: Some(0.005),
+            patience: Some(4),
+            min_steps: Some(6),
+            max_steps: Some(40),
+            grad_clip_norm: Some(2.5),
+        });
+        req.batch = Some(BatchConfig {
+            grad_accum_steps: Some(3),
+            lr_schedule: Some(LrSchedule::Linear),
+            lr_min: Some(0.02),
+            warmup_steps: Some(4),
+            shuffle: Some(true),
+        });
+        let cfg = ResolvedTrainConfig::from_request(&req);
+        assert_eq!(cfg.target_loss, Some(0.02));
+        assert_eq!(cfg.target_loss_ratio, Some(0.05));
+        assert_eq!(cfg.loss_delta_threshold, Some(0.005));
+        assert_eq!(cfg.patience, 4);
+        assert_eq!(cfg.min_steps, 6);
+        assert_eq!(cfg.max_steps, 40);
+        assert_eq!(cfg.grad_accum_steps, 3);
+        assert_eq!(cfg.lr_schedule, LrSchedule::Linear);
+        assert!((cfg.lr_min - 0.02).abs() < 1e-6);
+        assert_eq!(cfg.warmup_steps, 4);
+        assert!(cfg.shuffle);
+
+        // Linear LR schedule: warmup -> decay to lr_min
+        assert!((cfg.lr_for_step(2) - 0.1).abs() < 1e-5);
+        assert!((cfg.lr_for_step(4) - 0.2).abs() < 1e-5);
+        assert!((cfg.lr_for_step(40) - 0.02).abs() < 1e-5);
+    }
+
+    #[test]
+    fn stopping_criteria_target_ratio_and_plateau() {
+        let mut req = base_req();
+        req.criteria = Some(TrainingCriteria {
+            target_loss: None,
+            target_loss_ratio: Some(0.10),
+            loss_delta_threshold: Some(0.01),
+            patience: Some(2),
+            min_steps: Some(3),
+            max_steps: Some(20),
+            grad_clip_norm: None,
+        });
+        let cfg = ResolvedTrainConfig::from_request(&req);
+        assert_eq!(cfg.target_loss, None);
+
+        let mut init = None;
+        let mut best = None;
+        let mut no_imp = 0;
+
+        // Step 1 (< min_steps): never stops even if ratio met
+        let (imp, stop) =
+            evaluate_stopping_criteria(&cfg, 1, 2.0, &mut init, &mut best, &mut no_imp);
+        assert!(imp);
+        assert!(stop.is_none());
+
+        // Step 2 (< min_steps): ratio 0.05 <= 0.10, still gated by min_steps=3
+        let (imp, stop) =
+            evaluate_stopping_criteria(&cfg, 2, 0.1, &mut init, &mut best, &mut no_imp);
+        assert!(imp);
+        assert!(stop.is_none());
+
+        // Step 3 (>= min_steps): ratio 0.1 / 2.0 = 0.05 <= 0.10 -> triggers target_loss_ratio_reached
+        let (_imp, stop) =
+            evaluate_stopping_criteria(&cfg, 3, 0.1, &mut init, &mut best, &mut no_imp);
+        assert_eq!(stop.as_deref(), Some("target_loss_ratio_reached"));
+
+        // Separate plateau check (after warmup_steps=5)
+        let mut init2 = None;
+        let mut best2 = None;
+        let mut no_imp2 = 0;
+        let (_, s1) = evaluate_stopping_criteria(&cfg, 6, 1.0, &mut init2, &mut best2, &mut no_imp2);
+        assert!(s1.is_none());
+        let (_, s2) =
+            evaluate_stopping_criteria(&cfg, 7, 0.995, &mut init2, &mut best2, &mut no_imp2);
+        assert!(s2.is_none());
+        let (_, s3) =
+            evaluate_stopping_criteria(&cfg, 8, 0.994, &mut init2, &mut best2, &mut no_imp2);
+        assert_eq!(s3.as_deref(), Some("loss_plateau_early_stop"));
+    }
+
+    #[test]
+    fn deterministic_shuffle_is_permutation() {
+        let mut order: Vec<usize> = (0..8).collect();
+        deterministic_shuffle(&mut order, 1);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..8).collect::<Vec<_>>());
+        assert_ne!(order, (0..8).collect::<Vec<_>>());
+    }
 }
