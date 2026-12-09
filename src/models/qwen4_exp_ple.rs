@@ -733,6 +733,15 @@ impl PleLayer {
             }
         });
         let embeddings = self.embed(tokens, cache);
+        // Keep PLE embeddings in the model's active activation dtype (e.g. F16 when
+        // Apple Silicon BF16->F16 weight conversion ran) so mixed BF16*F16 does not
+        // promote the entire downstream residual stream to FP32.
+        let hidden_dtype = mlxcel_core::array_dtype(hidden);
+        let embeddings = if mlxcel_core::array_dtype(&embeddings) != hidden_dtype {
+            mlxcel_core::astype(&embeddings, hidden_dtype)
+        } else {
+            embeddings
+        };
         let keys = mlxcel_core::reshape(
             &self.norm_key.forward(&self.key_proj.forward(&embeddings)),
             &streams,
