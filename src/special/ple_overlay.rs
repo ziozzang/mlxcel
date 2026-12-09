@@ -96,6 +96,9 @@ impl PleOverlayTable {
 /// - No active profile or no PLE overlay -> returns `base_rows` untouched (0 ops).
 /// - Zero row_id hits in `ids` -> returns `base_rows` untouched (0 GPU ops).
 pub fn apply_active_ple_overlay(ids: &[i64], base_rows: UniquePtr<MlxArray>) -> UniquePtr<MlxArray> {
+    if let Some(overridden) = super::ple_trainer::apply_training_ple_override(ids, &base_rows) {
+        return overridden;
+    }
     let Some(profile) = super::current_profile() else {
         return base_rows;
     };

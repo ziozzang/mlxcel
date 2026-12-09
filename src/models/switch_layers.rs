@@ -113,6 +113,7 @@ pub fn fused_moe_enabled() -> bool {
         // flattened arguments only to have the launcher refuse, and on a
         // backend without the ports it selects the same SwitchGLU path
         // `MLXCEL_FUSED_MOE=0` selects.
+        && !crate::special::ple_trainer::is_autograd_active()
         && mlxcel_core::fused_moe_kernels_available()
 }
 

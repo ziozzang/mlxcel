@@ -449,8 +449,8 @@ impl PleRowStore for NoTable {
 }
 
 pub(crate) struct PleLayer {
-    hasher: NgramHasher,
-    table: Box<dyn PleRowStore>,
+    pub(crate) hasher: NgramHasher,
+    pub(crate) table: Box<dyn PleRowStore>,
     key_proj: UnifiedLinear,
     value_proj: UnifiedLinear,
     norm_key: ZeroCenteredRmsNorm,
@@ -661,11 +661,21 @@ impl PleLayer {
                 )
             });
         let conv_input = concatenate(&state, x, 1);
-        cache.conv_state = Some(mlxcel_core::utils::materialized_state_tail(
-            &conv_input,
-            self.conv_state_len,
-        ));
-        let out = if decode_equivalent {
+        if !crate::special::ple_trainer::is_autograd_active() {
+            cache.conv_state = Some(mlxcel_core::utils::materialized_state_tail(
+                &conv_input,
+                self.conv_state_len,
+            ));
+        }
+        let out = if crate::special::ple_trainer::is_autograd_active() {
+            super::gated_delta::differentiable_depthwise_conv1d(
+                &conv_input,
+                &self.conv1d_weight,
+                self.conv_state_len / self.conv_dilation + 1,
+                self.conv_dilation,
+                shape[1],
+            )
+        } else if decode_equivalent {
             super::gated_delta::conv1d_per_position(
                 &conv_input,
                 &self.conv1d_weight,

@@ -74,6 +74,35 @@ pub(crate) fn conv1d_per_position(
     out.expect("at least one row")
 }
 
+/// Pure-MLX differentiable depthwise 1D convolution (`groups == channels`, `stride == 1`,
+/// `padding == 0`) over `conv_input` (`[B, out_len + (kernel - 1) * dilation, C]`) and
+/// `weight` (`[C, kernel, 1]`). Used during native in-server VJP training so backward
+/// passes stay on pure JIT elementwise/slice ops without depending on AOT `conv.metal`
+/// depthwise backward kernels.
+pub(crate) fn differentiable_depthwise_conv1d(
+    conv_input: &MlxArray,
+    weight: &MlxArray,
+    kernel: i32,
+    dilation: i32,
+    out_len: i32,
+) -> UniquePtr<MlxArray> {
+    let shape = mlxcel_core::array_shape(conv_input);
+    let (b, channels) = (shape[0], shape[2]);
+    let mut acc: Option<UniquePtr<MlxArray>> = None;
+    for k in 0..kernel {
+        let start = k * dilation;
+        let x_k = mlxcel_core::slice(conv_input, &[0, start, 0], &[b, start + out_len, channels]);
+        let w_k = mlxcel_core::slice(weight, &[0, k, 0], &[channels, k + 1, 1]);
+        let w_k = mlxcel_core::reshape(&w_k, &[1, 1, channels]);
+        let term = mlxcel_core::multiply(&x_k, &w_k);
+        acc = Some(match acc {
+            None => term,
+            Some(prev) => mlxcel_core::add(&prev, &term),
+        });
+    }
+    acc.expect("conv kernel >= 1")
+}
+
 /// Returns `(l2(q) * head_dim^-0.5, l2(k))`.
 pub(crate) fn normalize_qk(
     q: &MlxArray,
@@ -270,7 +299,9 @@ impl Qwen4ExpGatedDeltaNet {
         let conv_input = concatenate(&conv_state, &qkv, 1);
 
         let mut cache = cache;
-        if let Some(c) = cache.as_deref_mut() {
+        if !crate::special::ple_trainer::is_autograd_active()
+            && let Some(c) = cache.as_deref_mut()
+        {
             c.conv_state = Some(mlxcel_core::utils::materialized_state_tail(
                 &conv_input,
                 n_keep,
@@ -281,7 +312,15 @@ impl Qwen4ExpGatedDeltaNet {
         super::trace::record("gdn z", &z);
         super::trace::record("gdn a", &a);
         super::trace::record("gdn b", &b_proj);
-        let conv_out = if decode_equivalent {
+        let conv_out = if crate::special::ple_trainer::is_autograd_active() {
+            differentiable_depthwise_conv1d(
+                &conv_input,
+                &self.conv1d_weight,
+                self.conv_kernel_size,
+                1,
+                s,
+            )
+        } else if decode_equivalent {
             conv1d_per_position(
                 &conv_input,
                 &self.conv1d_weight,

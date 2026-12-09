@@ -314,7 +314,7 @@ pub fn gated_delta_step(
 ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
     // Fast path: no mask (common during decode) — use fused C++ kernel
     // Replaces ~26 FFI round-trips with a single call.
-    if mask.is_none() {
+    if mask.is_none() && !crate::special::ple_trainer::is_autograd_active() {
         let q_dtype = mlxcel_core::array_dtype(q);
         let mut output = mlxcel_core::UniquePtr::null();
         let mut new_state = mlxcel_core::UniquePtr::null();
@@ -362,12 +362,15 @@ pub fn gated_delta_step(
     let q_exp = mlxcel_core::expand_dims(q, -2);
     let y = mlxcel_core::sum_axis(&mlxcel_core::multiply(&new_state, &q_exp), -1, false);
 
-    // Apply mask
-    let m = mask.unwrap();
-    let m1 = mlxcel_core::expand_dims(m, 1);
-    let m2 = mlxcel_core::expand_dims(&m1, 2);
-    let m3 = mlxcel_core::expand_dims(&m2, 3);
-    let new_state = mlxcel_core::where_cond(&m3, &new_state, &old_state);
+    // Apply mask if present
+    let new_state = if let Some(m) = mask {
+        let m1 = mlxcel_core::expand_dims(m, 1);
+        let m2 = mlxcel_core::expand_dims(&m1, 2);
+        let m3 = mlxcel_core::expand_dims(&m2, 3);
+        mlxcel_core::where_cond(&m3, &new_state, &old_state)
+    } else {
+        new_state
+    };
 
     let q_dtype = mlxcel_core::array_dtype(q);
     let y = if mlxcel_core::array_dtype(&y) != q_dtype {
@@ -474,7 +477,8 @@ fn gated_delta_ops_with_parity(
     // Metal kernel path: handles both T=1 and T>1 in a single GPU dispatch.
     // The kernel handles GQA internally via hk_idx = hv_idx / (Hv / Hk),
     // so q and k are passed with their original Hk heads (not repeated).
-    if mlxcel_core::gated_delta_kernel_available()
+    if !crate::special::ple_trainer::is_autograd_active()
+        && mlxcel_core::gated_delta_kernel_available()
         && supports_metal_gated_delta_kernel(hk, hv, dk, dv)
     {
         let mut output = mlxcel_core::UniquePtr::null();
@@ -591,7 +595,10 @@ fn gated_delta_ops_with_parity(
     // no mask routes through the chunked parallel scan below; vectorized gating
     // ([B, T, Hv, Dk]) or an explicit batch-recovery mask falls through to the
     // sequential reference loop that follows.
-    if mask.is_none() && mlxcel_core::array_ndim(g) == 3 {
+    if !crate::special::ple_trainer::is_autograd_active()
+        && mask.is_none()
+        && mlxcel_core::array_ndim(g) == 3
+    {
         // A chain-parity verify block of at most CHAIN_PARITY_SEQUENTIAL_MAX_T
         // rows takes the sequential loop below: fewer launches than the
         // fixed 63-step scan and bit-identical to T single decode steps.

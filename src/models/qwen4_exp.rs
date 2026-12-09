@@ -949,6 +949,52 @@ impl Qwen4ExpModel {
         }
     }
 
+    /// Hash `tokens` through the model's PLE N-gram hasher, returning
+    /// `(row_ids, ngram_heads)` for native in-server PLE training.
+    pub(crate) fn ple_hash_token_ids(&self, tokens: &[i64]) -> Option<(Vec<i64>, usize)> {
+        let ple = self.layers.iter().find_map(|l| l.ple.as_ref())?;
+        let ctx = ple.hasher.initial_context();
+        let (ids, _) = ple.hasher.ids(&ctx, tokens);
+        Some((ids, ple.hasher.ngram_heads()))
+    }
+
+    /// Look up base PLE rows for `row_ids` as float32 values (`[row_ids.len(), row_width]`).
+    pub(crate) fn ple_lookup_base_rows_f32(
+        &self,
+        row_ids: &[i64],
+    ) -> Result<(Vec<f32>, usize), String> {
+        let ple = self
+            .layers
+            .iter()
+            .find_map(|l| l.ple.as_ref())
+            .ok_or_else(|| "Qwen4-Exp model has no PLE layer".to_string())?;
+        let rows = ple
+            .table
+            .lookup(row_ids)
+            .map_err(|e| format!("PLE base row lookup failed: {e}"))?;
+        let shape = mlxcel_core::array_shape(&rows);
+        if shape.len() != 2 {
+            return Err(format!("unexpected PLE row shape {shape:?}"));
+        }
+        let width = shape[1] as usize;
+        let rows_f32 = mlxcel_core::astype(&rows, mlxcel_core::dtype::FLOAT32);
+        mlxcel_core::eval(&rows_f32);
+        let raw = mlxcel_core::array_to_raw_bytes(&rows_f32);
+        let vals: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok((vals, width))
+    }
+
+    /// Differentiable full-sequence forward pass returning `[1, L, vocab]` logits
+    /// with fresh internal caches (for native in-server MLX VJP training).
+    pub(crate) fn forward_logits_for_training(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
+        let mut caches = self.make_internal_caches();
+        let hidden = self.forward_hidden(input_ids, None, &mut caches, None);
+        self.logits(&hidden)
+    }
+
     /// [`Self::logits`] for a speculative verify block: an untied LM head
     /// is applied row by row where its kernel would otherwise depend on the
     /// row count (see `linear::decode_equivalent_projection`).

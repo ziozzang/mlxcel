@@ -172,11 +172,12 @@ impl Qwen4ExpMoeBlock {
         // The generic fused MoE kernel accumulates expert outputs in float32.
         // Qwen4 checkpoints require bf16 rounding before weighting and summing
         // the selected experts, including single-token decode.
+        let allow_sort = !decode_equivalent && !crate::special::ple_trainer::is_autograd_active();
         let expert_out = match &self.stream {
-            Some(stream) => stream.forward(&self.experts, &x_flat, &topk, !decode_equivalent),
+            Some(stream) => stream.forward(&self.experts, &x_flat, &topk, allow_sort),
             None => self
                 .experts
-                .forward_with_sort(&x_flat, &topk, !decode_equivalent),
+                .forward_with_sort(&x_flat, &topk, allow_sort),
         };
         let scores = mlxcel_core::expand_dims(&scores, -1);
         let weighted = mlxcel_core::multiply(&expert_out, &scores);

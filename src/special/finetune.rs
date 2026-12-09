@@ -191,7 +191,16 @@ pub async fn post_finetune(Json(req): Json<FinetuneRequest>) -> Response {
     }
 
     let jid = job_id.clone();
-    tokio::task::spawn_blocking(move || run_finetune_job(jid, req));
+    if req.module_type == AdapterKind::PleOverlay
+        && let Some(facts) = super::ple_trainer::parse_facts_if_native(&req)
+    {
+        let out_dir = adapters_output_dir();
+        let artifact_path = out_dir.join(format!("{}.ple", req.adapter_name));
+        update_job(&jid, |j| j.status = FinetuneStatus::Running);
+        super::ple_trainer::enqueue_native_ple_job(jid, req, artifact_path, facts);
+    } else {
+        tokio::task::spawn_blocking(move || run_finetune_job(jid, req));
+    }
 
     (StatusCode::ACCEPTED, Json(job)).into_response()
 }
@@ -342,6 +351,84 @@ fn run_finetune_job(job_id: String, req: FinetuneRequest) {
         Err(err) => {
             tracing::error!(job_id = %job_id, "micro-module finetune failed: {err}");
             update_job(&job_id, |j| {
+                j.status = FinetuneStatus::Failed;
+                j.elapsed_ms = Some(elapsed);
+                j.error = Some(err.to_string());
+            });
+        }
+    }
+}
+
+/// Finalize a native in-server training job (register adapter, auto hot-mount
+/// / mingle into `SpecialRegistry`, and record job completion status).
+pub fn complete_native_job(
+    job_id: &str,
+    req: &FinetuneRequest,
+    train_res: anyhow::Result<(PathBuf, serde_json::Value)>,
+    elapsed: u64,
+) {
+    let result: anyhow::Result<(PathBuf, serde_json::Value, u64)> = (|| {
+        let (artifact_path, metrics) = train_res?;
+        let reg = super::global_registry();
+        let entry = AdapterEntry {
+            kind: req.module_type.clone(),
+            path: artifact_path.to_string_lossy().to_string(),
+            description: req.description.clone(),
+            default_alpha: Some(req.alpha),
+            gamma: Some(req.gamma),
+            refusal_text: req.refusal_text.clone(),
+        };
+        let mut rev = reg.upsert_adapter(req.adapter_name.clone(), entry)?;
+
+        if let Some(model_name) = req.mount_as_model.as_ref() {
+            let mut spec = reg
+                .config_snapshot()
+                .profiles
+                .get(model_name)
+                .cloned()
+                .unwrap_or_default();
+            spec.description = req.description.clone().or(spec.description);
+            if let Some(policy_name) = req.policy.as_ref() {
+                spec.policy = Some(policy_name.clone());
+            }
+            attach_adapter_to_profile(&mut spec, req);
+            rev = reg.upsert_profile(model_name.clone(), spec)?;
+        }
+
+        if let Some(mingle_target) = req.mingle_into_model.as_ref() {
+            let mut spec = reg
+                .config_snapshot()
+                .profiles
+                .get(mingle_target)
+                .cloned()
+                .unwrap_or_default();
+            attach_adapter_to_profile(&mut spec, req);
+            rev = reg.upsert_profile(mingle_target.clone(), spec)?;
+        }
+
+        Ok((artifact_path, metrics, rev))
+    })();
+
+    match result {
+        Ok((artifact_path, metrics, rev)) => {
+            tracing::info!(
+                job_id = %job_id,
+                artifact = %artifact_path.display(),
+                revision = rev,
+                elapsed_ms = elapsed,
+                "native in-server micro-module training completed and hot-mounted"
+            );
+            update_job(job_id, |j| {
+                j.status = FinetuneStatus::Completed;
+                j.elapsed_ms = Some(elapsed);
+                j.artifact_path = Some(artifact_path.to_string_lossy().to_string());
+                j.registry_revision = Some(rev);
+                j.metrics = Some(metrics);
+            });
+        }
+        Err(err) => {
+            tracing::error!(job_id = %job_id, "native in-server training failed: {err}");
+            update_job(job_id, |j| {
                 j.status = FinetuneStatus::Failed;
                 j.elapsed_ms = Some(elapsed);
                 j.error = Some(err.to_string());

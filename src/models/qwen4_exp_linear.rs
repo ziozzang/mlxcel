@@ -56,6 +56,9 @@ pub(super) fn row_invariant_projection(
     linear: &UnifiedLinear,
     x: &MlxArray,
 ) -> UniquePtr<MlxArray> {
+    if crate::special::ple_trainer::is_autograd_active() {
+        return linear.forward(x);
+    }
     let shape = mlxcel_core::array_shape(x);
     let UnifiedLinear::Quantized { weight, bias } = linear else {
         return linear.forward(x);

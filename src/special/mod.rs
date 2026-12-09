@@ -14,6 +14,7 @@ pub mod disk_cache;
 pub mod finetune;
 pub mod persona_cartridge;
 pub mod ple_overlay;
+pub mod ple_trainer;
 pub mod rank2_adapter;
 pub mod registry;
 pub mod routes;
