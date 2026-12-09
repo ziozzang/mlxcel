@@ -391,12 +391,14 @@ impl BatchScheduler {
                     self.run_next_prompt_cache_warmup();
                     self.publish_metrics();
                 }
-                BatchSchedulerAction::Idle if crate::special::ple_trainer::has_pending_work() => {
-                    // Time-sliced native in-server N-gram PLE training: runs one
-                    // AdamW VJP step (~200 ms) per idle tick, yielding immediately
-                    // to any foreground inference requests between steps.
+                BatchSchedulerAction::Idle
+                    if crate::special::has_pending_background_training() =>
+                {
+                    // Time-sliced native in-server training (N-gram PLE or model-agnostic
+                    // Heretic contrast): runs one micro-tick per idle slot, yielding
+                    // immediately to any foreground inference requests between ticks.
                     self.discard_lookahead();
-                    crate::special::ple_trainer::run_one_step(
+                    crate::special::run_one_background_training_tick(
                         self.engine.model(),
                         &self.tokenizer,
                     );
@@ -412,7 +414,7 @@ impl BatchScheduler {
                     let poll_step = std::time::Duration::from_millis(50);
                     let deadline = self.sleep_idle.map(|w| Instant::now() + w);
                     let received = loop {
-                        if crate::special::ple_trainer::has_pending_work() {
+                        if crate::special::has_pending_background_training() {
                             break Err(None);
                         }
                         let wait = match deadline {

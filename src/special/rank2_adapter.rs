@@ -303,15 +303,24 @@ pub fn apply_active_rank2_current_layer(
     }
 }
 
-/// Apply all mingled Rank-2 / directional terms bound to `(layer_idx, site)`.
+/// Apply all mingled Rank-2 / Heretic directional terms bound to `(layer_idx, site)`.
 ///
-/// Fast path: when no active profile or no terms exist for `(layer_idx, site)`,
-/// returns `branch` untouched with zero GPU operations.
+/// Also dispatches thread-local Heretic trainer tap capture and trial overrides when
+/// a native in-server contrast training job is active on this thread.
+///
+/// Fast path: when no trainer hook and no active profile or no terms exist for
+/// `(layer_idx, site)`, returns `branch` untouched with zero GPU operations.
 pub fn apply_active_rank2_site(
     layer_idx: usize,
     site: BranchSite,
     branch: UniquePtr<MlxArray>,
 ) -> UniquePtr<MlxArray> {
+    if let Some(intercepted) =
+        crate::special::heretic_trainer::intercept_branch(layer_idx, site, &branch)
+    {
+        return intercepted;
+    }
+
     let Some(profile) = super::current_profile() else {
         return branch;
     };

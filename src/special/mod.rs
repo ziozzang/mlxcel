@@ -12,6 +12,7 @@
 pub mod decoding_policy;
 pub mod disk_cache;
 pub mod finetune;
+pub mod heretic_trainer;
 pub mod persona_cartridge;
 pub mod ple_overlay;
 pub mod ple_trainer;
@@ -74,4 +75,37 @@ pub fn profiles_batch_compatible(
     let salt_a = a.and_then(|p| p.adapter_cache_salt.as_deref());
     let salt_b = b.and_then(|p| p.adapter_cache_salt.as_deref());
     salt_a == salt_b
+}
+
+/// Lock-free check polled by `BatchScheduler::run` on idle ticks for any native
+/// in-server background training work (N-gram PLE or model-agnostic Heretic).
+#[inline]
+pub fn has_pending_background_training() -> bool {
+    ple_trainer::has_pending_work() || heretic_trainer::has_pending_work()
+}
+
+/// Execute one time-sliced micro-tick of native in-server training (alternating
+/// fairly between Heretic contrast jobs and N-gram PLE jobs when both are queued).
+pub fn run_one_background_training_tick(
+    model: &crate::LoadedModel,
+    tokenizer: &crate::tokenizer::MlxcelTokenizer,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static TURN_HERETIC: AtomicBool = AtomicBool::new(false);
+
+    let ple = ple_trainer::has_pending_work();
+    let her = heretic_trainer::has_pending_work();
+    match (ple, her) {
+        (true, true) => {
+            let pick_her = TURN_HERETIC.fetch_xor(true, Ordering::Relaxed);
+            if pick_her {
+                heretic_trainer::run_one_tick(model, tokenizer);
+            } else {
+                ple_trainer::run_one_step(model, tokenizer);
+            }
+        }
+        (true, false) => ple_trainer::run_one_step(model, tokenizer),
+        (false, true) => heretic_trainer::run_one_tick(model, tokenizer),
+        (false, false) => {}
+    }
 }

@@ -87,6 +87,12 @@ pub struct TrainingCriteria {
     /// Relative weight on the forget-suppression term in contrastive unlearn+replace (default `1.0`).
     #[serde(default)]
     pub forget_weight: Option<f32>,
+    /// Target refusal/suppress probability for Heretic contrast early-stopping (e.g. `0.05`).
+    #[serde(default)]
+    pub target_refusal_prob: Option<f32>,
+    /// Maximum acceptable retain KL divergence ceiling for Heretic contrast optimization.
+    #[serde(default)]
+    pub kl_ceiling: Option<f32>,
 }
 
 /// Mini-batch gradient accumulation and learning-rate schedule controls.
@@ -139,6 +145,12 @@ pub struct FinetuneProgress {
     pub lr: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_loss: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kl_div: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal_prob: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub param_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
 }
@@ -297,8 +309,23 @@ pub async fn post_finetune(Json(req): Json<FinetuneRequest>) -> Response {
         uuid::Uuid::new_v4().simple().to_string().chars().take(6).collect::<String>()
     );
 
-    let native_dataset = if req.module_type == AdapterKind::PleOverlay {
+    let native_ple = if req.module_type == AdapterKind::PleOverlay {
         match super::ple_trainer::parse_dataset_if_native(&req) {
+            Ok(ds) => ds,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": err })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+
+    let native_heretic = if req.module_type == AdapterKind::Rank2Diff {
+        match super::heretic_trainer::parse_heretic_if_native(&req) {
             Ok(ds) => ds,
             Err(err) => {
                 return (
@@ -332,11 +359,16 @@ pub async fn post_finetune(Json(req): Json<FinetuneRequest>) -> Response {
     }
 
     let jid = job_id.clone();
-    if let Some(dataset) = native_dataset {
+    if let Some(dataset) = native_ple {
         let out_dir = adapters_output_dir();
         let artifact_path = out_dir.join(format!("{}.ple", req.adapter_name));
         update_job(&jid, |j| j.status = FinetuneStatus::Running);
         super::ple_trainer::enqueue_native_ple_job(jid, req, artifact_path, dataset);
+    } else if let Some(dataset) = native_heretic {
+        let out_dir = adapters_output_dir();
+        let artifact_path = out_dir.join(format!("{}.safetensors", req.adapter_name));
+        update_job(&jid, |j| j.status = FinetuneStatus::Running);
+        super::heretic_trainer::enqueue_native_heretic_job(jid, req, artifact_path, dataset);
     } else {
         tokio::task::spawn_blocking(move || run_finetune_job(jid, req));
     }

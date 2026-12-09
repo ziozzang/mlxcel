@@ -1415,6 +1415,9 @@ fn build_progress(job: &ActivePleJob) -> FinetuneProgress {
         delta_rms: job.last_delta_rms,
         lr: job.last_lr,
         target_loss: job.cfg.target_loss,
+        kl_div: None,
+        refusal_prob: None,
+        param_count: None,
         stop_reason: job.stop_reason.clone(),
     }
 }
