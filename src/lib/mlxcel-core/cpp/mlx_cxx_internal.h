@@ -37,6 +37,10 @@ namespace mlx_cxx {
 
 using namespace mlx::core;
 
+// Non-zero while `mlxcel_vjp_scalar_1` is tracing a reverse-mode VJP graph on
+// the current thread. Zero during all normal inference (0 overhead).
+extern thread_local int g_vjp_trace_depth;
+
 // Helper to convert rust slice to std::vector<int32_t> (Shape)
 inline Shape to_shape(rust::Slice<const int32_t> slice) {
     return Shape(slice.begin(), slice.end());

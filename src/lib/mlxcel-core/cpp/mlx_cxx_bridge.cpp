@@ -3447,7 +3447,8 @@ std::unique_ptr<MlxArray> transformer_layer_forward(
 
 // Advanced indexing operations.
 std::unique_ptr<MlxArray> take(const MlxArray& a, const MlxArray& indices, int32_t axis) {
-    return std::make_unique<MlxArray>(mlx::core::take(a.inner, indices.inner, axis));
+    auto idx = g_vjp_trace_depth > 0 ? mlx::core::stop_gradient(indices.inner) : indices.inner;
+    return std::make_unique<MlxArray>(mlx::core::take(a.inner, idx, axis));
 }
 
 std::unique_ptr<MlxArray> gather(
@@ -3476,7 +3477,8 @@ std::unique_ptr<MlxArray> gather(
 }
 
 std::unique_ptr<MlxArray> take_along_axis(const MlxArray& a, const MlxArray& indices, int32_t axis) {
-    return std::make_unique<MlxArray>(mlx::core::take_along_axis(a.inner, indices.inner, axis));
+    auto idx = g_vjp_trace_depth > 0 ? mlx::core::stop_gradient(indices.inner) : indices.inner;
+    return std::make_unique<MlxArray>(mlx::core::take_along_axis(a.inner, idx, axis));
 }
 
 std::unique_ptr<MlxArray> put_along_axis(const MlxArray& a, const MlxArray& indices,
@@ -3683,11 +3685,15 @@ std::unique_ptr<MlxArray> searchsorted(
 }
 
 std::unique_ptr<MlxArray> argsort(const MlxArray& a, int32_t axis) {
-    return std::make_unique<MlxArray>(mlx::core::argsort(a.inner, axis));
+    auto out = mlx::core::argsort(a.inner, axis);
+    if (g_vjp_trace_depth > 0) out = mlx::core::stop_gradient(out);
+    return std::make_unique<MlxArray>(std::move(out));
 }
 
 std::unique_ptr<MlxArray> argpartition(const MlxArray& a, int32_t kth, int32_t axis) {
-    return std::make_unique<MlxArray>(mlx::core::argpartition(a.inner, kth, axis));
+    auto out = mlx::core::argpartition(a.inner, kth, axis);
+    if (g_vjp_trace_depth > 0) out = mlx::core::stop_gradient(out);
+    return std::make_unique<MlxArray>(std::move(out));
 }
 
 std::unique_ptr<MlxArray> argmin(const MlxArray& a, int32_t axis, bool keepdims) {
@@ -3883,8 +3889,12 @@ std::unique_ptr<MlxArray> gather_mm(
     const MlxArray* rhs_indices,
     bool sorted_indices
 ) {
-    std::optional<array> lhs_opt = lhs_indices ? std::optional(lhs_indices->inner) : std::nullopt;
-    std::optional<array> rhs_opt = rhs_indices ? std::optional(rhs_indices->inner) : std::nullopt;
+    std::optional<array> lhs_opt = lhs_indices
+        ? std::optional(g_vjp_trace_depth > 0 ? mlx::core::stop_gradient(lhs_indices->inner) : lhs_indices->inner)
+        : std::nullopt;
+    std::optional<array> rhs_opt = rhs_indices
+        ? std::optional(g_vjp_trace_depth > 0 ? mlx::core::stop_gradient(rhs_indices->inner) : rhs_indices->inner)
+        : std::nullopt;
 
     return std::make_unique<MlxArray>(mlx::core::gather_mm(
         a.inner, b.inner, lhs_opt, rhs_opt, sorted_indices
@@ -3906,8 +3916,12 @@ std::unique_ptr<MlxArray> gather_qmm(
     const MlxArray* global_scale
 ) {
     bool is_affine = (mode.size() == 6 && std::memcmp(mode.data(), "affine", 6) == 0);
-    std::optional<array> lhs_opt = lhs_indices ? std::optional(lhs_indices->inner) : std::nullopt;
-    std::optional<array> rhs_opt = rhs_indices ? std::optional(rhs_indices->inner) : std::nullopt;
+    std::optional<array> lhs_opt = lhs_indices
+        ? std::optional(g_vjp_trace_depth > 0 ? mlx::core::stop_gradient(lhs_indices->inner) : lhs_indices->inner)
+        : std::nullopt;
+    std::optional<array> rhs_opt = rhs_indices
+        ? std::optional(g_vjp_trace_depth > 0 ? mlx::core::stop_gradient(rhs_indices->inner) : rhs_indices->inner)
+        : std::nullopt;
     // MLX-native per-expert NVFP4 tensor scale (issue #2351). Null for every
     // caller but `SwitchLinear`, which validates mode, shape and stream at load.
     std::optional<array> gs_opt = global_scale ? std::optional(global_scale->inner) : std::nullopt;

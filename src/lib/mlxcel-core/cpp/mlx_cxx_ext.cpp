@@ -839,4 +839,75 @@ std::unique_ptr<MlxArray> steel_outputs_take_hot(Turbo4DelegatedSteelOutputs& o)
     return std::move(o.out_hot);
 }
 
+thread_local int g_vjp_trace_depth = 0;
+
 }  // namespace mlx_cxx
+
+extern "C" {
+
+typedef mlx_cxx::MlxArray* (*MlxcelVjpLossFn)(const mlx_cxx::MlxArray* primal, void* ctx);
+
+// Reverse-mode VJP for a single primal tensor -> scalar loss (`f32`).
+// Temporarily disables MLX graph compilation inside the trace so compiled
+// helper lambdas execute as eager differentiable ops, then restores compile
+// state via RAII even on exception.
+int32_t mlxcel_vjp_scalar_1(
+    const mlx_cxx::MlxArray* primal,
+    MlxcelVjpLossFn loss_fn,
+    void* ctx,
+    mlx_cxx::MlxArray** out_loss,
+    mlx_cxx::MlxArray** out_grad,
+    char* err_buf,
+    size_t err_cap
+) {
+    struct VjpScopeGuard {
+        VjpScopeGuard() {
+            mlx::core::disable_compile();
+            ++mlx_cxx::g_vjp_trace_depth;
+        }
+        ~VjpScopeGuard() {
+            --mlx_cxx::g_vjp_trace_depth;
+            mlx::core::enable_compile();
+        }
+    } guard;
+    try {
+        auto fn = [loss_fn, ctx](const std::vector<mlx::core::array>& inputs)
+            -> std::vector<mlx::core::array> {
+            mlx_cxx::MlxArray wrapped(inputs[0]);
+            mlx_cxx::MlxArray* res = loss_fn(&wrapped, ctx);
+            if (!res) {
+                throw std::runtime_error("mlxcel_vjp_scalar_1: Rust loss callback returned null");
+            }
+            mlx::core::array loss_arr = res->inner;
+            delete res;
+            return {loss_arr};
+        };
+        std::vector<mlx::core::array> primals = {primal->inner};
+        std::vector<mlx::core::array> cotangents = {
+            mlx::core::array(1.0f, mlx::core::float32)
+        };
+        auto [outputs, vjps] = mlx::core::vjp(fn, primals, cotangents);
+        auto loss_f32 = mlx::core::astype(outputs[0], mlx::core::float32);
+        auto grad_f32 = mlx::core::astype(vjps[0], mlx::core::float32);
+        // Evaluate loss and gradient together inside VjpScopeGuard while compile
+        // is disabled, matching `mx.eval(lval, gval)` in MLX Python trainers.
+        mlx::core::eval({loss_f32, grad_f32});
+        *out_loss = new mlx_cxx::MlxArray(std::move(loss_f32));
+        *out_grad = new mlx_cxx::MlxArray(std::move(grad_f32));
+        return 0;
+    } catch (const std::exception& e) {
+        if (err_buf && err_cap > 0) {
+            std::strncpy(err_buf, e.what(), err_cap - 1);
+            err_buf[err_cap - 1] = '\0';
+        }
+        return -1;
+    } catch (...) {
+        if (err_buf && err_cap > 0) {
+            std::strncpy(err_buf, "unknown C++ exception in mlx::core::vjp", err_cap - 1);
+            err_buf[err_cap - 1] = '\0';
+        }
+        return -1;
+    }
+}
+
+}  // extern "C"

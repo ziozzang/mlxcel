@@ -4324,8 +4324,8 @@ pub fn is_gpu_available() -> bool {
 // Re-export cxx::UniquePtr for consumers of this crate
 pub use cxx::UniquePtr;
 pub use ops::{
-    concatenate, concatenate_many, divide_scalar, multiply_scalar, stack, stack_owned, wht,
-    wht_scaled,
+    concatenate, concatenate_many, divide_scalar, multiply_scalar, stack, stack_owned,
+    value_and_grad_1, wht, wht_scaled,
 };
 
 // Re-export sampling primitives needed by generation-loop wiring (B8) and server layers.
