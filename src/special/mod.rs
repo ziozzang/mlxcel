@@ -11,6 +11,7 @@
 
 pub mod decoding_policy;
 pub mod ple_overlay;
+pub mod rank2_adapter;
 pub mod registry;
 pub mod routes;
 

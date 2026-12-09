@@ -132,6 +132,8 @@ pub struct ResolvedProfile {
     pub ple_overlay: Option<Arc<super::ple_overlay::PleOverlayTable>>,
     /// Resolved `(path, alpha)` pairs for mingled Rank-2 diff adapters.
     pub resolved_rank2: Vec<(PathBuf, f32)>,
+    /// Pre-loaded mingled Rank-2 output-projection diff adapters.
+    pub rank2_adapters: Option<Arc<super::rank2_adapter::Rank2AdapterSet>>,
     /// Resolved `(path, gamma, refusal_text)` for the Persona Cartridge, if any.
     pub resolved_persona: Option<(PathBuf, f32, String)>,
 }
@@ -460,6 +462,27 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             }
         };
 
+        let rank2_adapters = if rank2.is_empty() {
+            None
+        } else {
+            match super::rank2_adapter::Rank2AdapterSet::load_mingled(&rank2) {
+                Ok(set) if !set.by_layer.is_empty() => {
+                    tracing::info!(
+                        profile = %name,
+                        adapters = set.adapter_count,
+                        layers = set.by_layer.len(),
+                        "loaded mingled Rank-2 output-projection diff adapters"
+                    );
+                    Some(set)
+                }
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::warn!(profile = %name, "failed to load Rank-2 adapters: {err}");
+                    None
+                }
+            }
+        };
+
         let adapter_cache_salt = compute_adapter_cache_salt(&ple_paths, &rank2, persona.as_ref());
         out.insert(
             name.clone(),
@@ -472,6 +495,7 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
                 resolved_ple_paths: ple_paths,
                 ple_overlay,
                 resolved_rank2: rank2,
+                rank2_adapters,
                 resolved_persona: persona,
             }),
         );

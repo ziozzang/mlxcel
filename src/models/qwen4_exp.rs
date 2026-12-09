@@ -327,6 +327,8 @@ enum Mixer {
 /// Used by: [`Qwen4ExpModel`], the `qwen4_exp_mtp` drafter (one QSA layer
 /// loaded under the `layers.0` prefix).
 pub(crate) struct DecoderLayer {
+    layer_idx: usize,
+    is_trunk: bool,
     mixer: Mixer,
     ple: Option<PleLayer>,
     mlp: Qwen4ExpMoeBlock,
@@ -367,6 +369,8 @@ impl DecoderLayer {
             None => None,
         };
         Ok(Self {
+            layer_idx,
+            is_trunk: prefix.starts_with("model."),
             mixer,
             ple,
             mlp: Qwen4ExpMoeBlock::from_weights(weights, config, &format!("{prefix}.mlp"))?,
@@ -487,6 +491,11 @@ impl DecoderLayer {
                 None => LayerCapture::Attention,
             });
         }
+        let branch = if self.is_trunk {
+            crate::special::rank2_adapter::apply_active_rank2(self.layer_idx, branch)
+        } else {
+            branch
+        };
         trace::record("mixer branch", &branch);
         let hidden = self.attn_hyper_connection.inject(&branch, &hidden, &inject);
         trace::record("after mixer", &hidden);
@@ -494,6 +503,11 @@ impl DecoderLayer {
         let (mixed, inject) = self.mlp_hyper_connection.split(&hidden, exact);
         trace::record("mlp mixed", &mixed);
         let branch = self.mlp.forward(&mixed, exact);
+        let branch = if self.is_trunk {
+            crate::special::rank2_adapter::apply_active_rank2(self.layer_idx, branch)
+        } else {
+            branch
+        };
         trace::record("mlp branch", &branch);
         let out = self.mlp_hyper_connection.inject(&branch, &hidden, &inject);
         trace::record("after mlp", &out);
