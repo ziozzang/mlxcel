@@ -654,6 +654,27 @@ impl BatchScheduler {
 
         let retention = self.resolve_sequence_retention(&options, &prompt_tokens);
 
+        // Model-agnostic decoding policy fallback: if a route did not resolve
+        // one explicitly (e.g., Anthropic / Responses / native routes), inherit
+        // the server-wide `defaults` policy so every model and endpoint gets
+        // config-driven `script_mask` and `dual_temp` automatically.
+        let decoding_policy = match options.decoding_policy.clone() {
+            Some(p) => Some(p),
+            None => {
+                let defaults = crate::special::global_registry().defaults_policy();
+                if defaults.is_empty() {
+                    None
+                } else {
+                    crate::special::decoding_policy::apply_script_mask(
+                        &defaults,
+                        &self.tokenizer,
+                        &mut sampling.token_bias,
+                    );
+                    Some(defaults)
+                }
+            }
+        };
+
         let sampler = RowSampler::new(&sampling);
         let seq = SequenceInfo {
             routed: None,
@@ -667,6 +688,7 @@ impl BatchScheduler {
             priority: options.priority,
             lora_scales: options.lora_scales.clone(),
             special_profile: options.special_profile.clone(),
+            decoding_policy,
             logprobs_config: options.logprobs,
             vlm_embeddings,
             images,

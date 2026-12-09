@@ -69,6 +69,14 @@ pub(crate) async fn admit_chat_request(
     state: &AppState,
     request: &mut ChatCompletionRequest,
 ) -> Result<ChatAdmission, ErrorResponse> {
+    // Apply model-agnostic decoding policy default_reasoning_effort (works for
+    // both the base model via `defaults` and virtual profiles via `policy`).
+    if request.reasoning_effort.is_none() {
+        let policy = crate::special::global_registry().resolve_decoding_policy(&request.model);
+        if let Some(effort) = policy.default_reasoning_effort.as_ref() {
+            request.reasoning_effort = Some(effort.clone());
+        }
+    }
     let live = state.live();
     // Reject requests with no effective input before any other validation or
     // model dispatch (issue #773).
@@ -238,6 +246,21 @@ pub(crate) async fn prepare_chat_generation<'r>(
     );
     options.priority = priority;
     options.special_profile = crate::special::global_registry().resolve(&request.model);
+    let decoding_policy = crate::special::global_registry().resolve_decoding_policy(&request.model);
+    if !decoding_policy.is_empty() {
+        crate::special::decoding_policy::apply_script_mask(
+            &decoding_policy,
+            &state.tokenizer,
+            &mut options.sampling.token_bias,
+        );
+        crate::special::decoding_policy::apply_initial_dual_temp(
+            &decoding_policy,
+            request.params.temperature.is_some(),
+            primed_open_thinking,
+            &mut options.sampling,
+        );
+        options.decoding_policy = Some(decoding_policy);
+    }
     options.reasoning_budget = budget_override;
     options.prompt_cache_ctx = prompt_cache_ctx;
     // Per-request Gemma 4 image soft-token budget, validated by preparation.

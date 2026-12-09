@@ -313,6 +313,7 @@ pub(super) fn options(max_tokens: usize) -> ServerGenerateOptions {
         priority: RequestPriority::Normal,
         lora_scales: None,
         special_profile: None,
+        decoding_policy: None,
         logprobs: Default::default(),
         reasoning_budget: ReasoningBudgetOverride::InheritServerDefault,
         thinking_enter_block_on_start: false,

@@ -513,6 +513,7 @@ pub(crate) fn build_server_generate_options_with_live(
             .as_ref()
             .map(|set| std::sync::Arc::new(set.server_scales())),
         special_profile: None,
+        decoding_policy: None,
         model_reasoning_effort: None,
     }
 }

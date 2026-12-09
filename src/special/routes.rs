@@ -3,14 +3,16 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-//! HTTP management endpoints for dynamic model-name profiles, adapter
-//! mingling, and live config hot-reload without restarting `mlxcel-server`.
+//! HTTP management endpoints for model-agnostic decoding policies (`defaults` +
+//! `policies`), dynamic model-name profiles, adapter mingling, and live config
+//! hot-reload without restarting `mlxcel-server`.
 
 use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use serde::Deserialize;
 
+use super::decoding_policy::DecodingPolicySpec;
 use super::registry::{AdapterEntry, ProfileSpec};
 
 #[derive(Debug, Deserialize)]
@@ -25,6 +27,13 @@ pub struct UpsertProfileRequest {
     pub name: String,
     #[serde(flatten)]
     pub spec: ProfileSpec,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertPolicyRequest {
+    pub name: String,
+    #[serde(flatten)]
+    pub policy: DecodingPolicySpec,
 }
 
 /// GET /v1/special/profiles
@@ -42,6 +51,8 @@ pub async fn get_profiles() -> Json<serde_json::Value> {
                 "ple_overlays": p.spec.ple_overlays,
                 "rank2_adapters": p.spec.rank2_adapters,
                 "persona_cartridge": p.spec.persona_cartridge,
+                "policy": p.spec.policy,
+                "effective_decoding_policy": *p.decoding_policy,
                 "description": p.spec.description,
             })
         })
@@ -49,9 +60,79 @@ pub async fn get_profiles() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "revision": reg.revision(),
         "config_path": reg.config_path().map(|p| p.to_string_lossy().to_string()),
+        "defaults": cfg.defaults,
+        "policies": cfg.policies,
         "adapters": cfg.adapters,
         "profiles": profiles,
     }))
+}
+
+/// GET /v1/special/defaults
+pub async fn get_defaults() -> Json<serde_json::Value> {
+    let reg = super::global_registry();
+    Json(serde_json::json!({
+        "revision": reg.revision(),
+        "defaults": *reg.defaults_policy(),
+    }))
+}
+
+/// POST /v1/special/defaults
+pub async fn post_defaults(Json(policy): Json<DecodingPolicySpec>) -> Response {
+    let reg = super::global_registry();
+    match reg.set_defaults(policy) {
+        Ok(revision) => Json(serde_json::json!({
+            "status": "ok",
+            "revision": revision,
+            "defaults": *reg.defaults_policy(),
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /v1/special/policies
+pub async fn post_policy(Json(req): Json<UpsertPolicyRequest>) -> Response {
+    let reg = super::global_registry();
+    match reg.upsert_policy(req.name.clone(), req.policy) {
+        Ok(revision) => Json(serde_json::json!({
+            "status": "ok",
+            "policy": req.name,
+            "revision": revision,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// DELETE /v1/special/policies/{name}
+pub async fn delete_policy(Path(name): Path<String>) -> Response {
+    let reg = super::global_registry();
+    match reg.delete_policy(&name) {
+        Ok(true) => Json(serde_json::json!({
+            "status": "deleted",
+            "policy": name,
+            "revision": reg.revision(),
+        }))
+        .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("policy '{name}' not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 /// POST /v1/special/adapters

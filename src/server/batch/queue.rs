@@ -372,6 +372,7 @@ mod tests {
             priority,
             lora_scales: None,
             special_profile: None,
+            decoding_policy: None,
             logprobs_config: Default::default(),
             vlm_embeddings: None,
             images: Vec::new(),

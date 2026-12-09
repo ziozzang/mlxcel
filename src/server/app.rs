@@ -567,7 +567,23 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         get(routes::get_lora_adapters).post(routes::post_lora_adapters),
     ));
 
-    // Special dynamic model-name profiles, adapter mingling, and hot-reload API.
+    // Special dynamic model-name profiles, model-agnostic decoding policies,
+    // adapter mingling, and hot-reload API.
+    inventory.push(reg(
+        "/v1/special/defaults",
+        Method::POST,
+        get(crate::special::routes::get_defaults).post(crate::special::routes::post_defaults),
+    ));
+    inventory.push(reg(
+        "/v1/special/policies",
+        Method::POST,
+        post(crate::special::routes::post_policy),
+    ));
+    inventory.push(reg(
+        "/v1/special/policies/{name}",
+        Method::DELETE,
+        axum::routing::delete(crate::special::routes::delete_policy),
+    ));
     inventory.push(reg(
         "/v1/special/profiles",
         Method::POST,

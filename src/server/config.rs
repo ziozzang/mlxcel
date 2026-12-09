@@ -349,9 +349,12 @@ pub struct ServerGenerateOptions {
     /// concurrent `POST /lora-adapters` never changes a generation already
     /// in flight.
     pub lora_scales: Option<std::sync::Arc<Vec<f32>>>,
-    /// Active dynamic model-name special profile (PLE overlays, Rank-2 diff
-    /// adapters, Persona Cartridge, dual-phase thinking temp, CJK mask).
+    /// Active dynamic model-name special profile (weight/activation adapters:
+    /// PLE overlays, Rank-2 diff adapters, Persona Cartridge).
     pub special_profile: Option<std::sync::Arc<crate::special::ResolvedProfile>>,
+    /// Active model-agnostic decoding policy (dual-phase thinking temperature,
+    /// Unicode script logit mask, default reasoning effort).
+    pub decoding_policy: Option<std::sync::Arc<crate::special::DecodingPolicySpec>>,
     /// b10621 grammar surfaces in effect for this request (#1485): the GBNF or
     /// schema the constraint above was compiled from, plus the lazy-trigger
     /// declaration.

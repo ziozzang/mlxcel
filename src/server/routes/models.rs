@@ -189,6 +189,8 @@ fn model_cards(state: &AppState) -> Vec<serde_json::Value> {
                     "ple_overlays": profile.spec.ple_overlays,
                     "rank2_adapters": profile.spec.rank2_adapters,
                     "persona_cartridge": profile.spec.persona_cartridge,
+                    "policy": profile.spec.policy,
+                    "effective_decoding_policy": *profile.decoding_policy,
                     "description": profile.spec.description,
                 },
             }));

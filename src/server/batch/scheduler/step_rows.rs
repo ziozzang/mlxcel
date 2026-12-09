@@ -158,6 +158,19 @@ pub(crate) fn step_row<'s>(
         let gate = fused_gate(seq);
         (gate.needs_mask, gate.needs_override)
     };
+    // Model-agnostic dual-phase thinking temperature (`think_temp -> answer_temp`):
+    // synced with native `ThinkingState` (works for every model's thinking markers)
+    // and configurable `close_tags` fallback.
+    if let Some(policy) = seq.decoding_policy.as_ref() {
+        crate::special::decoding_policy::maybe_switch_dual_temp(
+            policy,
+            &seq.thinking,
+            &seq.generated_tokens,
+            tokenizer,
+            &mut seq.sampling,
+        );
+    }
+
     let SequenceInfo {
         seq_id,
         sampler,

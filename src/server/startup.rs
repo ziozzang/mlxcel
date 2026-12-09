@@ -2427,6 +2427,7 @@ pub(crate) fn warmup_model(model_provider: &ModelProvider) -> Result<()> {
             priority: crate::server::batch::RequestPriority::Normal,
             lora_scales: None,
             special_profile: None,
+            decoding_policy: None,
             logprobs: Default::default(),
             dry_breaker_strings: None,
             logit_bias: Vec::new(),

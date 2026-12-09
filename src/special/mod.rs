@@ -3,17 +3,20 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-//! Dynamic model-name profile registry, adapter mingling, and hot-reload runtime.
+//! Dynamic model-name profile registry, model-agnostic decoding policies,
+//! adapter mingling, and hot-reload runtime.
 //!
 //! Isolated under `src/special/` to minimize upstream merge surface and allow
 //! each feature to be submitted as an independent PR.
 
+pub mod decoding_policy;
 pub mod registry;
 pub mod routes;
 
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
+pub use decoding_policy::{DecodingPolicySpec, DualTempSpec, ScriptMaskSpec};
 pub use registry::{
     AdapterEntry, AdapterKind, ProfileSpec, Rank2Binding, ResolvedProfile, SpecialConfigFile,
     SpecialRegistry,
@@ -21,8 +24,8 @@ pub use registry::{
 
 static GLOBAL_REGISTRY: OnceLock<Arc<SpecialRegistry>> = OnceLock::new();
 
-/// Process-wide special profile registry, initialized lazily from
-/// `MLXCEL_SPECIAL_PROFILES` if set (or an empty live-mutable registry).
+/// Process-wide special profile & decoding-policy registry, initialized lazily
+/// from `MLXCEL_SPECIAL_PROFILES` if set (or an empty live-mutable registry).
 pub fn global_registry() -> &'static Arc<SpecialRegistry> {
     GLOBAL_REGISTRY.get_or_init(|| {
         let path = std::env::var("MLXCEL_SPECIAL_PROFILES")
@@ -56,7 +59,8 @@ pub fn current_profile() -> Option<Arc<ResolvedProfile>> {
 /// Compare two optional resolved profiles for scheduler batch compatibility.
 ///
 /// Only differences in **weight/activation adapter bindings** (`adapter_cache_salt`)
-/// separate forward passes.
+/// separate forward passes; model-agnostic decoding policies (`dual_temp`,
+/// `script_mask`, `default_reasoning_effort`) never split batches or invalidate KV.
 pub fn profiles_batch_compatible(
     a: Option<&Arc<ResolvedProfile>>,
     b: Option<&Arc<ResolvedProfile>>,

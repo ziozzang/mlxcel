@@ -3,8 +3,15 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-//! Config-driven & live hot-reloadable registry of reusable attachable adapters
-//! and dynamic virtual model profiles (supporting multi-adapter mingling).
+//! Config-driven & live hot-reloadable registry with clean separation between:
+//!
+//! 1. **Model-agnostic decoding policies** (`defaults` + named `policies`):
+//!    dual-phase thinking temperature, Unicode script logit masks, and default
+//!    reasoning effort. Apply to **any model** (including the base model) and
+//!    never invalidate KV caches or split scheduler batches.
+//! 2. **Attachable weight/activation adapters & virtual model profiles**
+//!    (`adapters` + `profiles`): PLE overlays, Rank-2 diff adapters, and
+//!    Persona Cartridges mingled per virtual model name.
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
@@ -15,6 +22,8 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+use super::decoding_policy::DecodingPolicySpec;
 
 /// Supported lightweight attachable module kinds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +68,10 @@ fn default_one_f32() -> f32 {
 
 /// Declarative definition of one virtual model name exposed via `/v1/models`
 /// and routed on `/v1/chat/completions` & `/v1/completions`.
+///
+/// Strictly separated from decoding controls: only declares attachable
+/// weight/activation modules and an optional reference to a named `policy`
+/// from top-level `policies` (inheriting `defaults` when omitted).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProfileSpec {
     #[serde(default)]
@@ -79,15 +92,24 @@ pub struct ProfileSpec {
     /// Optional override of 0-token refusal message.
     #[serde(default)]
     pub refusal_text: Option<String>,
+    /// Optional named decoding policy from top-level `policies` (merged over `defaults`).
+    #[serde(default)]
+    pub policy: Option<String>,
 }
 
 /// Top-level JSON config schema (`special_profiles.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpecialConfigFile {
+    /// Server-wide default decoding policy applied to ALL models (base model included).
+    #[serde(default)]
+    pub defaults: DecodingPolicySpec,
+    /// Named reusable model-agnostic decoding policies.
+    #[serde(default)]
+    pub policies: BTreeMap<String, DecodingPolicySpec>,
     /// Reusable attachable weight/activation adapter modules.
     #[serde(default)]
     pub adapters: BTreeMap<String, AdapterEntry>,
-    /// Dynamic virtual model profiles (adapter mingling).
+    /// Dynamic virtual model profiles (adapter mingling + optional policy reference).
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileSpec>,
 }
@@ -102,6 +124,8 @@ pub struct ResolvedProfile {
     /// sharing and batching with the base model).
     pub adapter_cache_salt: Option<String>,
     pub spec: ProfileSpec,
+    /// Effective model-agnostic decoding policy (`defaults` merged with `spec.policy`).
+    pub decoding_policy: Arc<DecodingPolicySpec>,
     /// Resolved `.ple` overlay file paths in mingle order.
     pub resolved_ple_paths: Vec<PathBuf>,
     /// Resolved `(path, alpha)` pairs for mingled Rank-2 diff adapters.
@@ -112,10 +136,11 @@ pub struct ResolvedProfile {
 
 struct RegistryState {
     config: SpecialConfigFile,
+    defaults_policy: Arc<DecodingPolicySpec>,
     resolved: BTreeMap<String, Arc<ResolvedProfile>>,
 }
 
-/// Live hot-reloadable registry of adapters and virtual model profiles.
+/// Live hot-reloadable registry of decoding policies, adapters, and virtual profiles.
 pub struct SpecialRegistry {
     config_path: RwLock<Option<PathBuf>>,
     revision: AtomicU64,
@@ -129,6 +154,7 @@ impl SpecialRegistry {
             revision: AtomicU64::new(0),
             state: RwLock::new(RegistryState {
                 config: SpecialConfigFile::default(),
+                defaults_policy: Arc::new(DecodingPolicySpec::default()),
                 resolved: BTreeMap::new(),
             }),
         }
@@ -154,6 +180,27 @@ impl SpecialRegistry {
         self.state.read().ok()?.resolved.get(model_name).cloned()
     }
 
+    /// Resolve the effective model-agnostic decoding policy for **any** model
+    /// name (base model -> server `defaults`; virtual profile -> `defaults`
+    /// overlaid with the profile's optional named `policy`).
+    pub fn resolve_decoding_policy(&self, model_name: &str) -> Arc<DecodingPolicySpec> {
+        let Ok(guard) = self.state.read() else {
+            return Arc::new(DecodingPolicySpec::default());
+        };
+        if let Some(profile) = guard.resolved.get(model_name) {
+            return Arc::clone(&profile.decoding_policy);
+        }
+        Arc::clone(&guard.defaults_policy)
+    }
+
+    /// Return the server-wide default decoding policy (applies to all models).
+    pub fn defaults_policy(&self) -> Arc<DecodingPolicySpec> {
+        self.state
+            .read()
+            .map(|s| Arc::clone(&s.defaults_policy))
+            .unwrap_or_else(|_| Arc::new(DecodingPolicySpec::default()))
+    }
+
     /// List all registered virtual model profiles.
     pub fn list_profiles(&self) -> Vec<Arc<ResolvedProfile>> {
         self.state
@@ -171,7 +218,7 @@ impl SpecialRegistry {
     }
 
     /// Reload config from disk (if a config path is configured and exists),
-    /// rebuilding all resolved profiles.
+    /// rebuilding all resolved profiles & decoding policies.
     pub fn reload_from_disk(&self) -> Result<u64> {
         let Some(path) = self.config_path() else {
             return Ok(self.revision());
@@ -191,9 +238,39 @@ impl SpecialRegistry {
         tracing::info!(
             revision = rev,
             path = %path.display(),
-            "reloaded special model profiles"
+            "reloaded special model profiles & decoding policies"
         );
         Ok(rev)
+    }
+
+    /// Update the server-wide default decoding policy live (applies to base
+    /// model and all profiles inheriting defaults).
+    pub fn set_defaults(&self, defaults: DecodingPolicySpec) -> Result<u64> {
+        let mut cfg = self.config_snapshot();
+        cfg.defaults = defaults;
+        let rev = self.apply_config(cfg.clone())?;
+        self.persist_if_configured(&cfg)?;
+        Ok(rev)
+    }
+
+    /// Register or update a named model-agnostic decoding policy live.
+    pub fn upsert_policy(&self, name: String, policy: DecodingPolicySpec) -> Result<u64> {
+        let mut cfg = self.config_snapshot();
+        cfg.policies.insert(name, policy);
+        let rev = self.apply_config(cfg.clone())?;
+        self.persist_if_configured(&cfg)?;
+        Ok(rev)
+    }
+
+    /// Delete a named decoding policy live.
+    pub fn delete_policy(&self, name: &str) -> Result<bool> {
+        let mut cfg = self.config_snapshot();
+        let removed = cfg.policies.remove(name).is_some();
+        if removed {
+            self.apply_config(cfg.clone())?;
+            self.persist_if_configured(&cfg)?;
+        }
+        Ok(removed)
     }
 
     /// Register or update a single named adapter, re-resolve all profiles that
@@ -229,12 +306,14 @@ impl SpecialRegistry {
 
     fn apply_config(&self, config: SpecialConfigFile) -> Result<u64> {
         let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let defaults_policy = Arc::new(config.defaults.clone());
         let resolved = resolve_all(&config, rev);
         let mut guard = self
             .state
             .write()
             .map_err(|_| anyhow::anyhow!("special registry lock poisoned"))?;
         guard.config = config;
+        guard.defaults_policy = defaults_policy;
         guard.resolved = resolved;
         Ok(rev)
     }
@@ -256,6 +335,9 @@ impl SpecialRegistry {
     }
 }
 
+/// Compute a deterministic cache/batch salt purely from weight/activation
+/// adapter bindings (and their on-disk file mtime+size so hot-retrained
+/// adapters invalidate stale KV entries, while policy-only changes do NOT).
 fn compute_adapter_cache_salt(
     ple_paths: &[PathBuf],
     rank2: &[(PathBuf, f32)],
@@ -341,6 +423,21 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             }
         });
 
+        let decoding_policy = Arc::new(match spec.policy.as_deref() {
+            Some(policy_name) => match config.policies.get(policy_name) {
+                Some(named) => named.merge_over(&config.defaults),
+                None => {
+                    tracing::warn!(
+                        profile = %name,
+                        policy = %policy_name,
+                        "referenced decoding policy not found; falling back to defaults"
+                    );
+                    config.defaults.clone()
+                }
+            },
+            None => config.defaults.clone(),
+        });
+
         let adapter_cache_salt = compute_adapter_cache_salt(&ple_paths, &rank2, persona.as_ref());
         out.insert(
             name.clone(),
@@ -349,6 +446,7 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
                 revision,
                 adapter_cache_salt,
                 spec: spec.clone(),
+                decoding_policy,
                 resolved_ple_paths: ple_paths,
                 resolved_rank2: rank2,
                 resolved_persona: persona,
@@ -356,4 +454,61 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::special::decoding_policy::{DualTempSpec, ScriptMaskSpec};
+
+    #[test]
+    fn policy_only_profiles_keep_adapter_cache_salt_none_and_batch_with_base() {
+        let reg = SpecialRegistry::new(None);
+        reg.set_defaults(DecodingPolicySpec {
+            default_reasoning_effort: Some("off".into()),
+            script_mask: Some(ScriptMaskSpec {
+                enabled: true,
+                block_ranges: vec!["cjk".into(), "kana".into()],
+            }),
+            dual_temp: Some(DualTempSpec {
+                think_temp: 0.9,
+                answer_temp: 0.6,
+                close_tags: vec![],
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        reg.upsert_policy(
+            "think_high".into(),
+            DecodingPolicySpec {
+                default_reasoning_effort: Some("high".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        reg.upsert_profile(
+            "base-think-high".into(),
+            ProfileSpec {
+                policy: Some("think_high".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Base model inherits server defaults directly (no profile needed).
+        let base_policy = reg.resolve_decoding_policy("any-base-model");
+        assert_eq!(base_policy.default_reasoning_effort.as_deref(), Some("off"));
+        assert!(base_policy.dual_temp.is_some());
+
+        // Policy-only profile overrides reasoning_effort, inherits dual_temp + script_mask,
+        // AND shares KV cache / batch compatibility with the base model!
+        let prof = reg.resolve("base-think-high").unwrap();
+        assert!(prof.adapter_cache_salt.is_none());
+        assert!(crate::special::profiles_batch_compatible(Some(&prof), None));
+        assert_eq!(
+            prof.decoding_policy.default_reasoning_effort.as_deref(),
+            Some("high")
+        );
+        assert!(prof.decoding_policy.dual_temp.is_some());
+    }
 }

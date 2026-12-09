@@ -281,8 +281,10 @@ pub struct SequenceInfo {
     /// `can_batch_with` rule); the scheduler applies the executing group's
     /// snapshot to the shared handles before its forwards.
     pub lora_scales: Option<std::sync::Arc<Vec<f32>>>,
-    /// Resolved dynamic special model profile for this sequence.
+    /// Resolved dynamic special model profile (weight/activation adapters).
     pub special_profile: Option<std::sync::Arc<crate::special::ResolvedProfile>>,
+    /// Resolved model-agnostic decoding policy (dual-phase temp, script mask).
+    pub decoding_policy: Option<std::sync::Arc<crate::special::DecodingPolicySpec>>,
     /// Log probability configuration for this request.
     pub logprobs_config: LogprobsConfig,
 

@@ -310,6 +310,21 @@ async fn non_stream_completion(
         build_generate_options_with_live(&request.params, &state.config, &live, false);
     options.priority = priority;
     options.special_profile = crate::special::global_registry().resolve(&request.model);
+    let decoding_policy = crate::special::global_registry().resolve_decoding_policy(&request.model);
+    if !decoding_policy.is_empty() {
+        crate::special::decoding_policy::apply_script_mask(
+            &decoding_policy,
+            &state.tokenizer,
+            &mut options.sampling.token_bias,
+        );
+        crate::special::decoding_policy::apply_initial_dual_temp(
+            &decoding_policy,
+            request.params.temperature.is_some(),
+            false,
+            &mut options.sampling,
+        );
+        options.decoding_policy = Some(decoding_policy);
+    }
     options.reasoning_budget = budget_override;
     // `/v1/completions` takes a raw prompt just like `/completion`;
     // the request body is not routed through the chat template so the prompt
@@ -431,6 +446,21 @@ async fn stream_completion(
         build_generate_options_with_live(&request.params, &state.config, &live, false);
     options.priority = priority;
     options.special_profile = crate::special::global_registry().resolve(&request.model);
+    let decoding_policy = crate::special::global_registry().resolve_decoding_policy(&request.model);
+    if !decoding_policy.is_empty() {
+        crate::special::decoding_policy::apply_script_mask(
+            &decoding_policy,
+            &state.tokenizer,
+            &mut options.sampling.token_bias,
+        );
+        crate::special::decoding_policy::apply_initial_dual_temp(
+            &decoding_policy,
+            request.params.temperature.is_some(),
+            false,
+            &mut options.sampling,
+        );
+        options.decoding_policy = Some(decoding_policy);
+    }
     options.reasoning_budget = budget_override;
     options.diffusion.diffusing = request.params.diffusion.diffusing;
     // see non_stream_completion — raw-text endpoint, no
