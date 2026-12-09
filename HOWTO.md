@@ -876,34 +876,40 @@ mlxcel-server \
 
 ---
 
-## 14. 어댑티브 Test-Time Compute & 어댑티브 온도 냉각 (`adaptive_loops`)
+## 14. 어댑티브 Test-Time Compute · Auto-Think · 온도 냉각 (`adaptive_loops`)
 
-단일 가상 모델 엔드포인트에서 **프리필 활성화 모니터 점수에 따라 요청별로 동적 루프(+Pseudo-mHC) 깊이와 샘플링 온도(`temperature` / `dual_temp`)를 자동 분기**할 수 있습니다.
-- 단순 잡담/창작 (`score < min_score`): 기본 물리 깊이(예: 40L) + 호출자 온도 그대로 직진 — **오버헤드 0%**
-- **온도 전용 규칙 (예: 환각 냉각 `hallucination >= 0.45 → temperature: 0.05`):** 재프리필 없이 **0ms 지연**으로 토큰 #0 샘플링 직전 즉시 냉각 (모든 모델 아키텍처 범용 지원!)
-- **루프+온도 복합 규칙 (예: `hard_ttc >= 0.40 → 44L Pseudo-mHC + temperature: 0.20`):** 다중 규칙 동시 발동 시 루프는 최고 `min_score` 티어, 온도는 **가장 낮은 안전 온도(`min`)** 가 자동 우선 적용됩니다.
-- 응답 JSON의 `special_adaptive_loop` 필드에 `triggered`, `monitor`, `score`, `physical_layers`, `virtual_layers`, `original_temperature`, `applied_temperature`, `fired_monitors`가 자동 기록됩니다.
+단일 가상 모델 엔드포인트에서 **프리필 활성화 모니터 점수 구간(`[min_score, max_score]`)에 따라 요청별로 동적 루프(+Pseudo-mHC) 깊이, 샘플링 온도(`temperature` / `dual_temp`), 그리고 동적 `rank2_adapters` / `param_patches`(예: Auto-Think 사고 깊이 스티어링)를 자동 분기**할 수 있습니다.
+- 단순 질문/창작 (`max_score` 또는 미발동): 기본 물리 깊이(예: 40L) 직진 — **재프리필 0ms!**
+- **온도·스티어링 전용 규칙 (예: 환각 냉각 `hallucination >= 0.45 → temperature: 0.05` 또는 단순 질문 `max_score: 0.35 → think_budget(-0.10)`):** 재프리필 없이 **0ms 지연**으로 토큰 #0 직전 인플레이스 전환 (모든 모델 아키텍처 범용!)
+- **루프+Auto-Think+온도 복합 규칙 (예: `hard_ttc >= 0.45 → 44L Pseudo-mHC + think_budget(+0.12) + temperature: 0.20`):** 다중 규칙 동시 발동 시 루프는 최고 `min_score` 티어, 온도는 **가장 낮은 안전 온도(`min`)** 가 자동 우선 적용됩니다.
+- 응답 JSON의 `special_adaptive_loop` 필드에 `triggered`, `monitor`, `score`, `physical_layers`, `virtual_layers`, `original_temperature`, `applied_temperature`, `fired_monitors`, `applied_adapters`가 자동 기록됩니다.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/v1/special/profiles \
   -H 'Content-Type: application/json' \
   -d '{
-    "name": "smart-adaptive",
+    "name": "auto-think-ttc",
     "monitors": [
       { "name": "hallucination", "adapter": "hallucination_detector", "threshold": 0.45, "action": "flag" },
-      { "name": "hard_ttc", "adapter": "hard_reasoning_router", "threshold": 0.40, "action": "flag" }
+      { "name": "hard_ttc", "adapter": "hard_reasoning_router", "threshold": 0.45, "action": "flag" }
     ],
     "adaptive_loops": [
+      {
+        "monitor": "hard_ttc",
+        "max_score": 0.35,
+        "rank2_adapters": [{ "name": "think_budget", "alpha": 0.0, "steer_scale": -0.10 }]
+      },
+      {
+        "monitor": "hard_ttc",
+        "min_score": 0.45,
+        "layer_loops": [{ "start": 22, "end": 26, "repeats": 2, "mhc_beta": 0.25 }],
+        "temperature": 0.20,
+        "rank2_adapters": [{ "name": "think_budget", "alpha": 0.0, "steer_scale": 0.12 }]
+      },
       {
         "monitor": "hallucination",
         "min_score": 0.45,
         "temperature": 0.05
-      },
-      {
-        "monitor": "hard_ttc",
-        "min_score": 0.40,
-        "layer_loops": [{ "start": 22, "end": 26, "repeats": 2, "mhc_beta": 0.25 }],
-        "temperature": 0.20
       }
     ]
   }'
