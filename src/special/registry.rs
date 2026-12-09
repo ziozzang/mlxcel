@@ -128,6 +128,8 @@ pub struct ResolvedProfile {
     pub decoding_policy: Arc<DecodingPolicySpec>,
     /// Resolved `.ple` overlay file paths in mingle order.
     pub resolved_ple_paths: Vec<PathBuf>,
+    /// Pre-loaded mingled `SPLE v1` PLE overlay table (zero disk I/O during forward).
+    pub ple_overlay: Option<Arc<super::ple_overlay::PleOverlayTable>>,
     /// Resolved `(path, alpha)` pairs for mingled Rank-2 diff adapters.
     pub resolved_rank2: Vec<(PathBuf, f32)>,
     /// Resolved `(path, gamma, refusal_text)` for the Persona Cartridge, if any.
@@ -438,6 +440,26 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             None => config.defaults.clone(),
         });
 
+        let ple_overlay = if ple_paths.is_empty() {
+            None
+        } else {
+            match super::ple_overlay::PleOverlayTable::load_mingled(&ple_paths) {
+                Ok(tbl) => {
+                    tracing::info!(
+                        profile = %name,
+                        overlays = tbl.source_count,
+                        rows = tbl.rows.len(),
+                        "loaded mingled SPLE v1 PLE overlay"
+                    );
+                    Some(tbl)
+                }
+                Err(err) => {
+                    tracing::warn!(profile = %name, "failed to load PLE overlay: {err}");
+                    None
+                }
+            }
+        };
+
         let adapter_cache_salt = compute_adapter_cache_salt(&ple_paths, &rank2, persona.as_ref());
         out.insert(
             name.clone(),
@@ -448,6 +470,7 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
                 spec: spec.clone(),
                 decoding_policy,
                 resolved_ple_paths: ple_paths,
+                ple_overlay,
                 resolved_rank2: rank2,
                 resolved_persona: persona,
             }),

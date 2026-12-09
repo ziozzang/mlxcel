@@ -10,6 +10,7 @@
 //! each feature to be submitted as an independent PR.
 
 pub mod decoding_policy;
+pub mod ple_overlay;
 pub mod registry;
 pub mod routes;
 

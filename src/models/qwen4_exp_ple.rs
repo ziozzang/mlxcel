@@ -616,6 +616,7 @@ impl PleLayer {
             .table
             .lookup(&ids)
             .unwrap_or_else(|error| panic!("Qwen4-Exp PLE lookup failed: {error}"));
+        let rows = crate::special::ple_overlay::apply_active_ple_overlay(&ids, rows);
         self.gather_ahead(tokens.len(), cache);
         let batch = tokens.len() as i32;
         let length = tokens.first().map_or(0, Vec::len) as i32;
