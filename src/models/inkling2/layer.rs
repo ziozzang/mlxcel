@@ -234,6 +234,10 @@ impl Inkling2DecoderLayer {
                 self.attn.forward(&normed[0], &normed[1], &normed[2], rows)
             }
         };
+        let attn = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            attn,
+        );
         let kernel = self.attn_sconv.kernel();
         let residual = with_stacked_state(rows, 2, kernel, &attn, |state| {
             self.attn_sconv.forward(
@@ -252,6 +256,10 @@ impl Inkling2DecoderLayer {
         }
         let hidden = mlxcel_core::astype(&self.post_attention_layernorm.forward(&hidden), x_dtype);
         let hidden = self.mlp.forward(&hidden);
+        let hidden = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            hidden,
+        );
         let kernel = self.mlp_sconv.kernel();
         with_stacked_state(rows, 3, kernel, &hidden, |state| {
             self.mlp_sconv

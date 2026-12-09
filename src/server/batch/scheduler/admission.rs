@@ -387,8 +387,13 @@ impl BatchScheduler {
         // A guarded request must not restore/copy a warm snapshot while a
         // preceding request is running. Keep retained snapshots in the measured
         // resident baseline and run this request cold after final admission.
+        let has_layer_loops = options
+            .special_profile
+            .as_deref()
+            .is_some_and(|p| p.has_layer_loops());
         let ctx_ref = if (is_multimodal && !vlm_sharing_ok)
             || (!is_multimodal && self.request_memory_policy_enabled())
+            || has_layer_loops
         {
             None
         } else {
@@ -410,7 +415,8 @@ impl BatchScheduler {
                 if outcome == PrefixAdoptOutcome::DenseMiss {
                     self.batch_metrics.record_prompt_cache_miss();
                 }
-                let seq_id = match self.allocate_sequence_state() {
+                let seq_id =
+                    match self.allocate_sequence_state_for_profile(options.special_profile.as_deref()) {
                     Ok(id) => id,
                     Err(err) => {
                         tracing::warn!("Cache pool allocation failed: {err}");
@@ -617,6 +623,7 @@ impl BatchScheduler {
         // stored only when VLM sharing is enabled (#124 step c); otherwise
         // they keep opting out of the cache entirely.
         if !self.request_memory_policy_enabled()
+            && !has_layer_loops
             && self.prompt_cache_active()
             && (!is_multimodal || vlm_sharing_ok)
             && let Some(mut ctx) = options.prompt_cache_ctx.clone()
@@ -876,6 +883,14 @@ impl BatchScheduler {
     /// window keeps the peek-based estimate: over-charging there only ends the
     /// window early and routes the head through this gate.
     pub(super) fn prefill_block_need(&self, seq: &SequenceInfo) -> usize {
+        if self
+            .engine
+            .pool()
+            .get(seq.seq_id)
+            .is_some_and(|s| s.paged.is_none())
+        {
+            return 0;
+        }
         let estimate = self.estimate_prefill_blocks(seq.prompt_tokens.len());
         if estimate == 0 {
             return 0;

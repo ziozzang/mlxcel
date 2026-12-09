@@ -1024,6 +1024,39 @@ pub trait LanguageModel {
         ))
     }
 
+    /// Fresh per-layer state expanded for a dynamic virtual layer schedule
+    /// (e.g. dynamic looped layers where `layer_indices[visit]` is the physical
+    /// layer index executed at `visit`). Returns `None` for non-scheduler-owned
+    /// models or if any physical index is out of bounds.
+    fn make_layer_state_for_schedule(
+        &self,
+        layer_indices: &[usize],
+    ) -> Option<Vec<crate::cache::LayerState>> {
+        let kinds = self.layer_state_kinds()?;
+        let modes = self.kv_cache_layer_modes();
+        let undo_depth = if self.supports_decode_lookahead_rewind() {
+            crate::cache::DECODE_LOOKAHEAD_MAX_SPECULATIVE_APPENDS
+        } else {
+            0
+        };
+        let mut expanded_kinds = Vec::with_capacity(layer_indices.len());
+        let mut expanded_modes = modes
+            .as_ref()
+            .map(|_| Vec::with_capacity(layer_indices.len()));
+        for &phys in layer_indices {
+            let kind = kinds.get(phys)?.clone();
+            expanded_kinds.push(kind);
+            if let (Some(src), Some(dst)) = (&modes, &mut expanded_modes) {
+                dst.push(src.get(phys).copied().unwrap_or(crate::cache::KVCacheMode::Fp16));
+            }
+        }
+        Some(crate::cache::LayerState::for_kinds(
+            &expanded_kinds,
+            expanded_modes.as_deref(),
+            undo_depth,
+        ))
+    }
+
     /// The snapshot vocabulary of a scheduler-owned family: the family tag and
     /// the tensor names its per-layer state is stored under. `None` for a
     /// family that does not donate snapshots.

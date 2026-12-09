@@ -384,6 +384,11 @@ impl Inkling2Model {
                 _ => None,
             };
             capture(visit, &x);
+            let _layer_guard = crate::special::rank2_adapter::enter_layer_visit(
+                visit,
+                index,
+                self.layers.len(),
+            );
             let mut visit_rows: Vec<&mut InklingLayerCache> =
                 rows.iter_mut().map(|caches| &mut caches[visit]).collect();
             x = self.layers[index].forward(&x, &mut blocks, &mut visit_rows, messages.as_deref());

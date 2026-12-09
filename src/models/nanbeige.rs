@@ -94,7 +94,12 @@ impl NanbeigeModel {
         let n = self.layers.len();
         for loop_idx in 0..self.num_loops {
             let loop_caches = &mut caches[loop_idx * n..(loop_idx + 1) * n];
-            for (layer, cache) in self.layers.iter().zip(loop_caches.iter_mut()) {
+            for (layer_idx, (layer, cache)) in
+                self.layers.iter().zip(loop_caches.iter_mut()).enumerate()
+            {
+                let visit_idx = loop_idx * n + layer_idx;
+                let _layer_guard =
+                    crate::special::rank2_adapter::enter_layer_visit(visit_idx, layer_idx, n);
                 h = layer.forward(&h, cache, mask);
             }
             if !self.skip_loop_final_norm {
@@ -147,6 +152,8 @@ impl NanbeigeModel {
         for loop_idx in 0..self.num_loops {
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let slot = loop_idx * n + layer_idx;
+                let _layer_guard =
+                    crate::special::rank2_adapter::enter_layer_visit(slot, layer_idx, n);
                 let mut caches = crate::models::batched_decode_cache::collect_layer_caches(
                     batch_caches,
                     "Nanbeige",

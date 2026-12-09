@@ -213,6 +213,13 @@ impl LanguageModel for Qwen4ExpVLModel {
         self.text_model.make_layer_state()
     }
 
+    fn make_layer_state_for_schedule(
+        &self,
+        layer_indices: &[usize],
+    ) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        self.text_model.make_layer_state_for_schedule(layer_indices)
+    }
+
     fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {
         self.text_model.layer_state_snapshot_spec()
     }

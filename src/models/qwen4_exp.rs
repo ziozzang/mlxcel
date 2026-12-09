@@ -734,10 +734,15 @@ impl Qwen4ExpModel {
     }
 
     fn make_layer_states(&self) -> Vec<LayerState> {
-        self.layers
+        let default_schedule: Vec<usize> = (0..self.layers.len()).collect();
+        self.make_layer_states_for_schedule(&default_schedule)
+    }
+
+    fn make_layer_states_for_schedule(&self, schedule: &[usize]) -> Vec<LayerState> {
+        schedule
             .iter()
-            .enumerate()
-            .map(|(layer_idx, layer)| {
+            .map(|&phys_idx| {
+                let layer = &self.layers[phys_idx];
                 if layer.is_linear() {
                     if layer.ple.is_some() {
                         LayerState::Recurrent(RecurrentState::with_slots_and_contexts(
@@ -749,7 +754,7 @@ impl Qwen4ExpModel {
                 } else {
                     LayerState::KvWithAux {
                         kv: KVCache::new_with_mode(
-                            self.kv_cache_layer_modes.mode_for_layer(layer_idx),
+                            self.kv_cache_layer_modes.mode_for_layer(phys_idx),
                         ),
                         aux: RecurrentState::with_slots(&QSA_SLOTS),
                     }
@@ -759,14 +764,17 @@ impl Qwen4ExpModel {
     }
 
     fn check_state_row(&self, row_idx: usize, row: &[LayerState]) -> Result<(), String> {
-        if row.len() != self.layers.len() {
+        let schedule = crate::special::active_layer_schedule(self.layers.len());
+        let expected_len = schedule.as_ref().map_or(self.layers.len(), Vec::len);
+        if row.len() != expected_len {
             return Err(format!(
-                "Qwen4-Exp forward: row {row_idx} holds {} layers, model has {}",
+                "Qwen4-Exp forward: row {row_idx} holds {} layers, expected {expected_len}",
                 row.len(),
-                self.layers.len()
             ));
         }
-        for (layer_idx, (state, layer)) in row.iter().zip(&self.layers).enumerate() {
+        for (visit_idx, state) in row.iter().enumerate() {
+            let phys_idx = schedule.as_ref().map_or(visit_idx, |s| s[visit_idx]);
+            let layer = &self.layers[phys_idx];
             let valid = if layer.is_linear() {
                 matches!(state, LayerState::Recurrent(_))
             } else {
@@ -774,7 +782,7 @@ impl Qwen4ExpModel {
             };
             if !valid {
                 return Err(format!(
-                    "Qwen4-Exp forward: row {row_idx}, layer {layer_idx} holds {} storage, expected {}",
+                    "Qwen4-Exp forward: row {row_idx}, visit {visit_idx} (phys {phys_idx}) holds {} storage, expected {}",
                     state.storage_name(),
                     if layer.is_linear() {
                         "recurrent"
@@ -898,23 +906,56 @@ impl Qwen4ExpModel {
             .any(|layer| layer.ple.is_some())
             .then(|| Self::host_tokens(input_ids));
 
-        for (layer_idx, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
-            hidden = cache.with_qwen4_cache(|typed_cache| {
-                layer.forward_captured(
-                    hidden,
-                    tokens.as_deref(),
-                    typed_cache,
-                    &rope,
-                    capture.as_deref_mut(),
-                )
-            });
-            if let Some(taps) = taps.as_deref_mut() {
-                taps.record(self, layer_idx, &hidden);
+        if let Some(schedule) = crate::special::active_layer_schedule(self.layers.len())
+            && caches.len() == schedule.len()
+        {
+            let phys_total = self.layers.len();
+            for (visit_idx, (&phys_idx, cache)) in
+                schedule.iter().zip(caches.iter_mut()).enumerate()
+            {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer_visit(
+                    visit_idx,
+                    phys_idx,
+                    phys_total,
+                );
+                let layer = &self.layers[phys_idx];
+                hidden = cache.with_qwen4_cache(|typed_cache| {
+                    layer.forward_captured(
+                        hidden,
+                        tokens.as_deref(),
+                        typed_cache,
+                        &rope,
+                        capture.as_deref_mut(),
+                    )
+                });
+                if let Some(taps) = taps.as_deref_mut() {
+                    taps.record(self, visit_idx, &hidden);
+                }
+                if seq_len == 1 {
+                    mlxcel_core::async_eval(&hidden);
+                }
             }
-            if seq_len == 1 {
-                // Match mlx-vlm's decode scheduling: submit each layer while
-                // the CPU builds the next one instead of queuing the whole graph.
-                mlxcel_core::async_eval(&hidden);
+        } else {
+            for (layer_idx, (layer, cache)) in
+                self.layers.iter().zip(caches.iter_mut()).enumerate()
+            {
+                hidden = cache.with_qwen4_cache(|typed_cache| {
+                    layer.forward_captured(
+                        hidden,
+                        tokens.as_deref(),
+                        typed_cache,
+                        &rope,
+                        capture.as_deref_mut(),
+                    )
+                });
+                if let Some(taps) = taps.as_deref_mut() {
+                    taps.record(self, layer_idx, &hidden);
+                }
+                if seq_len == 1 {
+                    // Match mlx-vlm's decode scheduling: submit each layer while
+                    // the CPU builds the next one instead of queuing the whole graph.
+                    mlxcel_core::async_eval(&hidden);
+                }
             }
         }
         hidden
@@ -1666,6 +1707,13 @@ impl LanguageModel for Qwen4ExpModel {
 
     fn make_layer_state(&self) -> Option<Vec<LayerState>> {
         Some(self.make_layer_states())
+    }
+
+    fn make_layer_state_for_schedule(&self, layer_indices: &[usize]) -> Option<Vec<LayerState>> {
+        if layer_indices.iter().any(|&idx| idx >= self.layers.len()) {
+            return None;
+        }
+        Some(self.make_layer_states_for_schedule(layer_indices))
     }
 
     fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {

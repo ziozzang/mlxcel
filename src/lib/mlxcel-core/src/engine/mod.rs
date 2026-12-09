@@ -122,6 +122,10 @@ pub struct SequenceSpec {
     /// `--decode-storage-backend` resolution, ADR 0008). `None` lets the model
     /// decide.
     pub layout_override: Option<SequenceStateLayout>,
+    /// Optional expanded physical layer indices for dynamic looped layers
+    /// (per-profile `layer_loops`). When `Some`, allocates per-visit non-paged
+    /// state sized to `schedule.len()` without altering the shared paged pool.
+    pub virtual_layer_schedule: Option<Vec<usize>>,
 }
 
 /// The result of [`Engine::close`].
@@ -221,7 +225,11 @@ impl<M: LanguageModel> Engine<M> {
     pub fn open(&mut self, spec: SequenceSpec) -> Result<SequenceId, EngineError> {
         let id = self
             .pool
-            .allocate_with_layout(&self.model, spec.layout_override)
+            .allocate_with_schedule(
+                &self.model,
+                spec.layout_override,
+                spec.virtual_layer_schedule.as_deref(),
+            )
             .map_err(EngineError::Open)?;
         if let Err(err) = self.model.try_prepare_sequence_state(id) {
             tracing::warn!(

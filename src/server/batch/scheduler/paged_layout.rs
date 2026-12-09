@@ -20,13 +20,41 @@ impl BatchScheduler {
     /// model refused the sequence, otherwise a capacity failure; see
     /// [`allocation_failure_message`] for what a request is told.
     pub(super) fn allocate_sequence_state(&mut self) -> Result<SequenceId, EngineError> {
-        match self.open_sequence_state() {
-            // Decode pad rows (#3667) take pool slots only while no request
-            // needs them: give the slots back and try once more, so a
-            // request sees the capacity it always had.
+        self.allocate_sequence_state_for_profile(None)
+    }
+
+    /// Open a sequence on the engine for an optional special profile.
+    ///
+    /// When `profile` defines dynamic `layer_loops`, allocates per-visit non-paged
+    /// state sized to the expanded virtual depth without modifying the shared paged pool.
+    pub(super) fn allocate_sequence_state_for_profile(
+        &mut self,
+        profile: Option<&crate::special::ResolvedProfile>,
+    ) -> Result<SequenceId, EngineError> {
+        let virtual_schedule = profile
+            .filter(|p| p.has_layer_loops())
+            .and_then(|p| p.expand_layer_schedule(self.engine.model().num_layers()));
+        if virtual_schedule.is_none() {
+            return match self.open_sequence_state() {
+                Err(EngineError::Open(_)) if !self.decode_pad_rows.is_empty() => {
+                    self.release_decode_pad_rows();
+                    self.open_sequence_state()
+                }
+                opened => opened,
+            };
+        }
+        let open_looped = |sched: &mut Self, schedule: Vec<usize>| -> Result<SequenceId, EngineError> {
+            let seq_id = sched.engine.open(mlxcel_core::engine::SequenceSpec {
+                layout_override: None,
+                virtual_layer_schedule: Some(schedule),
+            })?;
+            sched.apply_kv_cache_mode_to(seq_id);
+            Ok(seq_id)
+        };
+        match open_looped(self, virtual_schedule.clone().unwrap()) {
             Err(EngineError::Open(_)) if !self.decode_pad_rows.is_empty() => {
                 self.release_decode_pad_rows();
-                self.open_sequence_state()
+                open_looped(self, virtual_schedule.unwrap())
             }
             opened => opened,
         }
@@ -39,7 +67,10 @@ impl BatchScheduler {
         let layout_override = self.sequence_state_layout_override();
         let seq_id = self
             .engine
-            .open(mlxcel_core::engine::SequenceSpec { layout_override })?;
+            .open(mlxcel_core::engine::SequenceSpec {
+                layout_override,
+                virtual_layer_schedule: None,
+            })?;
         // `open` runs the model's `prepare_sequence_state` before the mode
         // upgrade below (main ran it after). That hook takes only the id and
         // the model never holds the pool, so it cannot observe the pool

@@ -66,6 +66,91 @@ fn default_one_f32() -> f32 {
     1.0
 }
 
+fn default_loop_repeats() -> usize {
+    2
+}
+
+/// Dynamic layer-looping block (Repeat-Yourself / Test-Time Compute Layer Looping).
+///
+/// Re-executes physical decoder layers `start..end` (`end` exclusive, clamped to the
+/// loaded model's depth) `repeats` times in sequence (`repeats >= 2` expands virtual
+/// depth; `repeats <= 1` or `start >= end` is a no-op).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LayerLoopSpec {
+    pub start: usize,
+    pub end: usize,
+    #[serde(default = "default_loop_repeats")]
+    pub repeats: usize,
+}
+
+/// Expand declarative `layer_loops` into a flat physical-layer visit schedule for a
+/// model with `physical_layers` layers.
+///
+/// Returns `None` when the effective schedule equals the identity `0..physical_layers`
+/// (ensuring zero allocation and zero overhead on unlooped profiles).
+pub fn expand_layer_loops(
+    specs: &[LayerLoopSpec],
+    physical_layers: usize,
+) -> Option<Vec<usize>> {
+    if specs.is_empty() || physical_layers == 0 {
+        return None;
+    }
+    let mut blocks: Vec<(usize, usize, usize)> = specs
+        .iter()
+        .filter_map(|s| {
+            let start = s.start.min(physical_layers);
+            let end = s.end.min(physical_layers);
+            if start < end && s.repeats > 1 {
+                Some((start, end, s.repeats.min(8)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if blocks.is_empty() {
+        return None;
+    }
+    blocks.sort_by_key(|b| (b.0, b.1));
+
+    let max_virtual = (physical_layers.saturating_mul(4)).clamp(physical_layers, 512);
+    let mut schedule = Vec::with_capacity(physical_layers + 32);
+    let mut cursor = 0usize;
+    for (start, end, repeats) in blocks {
+        if start < cursor {
+            // Skip overlapping blocks deterministically (keep earlier declared range).
+            continue;
+        }
+        for l in cursor..start {
+            schedule.push(l);
+        }
+        for _ in 0..repeats {
+            for l in start..end {
+                if schedule.len() >= max_virtual {
+                    break;
+                }
+                schedule.push(l);
+            }
+            if schedule.len() >= max_virtual {
+                break;
+            }
+        }
+        cursor = end;
+    }
+    for l in cursor..physical_layers {
+        if schedule.len() >= max_virtual {
+            break;
+        }
+        schedule.push(l);
+    }
+    if schedule.len() == physical_layers
+        && schedule.iter().enumerate().all(|(i, &l)| i == l)
+    {
+        None
+    } else {
+        Some(schedule)
+    }
+}
+
 /// Declarative definition of one virtual model name exposed via `/v1/models`
 /// and routed on `/v1/chat/completions` & `/v1/completions`.
 ///
@@ -92,6 +177,9 @@ pub struct ProfileSpec {
     /// Optional override of 0-token refusal message.
     #[serde(default)]
     pub refusal_text: Option<String>,
+    /// Optional dynamic layer-looping schedule (`[{"start": 12, "end": 28, "repeats": 2}]`).
+    #[serde(default)]
+    pub layer_loops: Vec<LayerLoopSpec>,
     /// Optional named decoding policy from top-level `policies` (merged over `defaults`).
     #[serde(default)]
     pub policy: Option<String>,
@@ -138,6 +226,23 @@ pub struct ResolvedProfile {
     pub resolved_persona: Option<(PathBuf, f32, String)>,
     /// Pre-loaded Persona Cartridge (`W_scope/b_scope` + `L16..L32` CAA).
     pub persona_cartridge: Option<Arc<super::persona_cartridge::PersonaCartridge>>,
+    /// Declarative dynamic layer-looping specs (empty when unlooped).
+    pub layer_loops: Arc<Vec<LayerLoopSpec>>,
+}
+
+impl ResolvedProfile {
+    /// Returns `true` when this profile defines at least one active (`repeats > 1`) layer loop.
+    #[inline]
+    pub fn has_layer_loops(&self) -> bool {
+        self.layer_loops
+            .iter()
+            .any(|s| s.start < s.end && s.repeats > 1)
+    }
+
+    /// Expand this profile's `layer_loops` for a loaded model with `physical_layers` layers.
+    pub fn expand_layer_schedule(&self, physical_layers: usize) -> Option<Vec<usize>> {
+        expand_layer_loops(&self.layer_loops, physical_layers)
+    }
 }
 
 struct RegistryState {
@@ -348,8 +453,10 @@ fn compute_adapter_cache_salt(
     ple_paths: &[PathBuf],
     rank2: &[(PathBuf, f32)],
     persona: Option<&(PathBuf, f32, String)>,
+    layer_loops: &[LayerLoopSpec],
 ) -> Option<String> {
-    if ple_paths.is_empty() && rank2.is_empty() && persona.is_none() {
+    let has_loops = layer_loops.iter().any(|s| s.start < s.end && s.repeats > 1);
+    if ple_paths.is_empty() && rank2.is_empty() && persona.is_none() && !has_loops {
         return None;
     }
     let mut hasher = DefaultHasher::new();
@@ -378,6 +485,12 @@ fn compute_adapter_cache_salt(
     if let Some((p, gamma, _)) = persona {
         hash_file_sig(&mut hasher, p);
         gamma.to_bits().hash(&mut hasher);
+    }
+    "layer_loops".hash(&mut hasher);
+    for l in layer_loops {
+        if l.start < l.end && l.repeats > 1 {
+            l.hash(&mut hasher);
+        }
     }
     Some(format!("adapters:{:016x}", hasher.finish()))
 }
@@ -503,7 +616,9 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             }
         });
 
-        let adapter_cache_salt = compute_adapter_cache_salt(&ple_paths, &rank2, persona.as_ref());
+        let layer_loops = Arc::new(spec.layer_loops.clone());
+        let adapter_cache_salt =
+            compute_adapter_cache_salt(&ple_paths, &rank2, persona.as_ref(), &layer_loops);
         out.insert(
             name.clone(),
             Arc::new(ResolvedProfile {
@@ -518,6 +633,7 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
                 rank2_adapters,
                 resolved_persona: persona,
                 persona_cartridge,
+                layer_loops,
             }),
         );
     }

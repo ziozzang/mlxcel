@@ -25,8 +25,8 @@ use std::sync::{Arc, OnceLock};
 
 pub use decoding_policy::{DecodingPolicySpec, DualTempSpec, ScriptMaskSpec};
 pub use registry::{
-    AdapterEntry, AdapterKind, ProfileSpec, Rank2Binding, ResolvedProfile, SpecialConfigFile,
-    SpecialRegistry,
+    AdapterEntry, AdapterKind, LayerLoopSpec, ProfileSpec, Rank2Binding, ResolvedProfile,
+    SpecialConfigFile, SpecialRegistry, expand_layer_loops,
 };
 
 static GLOBAL_REGISTRY: OnceLock<Arc<SpecialRegistry>> = OnceLock::new();
@@ -49,6 +49,7 @@ pub fn global_registry() -> &'static Arc<SpecialRegistry> {
 
 thread_local! {
     static ACTIVE_PROFILE: RefCell<Option<Arc<ResolvedProfile>>> = const { RefCell::new(None) };
+    static LAYER_LOOPS_OVERRIDE: RefCell<Option<Arc<Vec<LayerLoopSpec>>>> = const { RefCell::new(None) };
 }
 
 /// Bind `profile` as the active special profile on the current worker thread.
@@ -61,6 +62,42 @@ pub fn set_active_profile(profile: Option<Arc<ResolvedProfile>>) {
 /// Read the active special profile on the current worker thread, if any.
 pub fn current_profile() -> Option<Arc<ResolvedProfile>> {
     ACTIVE_PROFILE.with(|slot| slot.borrow().clone())
+}
+
+/// RAII guard overriding active `layer_loops` on the current thread (used by the
+/// in-server Heretic trainer when training an adapter directly for a looped schedule).
+pub struct LayerLoopsOverrideGuard {
+    prev: Option<Arc<Vec<LayerLoopSpec>>>,
+}
+
+impl Drop for LayerLoopsOverrideGuard {
+    fn drop(&mut self) {
+        LAYER_LOOPS_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+pub fn enter_layer_loops_override(loops: Option<Arc<Vec<LayerLoopSpec>>>) -> LayerLoopsOverrideGuard {
+    let prev = LAYER_LOOPS_OVERRIDE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), loops));
+    LayerLoopsOverrideGuard { prev }
+}
+
+/// Resolve the active dynamic virtual layer schedule for a model with `physical_layers`
+/// layers. Returns `None` on unlooped requests (zero allocation fast path).
+pub fn active_layer_schedule(physical_layers: usize) -> Option<Vec<usize>> {
+    let overridden = LAYER_LOOPS_OVERRIDE.with(|slot| slot.borrow().clone());
+    if let Some(specs) = overridden {
+        return expand_layer_loops(&specs, physical_layers);
+    }
+    ACTIVE_PROFILE.with(|slot| {
+        let borrow = slot.borrow();
+        let prof = borrow.as_ref()?;
+        if !prof.has_layer_loops() {
+            return None;
+        }
+        prof.expand_layer_schedule(physical_layers)
+    })
 }
 
 /// Compare two optional resolved profiles for scheduler batch compatibility.

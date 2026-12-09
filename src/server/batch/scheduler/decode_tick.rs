@@ -192,7 +192,7 @@ impl BatchScheduler {
             victim.token_only = None;
 
             // Allocate a fresh cache slot
-            match self.allocate_sequence_state() {
+            match self.allocate_sequence_state_for_profile(victim.special_profile.as_deref()) {
                 Ok(new_id) => {
                     victim.seq_id = new_id;
                     // Re-install the previously-saved MRoPE entry under

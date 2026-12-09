@@ -60,6 +60,9 @@ pub struct Rank2LayerHostTerm {
 pub struct Rank2AdapterSet {
     pub by_site: HashMap<(usize, BranchSite), Vec<Rank2LayerHostTerm>>,
     pub adapter_count: usize,
+    /// Maximum layer index present in `by_site` (used to distinguish physical-indexed
+    /// adapters from virtual-visit-indexed adapters when mingled onto looped profiles).
+    pub max_layer_idx: usize,
 }
 
 fn tensor_to_f32(view: &safetensors::tensor::TensorView<'_>) -> Result<Vec<f32>> {
@@ -247,9 +250,11 @@ impl Rank2AdapterSet {
             loaded_count += 1;
         }
 
+        let max_layer_idx = by_site.keys().map(|&(l, _)| l).max().unwrap_or(0);
         Ok(Arc::new(Self {
             by_site,
             adapter_count: loaded_count,
+            max_layer_idx,
         }))
     }
 }
@@ -267,56 +272,110 @@ struct ThreadRank2Cache {
     by_site: HashMap<(usize, BranchSite), Vec<CachedDeviceTerm>>,
 }
 
-thread_local! {
-    static DEVICE_CACHE: RefCell<Option<ThreadRank2Cache>> = const { RefCell::new(None) };
-    static CURRENT_LAYER_IDX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+#[derive(Debug, Clone, Copy)]
+struct LayerVisitContext {
+    visit_idx: usize,
+    phys_idx: usize,
+    physical_layers: usize,
 }
 
-/// Scoped RAII guard binding the current decoder `layer_idx` for models whose
-/// `TransformerBlock::forward` does not store `layer_idx` on the struct itself.
+thread_local! {
+    static DEVICE_CACHE: RefCell<Option<ThreadRank2Cache>> = const { RefCell::new(None) };
+    static CURRENT_LAYER_VISIT: std::cell::Cell<Option<LayerVisitContext>> = const { std::cell::Cell::new(None) };
+}
+
+/// Scoped RAII guard binding the current decoder layer execution context (both
+/// virtual `visit_idx` and physical `phys_idx` for dynamic/static looped models).
 pub struct LayerScopeGuard {
-    prev: Option<usize>,
+    prev: Option<LayerVisitContext>,
 }
 
 impl Drop for LayerScopeGuard {
     fn drop(&mut self) {
-        CURRENT_LAYER_IDX.with(|c| c.set(self.prev));
+        CURRENT_LAYER_VISIT.with(|c| c.set(self.prev));
     }
 }
 
 #[inline]
 pub fn enter_layer(layer_idx: usize) -> LayerScopeGuard {
-    let prev = CURRENT_LAYER_IDX.with(|c| c.replace(Some(layer_idx)));
+    enter_layer_visit(layer_idx, layer_idx, 0)
+}
+
+/// Bind `(visit_idx, phys_idx, physical_layers)` for a looped layer pass.
+///
+/// - During Heretic contrast training, taps and trial overrides key on `visit_idx`
+///   so looped passes learn distinct per-pass directions and scales.
+/// - During serving, adapters trained on an unlooped model (`max_layer_idx < physical_layers`)
+///   automatically resolve via `phys_idx`, while adapters trained on a looped schedule
+///   (`max_layer_idx >= physical_layers`) resolve via `visit_idx`.
+#[inline]
+pub fn enter_layer_visit(
+    visit_idx: usize,
+    phys_idx: usize,
+    physical_layers: usize,
+) -> LayerScopeGuard {
+    let prev = CURRENT_LAYER_VISIT.with(|c| {
+        c.replace(Some(LayerVisitContext {
+            visit_idx,
+            phys_idx,
+            physical_layers,
+        }))
+    });
     LayerScopeGuard { prev }
 }
 
 /// Apply active Rank-2 / Heretic directional terms using the thread-local
-/// `layer_idx` set by [`enter_layer`] (zero-cost no-op when unset or inactive).
+/// layer context set by [`enter_layer`] / [`enter_layer_visit`].
 #[inline]
 pub fn apply_active_rank2_current_layer(
     site: BranchSite,
     branch: UniquePtr<MlxArray>,
 ) -> UniquePtr<MlxArray> {
-    match CURRENT_LAYER_IDX.with(|c| c.get()) {
-        Some(layer_idx) => apply_active_rank2_site(layer_idx, site, branch),
+    match CURRENT_LAYER_VISIT.with(|c| c.get()) {
+        Some(ctx) => apply_active_rank2_visit(
+            ctx.visit_idx,
+            ctx.phys_idx,
+            ctx.physical_layers,
+            site,
+            branch,
+        ),
         None => branch,
     }
 }
 
 /// Apply all mingled Rank-2 / Heretic directional terms bound to `(layer_idx, site)`.
 ///
-/// Also dispatches thread-local Heretic trainer tap capture and trial overrides when
-/// a native in-server contrast training job is active on this thread.
+/// When called inside an [`enter_layer_visit`] scope (e.g. dynamic or static looped
+/// layers), automatically uses the scope's `(visit_idx, phys_idx, physical_layers)`.
 ///
 /// Fast path: when no trainer hook and no active profile or no terms exist for
-/// `(layer_idx, site)`, returns `branch` untouched with zero GPU operations.
+/// the resolved site, returns `branch` untouched with zero GPU operations.
 pub fn apply_active_rank2_site(
     layer_idx: usize,
     site: BranchSite,
     branch: UniquePtr<MlxArray>,
 ) -> UniquePtr<MlxArray> {
+    if let Some(ctx) = CURRENT_LAYER_VISIT.with(|c| c.get()) {
+        return apply_active_rank2_visit(
+            ctx.visit_idx,
+            ctx.phys_idx,
+            ctx.physical_layers,
+            site,
+            branch,
+        );
+    }
+    apply_active_rank2_visit(layer_idx, layer_idx, 0, site, branch)
+}
+
+fn apply_active_rank2_visit(
+    visit_idx: usize,
+    phys_idx: usize,
+    physical_layers: usize,
+    site: BranchSite,
+    branch: UniquePtr<MlxArray>,
+) -> UniquePtr<MlxArray> {
     if let Some(intercepted) =
-        crate::special::heretic_trainer::intercept_branch(layer_idx, site, &branch)
+        crate::special::heretic_trainer::intercept_branch(visit_idx, site, &branch)
     {
         return intercepted;
     }
@@ -327,7 +386,12 @@ pub fn apply_active_rank2_site(
     let Some(set) = profile.rank2_adapters.as_ref() else {
         return branch;
     };
-    let key = (layer_idx, site);
+    let lookup_idx = if physical_layers > 0 && set.max_layer_idx < physical_layers {
+        phys_idx
+    } else {
+        visit_idx
+    };
+    let key = (lookup_idx, site);
     if !set.by_site.contains_key(&key) {
         return branch;
     }

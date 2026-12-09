@@ -862,6 +862,13 @@ impl LanguageModel for LoadedModel {
         delegate_language_model!(self, make_layer_state())
     }
 
+    fn make_layer_state_for_schedule(
+        &self,
+        layer_indices: &[usize],
+    ) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        delegate_language_model!(self, make_layer_state_for_schedule(layer_indices))
+    }
+
     fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {
         delegate_language_model!(self, layer_state_snapshot_spec())
     }

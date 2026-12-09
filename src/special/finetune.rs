@@ -573,6 +573,14 @@ pub fn complete_native_job(
             if let Some(policy_name) = req.policy.as_ref() {
                 spec.policy = Some(policy_name.clone());
             }
+            if let Some(loops) = req
+                .training_data
+                .get("layer_loops")
+                .and_then(|v| serde_json::from_value::<Vec<super::LayerLoopSpec>>(v.clone()).ok())
+                .filter(|v| !v.is_empty())
+            {
+                spec.layer_loops = loops;
+            }
             attach_adapter_to_profile(&mut spec, req);
             rev = reg.upsert_profile(model_name.clone(), spec)?;
         }

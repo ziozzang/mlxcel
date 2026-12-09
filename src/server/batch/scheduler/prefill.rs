@@ -283,11 +283,11 @@ impl BatchScheduler {
         crate::special::persona_cartridge::clear_pending_refusal();
         crate::special::set_active_profile(seq.special_profile.clone());
         self.ensure_lora_applied(seq.lora_scales.as_ref());
-        let has_persona_gate = seq
+        let bypass_speculative = seq
             .special_profile
             .as_ref()
-            .is_some_and(|p| p.persona_cartridge.is_some());
-        let seq = if has_persona_gate {
+            .is_some_and(|p| p.persona_cartridge.is_some() || p.has_layer_loops());
+        let seq = if bypass_speculative {
             seq
         } else {
             match self.try_speculative_burst(seq) {

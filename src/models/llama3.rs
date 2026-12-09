@@ -1237,15 +1237,27 @@ impl Llama3Model {
             self.embed_tokens.forward(input_ids)
         };
 
-        // Pass through transformer layers
+        // Pass through transformer layers (supports dynamic per-profile `layer_loops`)
         let n = self.layers.len();
-        for (i, layer) in self.layers.iter().enumerate() {
-            let _layer_guard = crate::special::rank2_adapter::enter_layer(i);
-            h = layer.forward(&h, &mut caches[i], mask);
-            // Recorded only under the block-versus-chain diagnostic (#3418).
-            crate::models::speculative_exactness_diag::capture(i, "llama3", "layer output", &h);
-            crate::models::dense_speculative::capture_layer(i, &h, capture_layer_ids, captured);
-            pipeline_hint(&h, i, n);
+        if let Some(schedule) = crate::special::active_layer_schedule(n)
+            && caches.len() == schedule.len()
+        {
+            let total = schedule.len();
+            for (visit_idx, &phys_idx) in schedule.iter().enumerate() {
+                let _layer_guard =
+                    crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n);
+                h = self.layers[phys_idx].forward(&h, &mut caches[visit_idx], mask);
+                pipeline_hint(&h, visit_idx, total);
+            }
+        } else {
+            for (i, layer) in self.layers.iter().enumerate() {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(i);
+                h = layer.forward(&h, &mut caches[i], mask);
+                // Recorded only under the block-versus-chain diagnostic (#3418).
+                crate::models::speculative_exactness_diag::capture(i, "llama3", "layer output", &h);
+                crate::models::dense_speculative::capture_layer(i, &h, capture_layer_ids, captured);
+                pipeline_hint(&h, i, n);
+            }
         }
 
         // Final norm
@@ -1330,15 +1342,30 @@ impl Llama3Model {
         let mut h = self.embed_tokens.forward(input_ids);
 
         // Pass through transformer layers with split-attention
-        for layer_idx in 0..self.layers.len() {
-            let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
-            // Collect per-sequence caches for this layer
-            let mut layer_caches: Vec<&mut KVCache> = batch_caches
-                .iter_mut()
-                .map(|caches| &mut caches[layer_idx])
-                .collect();
+        let n = self.layers.len();
+        if let Some(schedule) = crate::special::active_layer_schedule(n)
+            && batch_caches.iter().all(|c| c.len() == schedule.len())
+        {
+            for (visit_idx, &phys_idx) in schedule.iter().enumerate() {
+                let _layer_guard =
+                    crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n);
+                let mut layer_caches: Vec<&mut KVCache> = batch_caches
+                    .iter_mut()
+                    .map(|caches| &mut caches[visit_idx])
+                    .collect();
+                h = self.layers[phys_idx].forward_batched(&h, &mut layer_caches, mask);
+            }
+        } else {
+            for layer_idx in 0..n {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
+                // Collect per-sequence caches for this layer
+                let mut layer_caches: Vec<&mut KVCache> = batch_caches
+                    .iter_mut()
+                    .map(|caches| &mut caches[layer_idx])
+                    .collect();
 
-            h = self.layers[layer_idx].forward_batched(&h, &mut layer_caches, mask);
+                h = self.layers[layer_idx].forward_batched(&h, &mut layer_caches, mask);
+            }
         }
 
         // Batched final norm: [B, 1, hidden_dim]

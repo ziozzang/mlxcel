@@ -7046,6 +7046,73 @@ impl CachePool {
         model: &dyn crate::generate::LanguageModel,
         layout_override: Option<SequenceStateLayout>,
     ) -> Result<SequenceId, String> {
+        self.allocate_with_schedule(model, layout_override, None)
+    }
+
+    /// Allocate a fresh cache set, optionally expanded for a dynamic virtual
+    /// layer schedule (e.g. dynamic per-profile `layer_loops`).
+    ///
+    /// When `virtual_schedule` is `None`, delegates identically to the standard
+    /// layout/paged allocation path. When `Some(schedule)`, bypasses the shared
+    /// `PagedBlockPool` and allocates per-visit dense or scheduler-owned state
+    /// sized to `schedule.len()` so looped and unlooped sequences coexist safely.
+    pub fn allocate_with_schedule(
+        &mut self,
+        model: &dyn crate::generate::LanguageModel,
+        layout_override: Option<SequenceStateLayout>,
+        virtual_schedule: Option<&[usize]>,
+    ) -> Result<SequenceId, String> {
+        if let Some(schedule) = virtual_schedule
+            && !schedule.is_empty()
+        {
+            if self.active.len() >= self.max_sequences {
+                return Err(format!(
+                    "CachePool: max capacity ({}) reached, cannot allocate looped sequence",
+                    self.max_sequences
+                ));
+            }
+            let natural_backend = model.sequence_state_layout().backend;
+            let id = SequenceId(self.next_id.fetch_add(1, Ordering::Relaxed));
+            let entry = match natural_backend {
+                SequenceStateBackend::SchedulerOwned => {
+                    let states = model.make_layer_state_for_schedule(schedule).ok_or_else(|| {
+                        "CachePool: model declined make_layer_state_for_schedule for looped profile"
+                            .to_string()
+                    })?;
+                    SequenceCacheSet::with_backend(
+                        id,
+                        SequenceStateBackend::SchedulerOwned,
+                        Vec::new(),
+                        None,
+                        None,
+                    )
+                    .with_layer_state(Some(states))
+                }
+                SequenceStateBackend::DenseKvCache | SequenceStateBackend::PagedKvCache => {
+                    let modes = model.kv_cache_layer_modes();
+                    let caches: Vec<KVCache> = schedule
+                        .iter()
+                        .map(|&phys| {
+                            let mode = modes
+                                .as_ref()
+                                .and_then(|m| m.get(phys).copied())
+                                .unwrap_or(KVCacheMode::Fp16);
+                            KVCache::new_with_mode(mode)
+                        })
+                        .collect();
+                    SequenceCacheSet::dense_external(id, caches)
+                }
+                SequenceStateBackend::ModelOwned => {
+                    return Err(
+                        "CachePool: dynamic layer_loops is not supported on model-owned cache families"
+                            .to_string(),
+                    );
+                }
+            };
+            self.active.insert(id, entry);
+            return Ok(id);
+        }
+
         let layout = layout_override.unwrap_or_else(|| model.sequence_state_layout());
         if layout.backend == SequenceStateBackend::DenseKvCache
             && self.active.len() >= self.max_sequences

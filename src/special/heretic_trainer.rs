@@ -267,6 +267,7 @@ struct HereticConfig {
     loss_delta_threshold: Option<f32>,
     patience: usize,
     seed: u64,
+    layer_loops: Option<std::sync::Arc<Vec<super::LayerLoopSpec>>>,
 }
 
 impl HereticConfig {
@@ -338,6 +339,11 @@ impl HereticConfig {
             .get("seed")
             .and_then(|v| v.as_u64())
             .unwrap_or(42);
+        let layer_loops = td
+            .get("layer_loops")
+            .and_then(|v| serde_json::from_value::<Vec<super::LayerLoopSpec>>(v.clone()).ok())
+            .filter(|v| v.iter().any(|s| s.start < s.end && s.repeats > 1))
+            .map(std::sync::Arc::new);
 
         Self {
             param_mode,
@@ -359,6 +365,7 @@ impl HereticConfig {
             loss_delta_threshold,
             patience,
             seed,
+            layer_loops,
         }
     }
 }
@@ -1278,7 +1285,12 @@ fn eval_last_logits_f32(model: &LoadedModel, tokens: &[i32]) -> Result<Vec<f32>>
     let l = tokens.len();
     let input_ids = mlxcel_core::from_slice_i32(tokens, &[1, l as i32]);
     let last_pos = l.saturating_sub(1);
-    let logits = if let Some(mut layers) = model.make_layer_state() {
+    let active_schedule = super::active_layer_schedule(model.num_layers());
+    let layer_state = match active_schedule.as_deref() {
+        Some(sched) => model.make_layer_state_for_schedule(sched),
+        None => model.make_layer_state(),
+    };
+    let logits = if let Some(mut layers) = layer_state {
         let req = LayerStateForward {
             input_ids: &input_ids,
             input_embeddings: None,
@@ -1291,7 +1303,12 @@ fn eval_last_logits_f32(model: &LoadedModel, tokens: &[i32]) -> Result<Vec<f32>>
             .forward_layer_state(&req, std::slice::from_mut(&mut slice))
             .map_err(|e| anyhow::anyhow!("stateless forward_layer_state failed: {e}"))?
     } else {
-        let mut caches = model.make_caches();
+        let mut caches = match active_schedule.as_deref() {
+            Some(sched) => (0..sched.len())
+                .map(|_| mlxcel_core::layers::KVCache::new())
+                .collect(),
+            None => model.make_caches(),
+        };
         model.forward_last_logits(&input_ids, &mut caches, None, last_pos)
     };
 
@@ -1453,6 +1470,7 @@ pub fn run_one_tick(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
 }
 
 fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Result<bool> {
+    let _loops_guard = super::enter_layer_loops_override(job.cfg.layer_loops.clone());
     job.micro_ticks += 1;
 
     // ── STAGE 1: Capture contrast directions & baseline retain distributions ──
