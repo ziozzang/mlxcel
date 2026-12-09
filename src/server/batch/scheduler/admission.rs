@@ -666,6 +666,7 @@ impl BatchScheduler {
             eos_token_ids: self.config_eos.clone(),
             priority: options.priority,
             lora_scales: options.lora_scales.clone(),
+            special_profile: options.special_profile.clone(),
             logprobs_config: options.logprobs,
             vlm_embeddings,
             images,

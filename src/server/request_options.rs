@@ -512,6 +512,7 @@ pub(crate) fn build_server_generate_options_with_live(
             .lora_runtime
             .as_ref()
             .map(|set| std::sync::Arc::new(set.server_scales())),
+        special_profile: None,
         model_reasoning_effort: None,
     }
 }

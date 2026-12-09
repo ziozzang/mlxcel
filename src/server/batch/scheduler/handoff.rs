@@ -412,6 +412,7 @@ impl BatchScheduler {
             // Disaggregated handoffs carry no snapshot; the scheduler
             // resolves the server default at application time (#1439).
             lora_scales: None,
+            special_profile: None,
             // The handoff wire format carries neither generation bound, so a
             // disaggregated request is served without them rather than with a
             // guessed value (#1477).
@@ -547,6 +548,7 @@ impl BatchScheduler {
             // Disaggregated handoffs carry no snapshot; the scheduler
             // resolves the server default at application time (#1439).
             lora_scales: None,
+            special_profile: None,
             // The handoff wire format carries neither generation bound, so a
             // disaggregated request is served without them rather than with a
             // guessed value (#1477).

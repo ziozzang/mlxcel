@@ -567,6 +567,28 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         get(routes::get_lora_adapters).post(routes::post_lora_adapters),
     ));
 
+    // Special dynamic model-name profiles, adapter mingling, and hot-reload API.
+    inventory.push(reg(
+        "/v1/special/profiles",
+        Method::POST,
+        get(crate::special::routes::get_profiles).post(crate::special::routes::post_profile),
+    ));
+    inventory.push(reg(
+        "/v1/special/profiles/{name}",
+        Method::DELETE,
+        axum::routing::delete(crate::special::routes::delete_profile),
+    ));
+    inventory.push(reg(
+        "/v1/special/adapters",
+        Method::POST,
+        post(crate::special::routes::post_adapter),
+    ));
+    inventory.push(reg(
+        "/v1/special/reload",
+        Method::POST,
+        post(crate::special::routes::post_reload),
+    ));
+
     // Health check
     inventory.push(reg("/health", Method::GET, get(routes::health_check)));
     inventory.push(reg("/v1/health", Method::GET, get(routes::health_check)));

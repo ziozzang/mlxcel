@@ -174,6 +174,27 @@ fn model_cards(state: &AppState) -> Vec<serde_json::Value> {
         }));
     }
 
+    // Dynamic virtual model profiles registered in the special registry.
+    for profile in crate::special::global_registry().list_profiles() {
+        if data.iter().all(|model| model["id"] != profile.name) {
+            data.push(serde_json::json!({
+                "id": profile.name,
+                "object": "model",
+                "created": created,
+                "owned_by": "mlxcel-special",
+                "capabilities": ["completion"],
+                "special_profile": {
+                    "revision": profile.revision,
+                    "adapter_cache_salt": profile.adapter_cache_salt,
+                    "ple_overlays": profile.spec.ple_overlays,
+                    "rank2_adapters": profile.spec.rank2_adapters,
+                    "persona_cartridge": profile.spec.persona_cartridge,
+                    "description": profile.spec.description,
+                },
+            }));
+        }
+    }
+
     data
 }
 

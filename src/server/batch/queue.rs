@@ -371,6 +371,7 @@ mod tests {
             eos_token_ids: vec![2],
             priority,
             lora_scales: None,
+            special_profile: None,
             logprobs_config: Default::default(),
             vlm_embeddings: None,
             images: Vec::new(),

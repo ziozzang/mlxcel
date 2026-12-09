@@ -349,6 +349,9 @@ pub struct ServerGenerateOptions {
     /// concurrent `POST /lora-adapters` never changes a generation already
     /// in flight.
     pub lora_scales: Option<std::sync::Arc<Vec<f32>>>,
+    /// Active dynamic model-name special profile (PLE overlays, Rank-2 diff
+    /// adapters, Persona Cartridge, dual-phase thinking temp, CJK mask).
+    pub special_profile: Option<std::sync::Arc<crate::special::ResolvedProfile>>,
     /// b10621 grammar surfaces in effect for this request (#1485): the GBNF or
     /// schema the constraint above was compiled from, plus the lazy-trigger
     /// declaration.

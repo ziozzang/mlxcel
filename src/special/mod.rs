@@ -1,0 +1,67 @@
+// Copyright 2025-2026 Lablup Inc. / Special Dynamic Platform Fork
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+//! Dynamic model-name profile registry, adapter mingling, and hot-reload runtime.
+//!
+//! Isolated under `src/special/` to minimize upstream merge surface and allow
+//! each feature to be submitted as an independent PR.
+
+pub mod registry;
+pub mod routes;
+
+use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
+
+pub use registry::{
+    AdapterEntry, AdapterKind, ProfileSpec, Rank2Binding, ResolvedProfile, SpecialConfigFile,
+    SpecialRegistry,
+};
+
+static GLOBAL_REGISTRY: OnceLock<Arc<SpecialRegistry>> = OnceLock::new();
+
+/// Process-wide special profile registry, initialized lazily from
+/// `MLXCEL_SPECIAL_PROFILES` if set (or an empty live-mutable registry).
+pub fn global_registry() -> &'static Arc<SpecialRegistry> {
+    GLOBAL_REGISTRY.get_or_init(|| {
+        let path = std::env::var("MLXCEL_SPECIAL_PROFILES")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        let reg = SpecialRegistry::new(path);
+        if let Err(err) = reg.reload_from_disk() {
+            tracing::warn!("special profile registry initial load failed: {err}");
+        }
+        Arc::new(reg)
+    })
+}
+
+thread_local! {
+    static ACTIVE_PROFILE: RefCell<Option<Arc<ResolvedProfile>>> = const { RefCell::new(None) };
+}
+
+/// Bind `profile` as the active special profile on the current worker thread.
+pub fn set_active_profile(profile: Option<Arc<ResolvedProfile>>) {
+    ACTIVE_PROFILE.with(|slot| {
+        *slot.borrow_mut() = profile;
+    });
+}
+
+/// Read the active special profile on the current worker thread, if any.
+pub fn current_profile() -> Option<Arc<ResolvedProfile>> {
+    ACTIVE_PROFILE.with(|slot| slot.borrow().clone())
+}
+
+/// Compare two optional resolved profiles for scheduler batch compatibility.
+///
+/// Only differences in **weight/activation adapter bindings** (`adapter_cache_salt`)
+/// separate forward passes.
+pub fn profiles_batch_compatible(
+    a: Option<&Arc<ResolvedProfile>>,
+    b: Option<&Arc<ResolvedProfile>>,
+) -> bool {
+    let salt_a = a.and_then(|p| p.adapter_cache_salt.as_deref());
+    let salt_b = b.and_then(|p| p.adapter_cache_salt.as_deref());
+    salt_a == salt_b
+}

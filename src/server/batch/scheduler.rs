@@ -571,6 +571,7 @@ impl BatchScheduler {
         // Apply the slice owner's runtime-LoRA snapshot before its round's
         // forwards (#1439).
         let slice_lora = job.seq.lora_scales.clone();
+        crate::special::set_active_profile(job.seq.special_profile.clone());
         self.ensure_lora_applied(slice_lora.as_ref());
         let _span = tracing::info_span!(
             "speculative_slice_round",

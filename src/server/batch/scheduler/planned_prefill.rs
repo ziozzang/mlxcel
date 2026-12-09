@@ -438,7 +438,12 @@ impl BatchScheduler {
             .chunked_prefill_seq
             .as_ref()
             .and_then(|seq| seq.lora_scales.clone());
+        let chunked_special = self
+            .chunked_prefill_seq
+            .as_ref()
+            .and_then(|seq| seq.special_profile.clone());
         if self.chunked_prefill_seq.is_some() {
+            crate::special::set_active_profile(chunked_special);
             self.ensure_lora_applied(chunked_lora.as_ref());
         }
         let mut seq = match self.chunked_prefill_seq.take() {

@@ -35,6 +35,7 @@ pub mod reasoning_display;
 pub mod rerank;
 pub mod server;
 pub(crate) mod sha256_hex;
+pub mod special;
 #[cfg(feature = "surgery")]
 pub mod surgery;
 pub mod token_classification;

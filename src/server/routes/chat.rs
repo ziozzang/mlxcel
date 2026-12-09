@@ -140,8 +140,12 @@ pub(crate) fn build_prompt_cache_request_context(
     // Digest the resolved multimodal payload. Empty slices (text-only) hash to
     // `MultimodalDigest::empty()`, leaving the composed key unchanged.
     let mm_digest = multimodal_digest_from_vecs(image_data, audio_data);
+    let effective_model_id = crate::special::global_registry()
+        .resolve(&request.model)
+        .and_then(|p| p.adapter_cache_salt.clone())
+        .unwrap_or_else(|| state.display_model_id().to_string());
     Some(PromptCacheRequestContext {
-        model_id: state.display_model_id().to_string(),
+        model_id: effective_model_id,
         // Key cache entries by the effective adapter scales (#1439) so a
         // POST /lora-adapters swap can never resurrect KV computed under a
         // different configuration. Chat requests always carry the server

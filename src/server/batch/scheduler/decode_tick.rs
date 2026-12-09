@@ -322,6 +322,12 @@ impl BatchScheduler {
             .iter_sequences()
             .next()
             .and_then(|seq| seq.lora_scales.clone());
+        let batch_special = self
+            .active_batch
+            .iter_sequences()
+            .next()
+            .and_then(|seq| seq.special_profile.clone());
+        crate::special::set_active_profile(batch_special);
         self.ensure_lora_applied(batch_lora.as_ref());
         self.batch_observability.record_decode_step(seq_ids.len());
 

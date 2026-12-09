@@ -251,6 +251,7 @@ impl BatchScheduler {
         // Apply this request's runtime-LoRA snapshot before any forward it
         // triggers, the speculative burst's self-contained lifecycle
         // included (#1439).
+        crate::special::set_active_profile(seq.special_profile.clone());
         self.ensure_lora_applied(seq.lora_scales.as_ref());
         let seq = match self.try_speculative_burst(seq) {
             // Burst (B=1 or batched) handled the request(s) end-to-end,
@@ -506,10 +507,12 @@ impl BatchScheduler {
         // Move sequences into index-addressable slots so each cohort can take
         // ownership of exactly its members. Dispatching cohorts in plan order
         // reproduces window (priority) order across the cohort boundaries.
+        let head_special = seqs.first().and_then(|s| s.special_profile.clone());
         let mut slots: Vec<Option<SequenceInfo>> = seqs.into_iter().map(Some).collect();
         // Every row in the window shares `head_lora` (the drain above kept it
         // that way), so one application covers every cohort's forwards,
         // batched and sequential alike (#1439).
+        crate::special::set_active_profile(head_special);
         self.ensure_lora_applied(head_lora.as_ref());
         for cohort in plan {
             match cohort.kind {
