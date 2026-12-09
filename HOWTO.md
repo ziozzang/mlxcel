@@ -841,8 +841,38 @@ curl -X POST http://127.0.0.1:8000/v1/special/scan/loop_optimize \
 | **L2 NVMe 디스크 프롬프트 캐시 (`MLXCEL_DISK_CACHE_DIR`)** | **모든 모델 100% 범용** (Dense KV + Hybrid/SSM 스냅샷) |
 | **Rank-2 / Heretic · `ParamId` (`param_patches`) · 3모드 `/v1/special/scan` · 실시간 `monitors`** | `Qwen4Exp`(+VLM), `Llama3`, `Llama4`, `Qwen3`, `Qwen3Moe`, `Qwen3.5`, `Gemma3`(+VLM), `Gemma4`, 정적 Looped 3종(`Nanbeige`, `Inkling2`, `IQuestLoopCoder`) |
 | **동적 Looped Layer (`layer_loops`) & 자동 루프 최적화 (`/scan/loop_optimize`)** | `Qwen4Exp`(+VLM), `Qwen3.5`(+VLM), `Llama3`, `Qwen3`, `Qwen3Moe`, `Gemma3`(+VLM) |
-| **N-gram PLE 오버레이 & 인서버 PLE 학습/언러닝/삭제** | `Qwen4Exp` (+VLM) 전용 (N-gram PLE 테이블 내장 아키텍처) |
+| **N-gram PLE 오버레이 & 인서버 PLE 학습/언러닝/삭제** | `Qwen4Exp` (+VLM) 전용 (메모리 상주 PLE 및 **SSD 오프로딩 `ExternalPleTable`** 모두 동일 지원) |
 | **Persona Cartridge (0-토큰 OOS 게이트 + L16..L32 CAA)** | `Qwen4Exp` (+VLM) |
+
+---
+
+## 13. Qwen4 N-gram PLE SSD 오프로딩 (`prepare-external-ple`)
+
+Qwen4-35B-A3B의 N-gram PLE 테이블(160M rows × 128 dim, BF16 기준 **38.15 GiB**)을 RAM/VRAM에 올리지 않고 **SSD에서 직접 온디맨드 조회 + LRU 행 캐시 + 프리필 선행 프리패치**로 서빙할 수 있습니다.
+
+- 기존 `shards.{i}` (양자화 Q4/NVFP4) 체크포인트뿐 아니라, **공식 HuggingFace `shard_{i}` 레이아웃** 및 **비양자화 Dense `BF16` / `F16` N-gram 테이블**(원본 BF16 모델 및 8-bit 본체 + BF16 PLE 하이브리드 모델 포함)을 모두 지원합니다.
+- `--layout ranges` 옵션은 원본 safetensors 샤드를 **하드링크(추가 디스크 용량 ~0 B)** 하고 `ple-store.json` 매니페스트만 생성하므로, 전체 38.15 GiB 테이블을 복사할 필요가 없습니다.
+- `ExternalPleTable` 조회 직후 `apply_active_ple_overlay` 및 `hidden_dtype` 정렬이 그대로 적용되므로, **실시간 N-gram 오버레이 학습(`/v1/special/finetune`, `ple_overlay`)**, **실시간 모니터**, **동적 루프 + Pseudo-mHC**, **Rank-2/Heretic 어댑터**와 100% 호환됩니다.
+
+```bash
+# 1) 제로-카피 SSD 오프로딩 모델 뷰 생성 (원본과 같은 파일시스템)
+mlxcel prepare-external-ple \
+  --model /path/to/Qwen4-35B-A3B \
+  --output /path/to/Qwen4-35B-A3B-PLE-Offload \
+  --layout ranges
+
+# 2) Direct I/O + 2 GiB LRU 행 캐시로 서버 기동 (OS 페이지 캐시 오염 방지)
+MLXCEL_PLE_IO=direct \
+MLXCEL_PLE_CACHE_BYTES=2147483648 \
+mlxcel-server \
+  --model /path/to/Qwen4-35B-A3B-PLE-Offload \
+  --host 127.0.0.1 --port 8000
+```
+
+| 환경 변수 | 기본값 | 설명 |
+|---|---|---|
+| `MLXCEL_PLE_IO` | `mmap` | `direct` (언버퍼드 NVMe Direct I/O, 페이지 캐시 절약 권장), `mmap` (OS 페이지 캐시 활용), `ram` (전체 상주) |
+| `MLXCEL_PLE_CACHE_BYTES` | `536870912` (512 MiB) | 핫 N-gram 행을 메모리에 보관하는 LRU 캐시 예산 (예: `2147483648` = 2 GiB) |
 
 ---
 
