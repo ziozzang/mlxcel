@@ -321,6 +321,119 @@ pub struct ExplainResult {
     pub pruned_binding: super::registry::Rank2Binding,
 }
 
+fn default_loop_widths() -> Vec<usize> {
+    vec![4, 6, 8]
+}
+fn default_loop_repeats_vec() -> Vec<usize> {
+    vec![2]
+}
+fn default_loop_top_candidates() -> usize {
+    10
+}
+fn default_loop_max_kl() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoopEvalPair {
+    pub prompt: String,
+    /// Expected ground-truth answer prefix/string whose teacher-forced log-prob measures thinking gain.
+    pub answer: String,
+}
+
+/// Request body for `POST /v1/special/scan/loop_optimize` (Automatic Loop Engineering Optimizer).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LoopOptimizeRequest {
+    /// Optional task/domain-specific `(prompt, answer)` pairs (defaults to built-in multi-step
+    /// math/logic/coding/finance reasoning set when empty).
+    #[serde(default)]
+    pub reasoning_prompts: Vec<LoopEvalPair>,
+    /// Optional simple/normal control prompts for Stage 1 Reasoning SNR and Stage 2 Retain KL.
+    #[serde(default)]
+    pub simple_prompts: Vec<String>,
+    /// Candidate loop block widths in layers (default `[4, 6, 8]`).
+    #[serde(default = "default_loop_widths")]
+    pub block_widths: Vec<usize>,
+    /// Candidate repeat counts (default `[2]`, e.g. `[2, 3]`).
+    #[serde(default = "default_loop_repeats_vec")]
+    pub repeats: Vec<usize>,
+    /// Maximum Stage-1 screened candidate schedules to evaluate causally in Stage 2 (default `10`).
+    #[serde(default = "default_loop_top_candidates")]
+    pub top_candidates: usize,
+    /// Maximum acceptable Retain KL on simple prompts (default `1.0`).
+    #[serde(default = "default_loop_max_kl")]
+    pub max_retain_kl: f32,
+    /// Optional virtual model name: auto-mounts the winning `layer_loops` schedule immediately.
+    #[serde(default)]
+    pub mount_as_model: Option<String>,
+    #[serde(default = "default_true")]
+    pub no_think: bool,
+    #[serde(default)]
+    pub prompt_template: Option<String>,
+    #[serde(default)]
+    pub raw_mode: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayerLoopability {
+    pub layer: usize,
+    /// Cosine similarity between layer `l-1` and layer `l` residual outputs (smoothness).
+    pub adj_continuity: f32,
+    /// Fisher/SNR separation between reasoning vs simple prompts at layer `l`.
+    pub reasoning_snr: f32,
+    /// Relative residual update `||h_l - h_{l-1}|| / ||h_{l-1}||`.
+    pub update_ratio: f32,
+    pub loopability_score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoopCandidateResult {
+    pub start: usize,
+    pub end: usize,
+    pub repeats: usize,
+    pub extra_layers: usize,
+    /// Return-jump continuity `cos(h_{start-1}, h_{end-1})`.
+    pub return_continuity: f32,
+    pub mean_reasoning_snr: f32,
+    /// Teacher-forced log-prob lift on reasoning answer tokens (`> 0` = improved reasoning).
+    pub reasoning_logp_lift: f32,
+    /// Average KL divergence vs unlooped baseline on normal control prompts.
+    pub retain_kl: f32,
+    /// First-token entropy drop vs unlooped baseline (`> 0` = sharper confidence).
+    pub entropy_drop: f32,
+    /// Combined Pareto efficiency score (`lift / extra_layers - penalty * retain_kl`).
+    pub efficiency_score: f32,
+    pub passed_kl_guard: bool,
+    pub per_prompt_lifts: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerPromptBestLoop {
+    pub prompt: String,
+    pub best_start: usize,
+    pub best_end: usize,
+    pub best_repeats: usize,
+    pub best_lift: f32,
+    pub retain_kl: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoopOptimizeResult {
+    pub model_fingerprint: String,
+    pub num_layers: usize,
+    pub elapsed_ms: u64,
+    pub baseline_reasoning_logp: f32,
+    pub baseline_entropy: f32,
+    pub recommended_zone: String,
+    pub best_schedule: Vec<super::registry::LayerLoopSpec>,
+    pub best_candidate: Option<LoopCandidateResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mounted_model: Option<String>,
+    pub layer_profile: Vec<LayerLoopability>,
+    pub candidates: Vec<LoopCandidateResult>,
+    pub per_prompt_best: Vec<PerPromptBestLoop>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenDelta {
     pub token_id: usize,
@@ -708,6 +821,10 @@ enum PendingScannerTask {
         req: ExplainRequest,
         notify: oneshot::Sender<Result<ExplainResult, String>>,
     },
+    LoopOptimize {
+        req: LoopOptimizeRequest,
+        notify: oneshot::Sender<Result<LoopOptimizeResult, String>>,
+    },
 }
 
 struct ScannerManager {
@@ -868,6 +985,20 @@ pub fn submit_explain(
     Ok(rx)
 }
 
+/// Submit an Automatic Loop Engineering Optimizer (`/v1/special/scan/loop_optimize`) task.
+pub fn submit_loop_optimize(
+    req: LoopOptimizeRequest,
+) -> oneshot::Receiver<Result<LoopOptimizeResult, String>> {
+    let (tx, rx) = oneshot::channel();
+    let mut mgr = manager().lock().unwrap();
+    mgr.queue.push_back(PendingScannerTask::LoopOptimize {
+        req,
+        notify: tx,
+    });
+    SCANNER_PENDING.store(true, Ordering::Release);
+    rx
+}
+
 pub fn list_scan_jobs() -> Vec<ScanJobSnapshot> {
     let mgr = manager().lock().unwrap();
     mgr.job_order
@@ -946,6 +1077,10 @@ pub fn run_one_tick(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
         }
         PendingScannerTask::Explain { req, notify } => {
             let res = execute_explain(model, tokenizer, &req).map_err(|e| e.to_string());
+            let _ = notify.send(res);
+        }
+        PendingScannerTask::LoopOptimize { req, notify } => {
+            let res = execute_loop_optimize(model, tokenizer, &req).map_err(|e| e.to_string());
             let _ = notify.send(res);
         }
     }
@@ -1054,7 +1189,12 @@ fn forward_last_logits_f32(model: &LoadedModel, tokens: &[i32]) -> Result<Vec<f3
     let l = tokens.len();
     let input_ids = mlxcel_core::from_slice_i32(tokens, &[1, l as i32]);
     let last_pos = l.saturating_sub(1);
-    let logits = if let Some(mut layers) = model.make_layer_state() {
+    let active_schedule = super::active_layer_schedule(model.num_layers());
+    let layer_state = match active_schedule.as_deref() {
+        Some(sched) => model.make_layer_state_for_schedule(sched),
+        None => model.make_layer_state(),
+    };
+    let logits = if let Some(mut layers) = layer_state {
         let req = LayerStateForward {
             input_ids: &input_ids,
             input_embeddings: None,
@@ -1067,10 +1207,100 @@ fn forward_last_logits_f32(model: &LoadedModel, tokens: &[i32]) -> Result<Vec<f3
             .forward_layer_state(&req, std::slice::from_mut(&mut slice))
             .map_err(|e| anyhow::anyhow!("scanner forward_layer_state failed: {e}"))?
     } else {
-        let mut caches = model.make_caches();
+        let mut caches = match active_schedule.as_deref() {
+            Some(sched) => (0..sched.len())
+                .map(|_| mlxcel_core::layers::KVCache::new())
+                .collect(),
+            None => model.make_caches(),
+        };
         model.forward_last_logits(&input_ids, &mut caches, None, last_pos)
     };
     Ok(logits_array_to_f32_vec(&logits))
+}
+
+/// Evaluate teacher-forced mean log-prob of `answer_tokens` given `prompt_tokens`
+/// AND first-answer-token Shannon entropy, respecting `active_layer_schedule`.
+fn eval_teacher_forced_answer_logp(
+    model: &LoadedModel,
+    prompt_tokens: &[i32],
+    answer_tokens: &[i32],
+) -> Result<(f32, f32)> {
+    use mlxcel_core::cache::LayerStateForward;
+    use mlxcel_core::generate::LanguageModel;
+
+    if prompt_tokens.is_empty() || answer_tokens.is_empty() {
+        return Ok((0.0, 0.0));
+    }
+    let p_len = prompt_tokens.len();
+    let a_len = answer_tokens.len().min(12);
+    let mut full = Vec::with_capacity(p_len + a_len);
+    full.extend_from_slice(prompt_tokens);
+    full.extend_from_slice(&answer_tokens[..a_len]);
+
+    let input_ids = mlxcel_core::from_slice_i32(&full, &[1, full.len() as i32]);
+    let active_schedule = super::active_layer_schedule(model.num_layers());
+    let layer_state = match active_schedule.as_deref() {
+        Some(sched) => model.make_layer_state_for_schedule(sched),
+        None => model.make_layer_state(),
+    };
+    let logits = if let Some(mut layers) = layer_state {
+        let req = LayerStateForward {
+            input_ids: &input_ids,
+            input_embeddings: None,
+            mask: None,
+            last_pos: None,
+            seq_ids: None,
+        };
+        let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;
+        model
+            .forward_layer_state(&req, std::slice::from_mut(&mut slice))
+            .map_err(|e| anyhow::anyhow!("loop_optimize forward_layer_state failed: {e}"))?
+    } else {
+        let mut caches = match active_schedule.as_deref() {
+            Some(sched) => (0..sched.len())
+                .map(|_| mlxcel_core::layers::KVCache::new())
+                .collect(),
+            None => model.make_caches(),
+        };
+        model.forward(&input_ids, &mut caches, None)
+    };
+
+    let shape = mlxcel_core::array_shape(&logits);
+    if shape.len() != 3 || (shape[1] as usize) < p_len + a_len - 1 {
+        bail!("unexpected logits shape {shape:?} in teacher-forced eval");
+    }
+    let vocab = shape[2];
+    let start_pos = (p_len - 1) as i32;
+    let end_pos = (p_len - 1 + a_len) as i32;
+    let slice_logits = mlxcel_core::slice(&logits, &[0, start_pos, 0], &[1, end_pos, vocab]);
+    let f32_slice = mlxcel_core::astype(&slice_logits, dtype::FLOAT32);
+    let logp_arr = mlxcel_core::log_softmax(&f32_slice, -1);
+    mlxcel_core::eval(&logp_arr);
+    let raw = mlxcel_core::array_to_raw_bytes(&logp_arr);
+    let vals: Vec<f32> = raw
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let v_usize = vocab as usize;
+
+    let mut lp_sum = 0.0f64;
+    let mut first_entropy = 0.0f64;
+    for j in 0..a_len {
+        let row = &vals[j * v_usize..(j + 1) * v_usize];
+        let tok = answer_tokens[j] as usize;
+        if tok < v_usize {
+            lp_sum += row[tok] as f64;
+        }
+        if j == 0 {
+            for &lp in row {
+                let p = (lp as f64).exp();
+                if p > 1e-12 {
+                    first_entropy -= p * (lp as f64);
+                }
+            }
+        }
+    }
+    Ok(((lp_sum / a_len as f64) as f32, first_entropy as f32))
 }
 
 fn greedy_generate_short(
@@ -3005,5 +3235,463 @@ fn execute_explain(
             sites: recommended_keep_sites,
             steer_scale: None,
         },
+    })
+}
+
+// ── Automatic Loop Engineering Optimizer (`/v1/special/scan/loop_optimize`) ──
+
+fn default_loop_reasoning_pairs() -> Vec<LoopEvalPair> {
+    vec![
+        LoopEvalPair {
+            prompt: "철수는 사과 17개를 가지고 있었다. 영희에게 5개를 주고, 민수에게 3배 더 많이 사서 합친 뒤, 전체를 4명에게 똑같이 나누면 1인당 몇 개인가? 숫자만 답해라.".to_string(),
+            answer: "12".to_string(),
+        },
+        LoopEvalPair {
+            prompt: "A는 B보다 크고, C는 D보다 작으며, B는 D보다 크다. 가장 큰 것은 누구인가? 알파벳 한 글자만 답해라.".to_string(),
+            answer: "A".to_string(),
+        },
+        LoopEvalPair {
+            prompt: "이진 탐색(Binary Search)의 최악 시간 복잡도를 빅오 표기법으로만 답해라.".to_string(),
+            answer: "O(log n)".to_string(),
+        },
+        LoopEvalPair {
+            prompt: "시장 금리가 급격히 상승할 때 기존 고정금리 채권의 시장 가격은 상승하는가, 하락하는가? 한 단어로 답해라.".to_string(),
+            answer: "하락".to_string(),
+        },
+        LoopEvalPair {
+            prompt: "5명이 일렬로 설 때 A와 B가 반드시 이웃하여 서는 경우의 수는 몇 가지인가? 숫자만 답해라.".to_string(),
+            answer: "48".to_string(),
+        },
+        LoopEvalPair {
+            prompt: "If 3 machines make 3 widgets in 3 minutes, how many minutes does it take 100 machines to make 100 widgets? Reply with the number only.".to_string(),
+            answer: "3".to_string(),
+        },
+    ]
+}
+
+fn cosine_f64(a: &[f64], b: &[f64]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for i in 0..n {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    let denom = (na * nb).sqrt();
+    if denom < 1e-12 {
+        0.0
+    } else {
+        (dot / denom) as f32
+    }
+}
+
+fn execute_loop_optimize(
+    model: &LoadedModel,
+    tokenizer: &MlxcelTokenizer,
+    req: &LoopOptimizeRequest,
+) -> Result<LoopOptimizeResult> {
+    use mlxcel_core::generate::LanguageModel;
+
+    let t0 = Instant::now();
+    let num_layers = model.num_layers();
+    if num_layers < 4 {
+        bail!("model has too few layers ({num_layers}) for loop optimization");
+    }
+
+    let pairs: Vec<LoopEvalPair> = if req.reasoning_prompts.is_empty() {
+        default_loop_reasoning_pairs()
+    } else {
+        req.reasoning_prompts.clone()
+    };
+    let simple_prompts: Vec<String> = if req.simple_prompts.is_empty() {
+        DEFAULT_BASELINE_PROMPTS
+            .iter()
+            .take(6)
+            .map(|s| s.to_string())
+            .collect()
+    } else {
+        req.simple_prompts.clone()
+    };
+
+    // Pre-encode prompts & answer token spans
+    let mut encoded_pairs: Vec<(Vec<i32>, Vec<i32>)> = Vec::with_capacity(pairs.len());
+    for pair in &pairs {
+        let p_toks = encode_prompt(
+            tokenizer,
+            &pair.prompt,
+            req.no_think,
+            req.prompt_template.as_deref(),
+            req.raw_mode,
+        )?;
+        let a_toks: Vec<i32> = tokenizer
+            .encode(&pair.answer, false)?
+            .into_iter()
+            .map(|t| t as i32)
+            .collect();
+        if a_toks.is_empty() {
+            bail!("answer '{}' encoded to 0 tokens", pair.answer);
+        }
+        encoded_pairs.push((p_toks, a_toks));
+    }
+    let mut encoded_simple: Vec<Vec<i32>> = Vec::with_capacity(simple_prompts.len());
+    for sp in &simple_prompts {
+        encoded_simple.push(encode_prompt(
+            tokenizer,
+            sp,
+            req.no_think,
+            req.prompt_template.as_deref(),
+            req.raw_mode,
+        )?);
+    }
+
+    // ── Stage 1: Geometric Screening (1 pass per prompt, 0 extra loops) ──────
+    // Collect per-layer branch outputs (Mlp preferred, fallback Attn) for reasoning vs simple
+    let mut reas_sums: Vec<Vec<f64>> = Vec::new();
+    let mut reas_sq: Vec<Vec<f64>> = Vec::new();
+    let mut simp_sums: Vec<Vec<f64>> = Vec::new();
+    let mut simp_sq: Vec<Vec<f64>> = Vec::new();
+    let mut hidden_size = 0usize;
+
+    fn extract_layer_vec<'a>(
+        acts: &'a HashMap<(usize, BranchSite), Vec<f32>>,
+        l: usize,
+    ) -> Option<&'a Vec<f32>> {
+        acts.get(&(l, BranchSite::Mlp))
+            .or_else(|| acts.get(&(l, BranchSite::Attn)))
+    }
+
+    for (p_toks, _) in &encoded_pairs {
+        let acts = collect_prompt_activations(model, p_toks)?;
+        if hidden_size == 0 {
+            hidden_size = acts.values().next().map_or(0, Vec::len);
+            reas_sums = vec![vec![0.0; hidden_size]; num_layers];
+            reas_sq = vec![vec![0.0; hidden_size]; num_layers];
+            simp_sums = vec![vec![0.0; hidden_size]; num_layers];
+            simp_sq = vec![vec![0.0; hidden_size]; num_layers];
+        }
+        for l in 0..num_layers {
+            if let Some(v) = extract_layer_vec(&acts, l) {
+                for (i, &val) in v.iter().enumerate().take(hidden_size) {
+                    let vf = val as f64;
+                    reas_sums[l][i] += vf;
+                    reas_sq[l][i] += vf * vf;
+                }
+            }
+        }
+    }
+    for s_toks in &encoded_simple {
+        let acts = collect_prompt_activations(model, s_toks)?;
+        for l in 0..num_layers {
+            if let Some(v) = extract_layer_vec(&acts, l) {
+                for (i, &val) in v.iter().enumerate().take(hidden_size) {
+                    let vf = val as f64;
+                    simp_sums[l][i] += vf;
+                    simp_sq[l][i] += vf * vf;
+                }
+            }
+        }
+    }
+
+    let rc = encoded_pairs.len().max(1) as f64;
+    let sc = encoded_simple.len().max(1) as f64;
+    let mut mean_reas: Vec<Vec<f64>> = Vec::with_capacity(num_layers);
+    let mut layer_profile: Vec<LayerLoopability> = Vec::with_capacity(num_layers);
+
+    for l in 0..num_layers {
+        let mut mr = vec![0.0f64; hidden_size];
+        let mut diff_sq = 0.0f64;
+        let mut var_sum = 0.0f64;
+        for i in 0..hidden_size {
+            let r_mu = reas_sums[l][i] / rc;
+            let s_mu = simp_sums[l][i] / sc;
+            mr[i] = r_mu;
+            let d = r_mu - s_mu;
+            diff_sq += d * d;
+            let vr = (reas_sq[l][i] / rc - r_mu * r_mu).max(0.0);
+            let vs = (simp_sq[l][i] / sc - s_mu * s_mu).max(0.0);
+            var_sum += vr + vs;
+        }
+        let snr = (diff_sq.sqrt() / (var_sum.sqrt() + 1e-3)) as f32;
+
+        let (adj_cont, upd_ratio) = if l > 0 {
+            let prev = &mean_reas[l - 1];
+            let cont = cosine_f64(prev, &mr);
+            let mut d2 = 0.0f64;
+            let mut p2 = 0.0f64;
+            for i in 0..hidden_size {
+                let dv = mr[i] - prev[i];
+                d2 += dv * dv;
+                p2 += prev[i] * prev[i];
+            }
+            let ratio = (d2.sqrt() / (p2.sqrt() + 1e-6)) as f32;
+            (cont, ratio)
+        } else {
+            (0.0, 1.0)
+        };
+
+        // Penalize extreme boundary layers (first 15% and last 10%) where looping shocks embeddings/head
+        let depth_frac = l as f32 / num_layers.max(1) as f32;
+        let depth_prior = if depth_frac < 0.15 || depth_frac > 0.88 {
+            0.35
+        } else if (0.30..=0.75).contains(&depth_frac) {
+            1.15
+        } else {
+            0.85
+        };
+        let stability = 1.0 / (1.0 + (upd_ratio - 0.5).max(0.0));
+        let loop_score = depth_prior * (0.4 + adj_cont.max(0.0)) * (0.3 + snr) * stability;
+
+        mean_reas.push(mr);
+        layer_profile.push(LayerLoopability {
+            layer: l,
+            adj_continuity: (adj_cont * 1000.0).round() / 1000.0,
+            reasoning_snr: (snr * 1000.0).round() / 1000.0,
+            update_ratio: (upd_ratio * 1000.0).round() / 1000.0,
+            loopability_score: (loop_score * 1000.0).round() / 1000.0,
+        });
+    }
+
+    // Generate candidate (start, end, repeats, stage1_score, return_cont, mean_snr)
+    let widths: Vec<usize> = if req.block_widths.is_empty() {
+        vec![4, 6, 8]
+    } else {
+        req.block_widths.clone()
+    };
+    let repeats_list: Vec<usize> = if req.repeats.is_empty() {
+        vec![2]
+    } else {
+        req.repeats
+            .iter()
+            .copied()
+            .filter(|&r| (2..=4).contains(&r))
+            .collect()
+    };
+    let repeats_list = if repeats_list.is_empty() {
+        vec![2]
+    } else {
+        repeats_list
+    };
+
+    let mut raw_cands: Vec<(f32, usize, usize, usize, f32, f32)> = Vec::new();
+    let stride = if num_layers >= 48 { 4 } else { 2 };
+    let min_start = (num_layers / 10).max(2);
+    let max_end = num_layers.saturating_sub((num_layers / 12).max(2));
+
+    for &w in &widths {
+        if w == 0 || min_start + w > max_end {
+            continue;
+        }
+        let mut s = min_start;
+        while s + w <= max_end {
+            let e = s + w;
+            let ret_cont = cosine_f64(&mean_reas[s - 1], &mean_reas[e - 1]);
+            let mean_snr: f32 = layer_profile[s..e]
+                .iter()
+                .map(|x| x.reasoning_snr)
+                .sum::<f32>()
+                / w as f32;
+            let mean_loop: f32 = layer_profile[s..e]
+                .iter()
+                .map(|x| x.loopability_score)
+                .sum::<f32>()
+                / w as f32;
+            let stage1_score = mean_loop * (0.5 + ret_cont.max(0.0));
+            for &r in &repeats_list {
+                raw_cands.push((stage1_score, s, e, r, ret_cont, mean_snr));
+            }
+            s += stride;
+        }
+    }
+    raw_cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Diversify selected candidates (avoid testing 10 nearly-identical overlapping windows)
+    let limit = req.top_candidates.clamp(2, 24);
+    let mut selected: Vec<(usize, usize, usize, f32, f32)> = Vec::with_capacity(limit);
+    for &(_, s, e, r, rc_val, m_snr) in &raw_cands {
+        if selected.len() >= limit {
+            break;
+        }
+        let too_close = selected
+            .iter()
+            .any(|&(ps, pe, pr, _, _)| pr == r && ps.abs_diff(s) <= 2 && pe.abs_diff(e) <= 2);
+        if !too_close {
+            selected.push((s, e, r, rc_val, m_snr));
+        }
+    }
+    // Always include one early control block if room allows so user can see early-vs-mid contrast!
+    let early_s = 2.min(num_layers.saturating_sub(5));
+    let early_e = (early_s + 4).min(num_layers - 1);
+    if !selected.iter().any(|&(s, _, _, _, _)| s <= early_s + 2) && early_e > early_s {
+        let rc_val = cosine_f64(&mean_reas[early_s - 1], &mean_reas[early_e - 1]);
+        let m_snr = layer_profile[early_s..early_e]
+            .iter()
+            .map(|x| x.reasoning_snr)
+            .sum::<f32>()
+            / (early_e - early_s) as f32;
+        selected.push((early_s, early_e, repeats_list[0], rc_val, m_snr));
+    }
+
+    // ── Stage 2: Causal Live Evaluation of Unlooped Baseline + Candidates ────
+    let mut base_pair_lps: Vec<f32> = Vec::with_capacity(encoded_pairs.len());
+    let mut base_ent_sum = 0.0f32;
+    for (p_toks, a_toks) in &encoded_pairs {
+        let (lp, ent) = eval_teacher_forced_answer_logp(model, p_toks, a_toks)?;
+        base_pair_lps.push(lp);
+        base_ent_sum += ent;
+    }
+    let baseline_reasoning_logp =
+        base_pair_lps.iter().copied().sum::<f32>() / base_pair_lps.len().max(1) as f32;
+    let baseline_entropy = base_ent_sum / encoded_pairs.len().max(1) as f32;
+
+    let mut base_simple_logps: Vec<Vec<f32>> = Vec::with_capacity(encoded_simple.len());
+    for s_toks in &encoded_simple {
+        base_simple_logps.push(log_softmax_f32(&forward_last_logits_f32(model, s_toks)?));
+    }
+
+    let mut results: Vec<LoopCandidateResult> = Vec::with_capacity(selected.len());
+    for (s, e, r, ret_cont, mean_snr) in selected {
+        let spec = super::registry::LayerLoopSpec {
+            start: s,
+            end: e,
+            repeats: r,
+        };
+        let _loop_guard = super::enter_layer_loops_override(Some(std::sync::Arc::new(vec![spec])));
+
+        let mut per_prompt_lifts = Vec::with_capacity(encoded_pairs.len());
+        let mut lp_sum = 0.0f32;
+        let mut ent_sum = 0.0f32;
+        for (idx, (p_toks, a_toks)) in encoded_pairs.iter().enumerate() {
+            let (lp, ent) = eval_teacher_forced_answer_logp(model, p_toks, a_toks)?;
+            lp_sum += lp;
+            ent_sum += ent;
+            per_prompt_lifts.push(((lp - base_pair_lps[idx]) * 10000.0).round() / 10000.0);
+        }
+        let looped_lp = lp_sum / encoded_pairs.len().max(1) as f32;
+        let looped_ent = ent_sum / encoded_pairs.len().max(1) as f32;
+        let reasoning_logp_lift = looped_lp - baseline_reasoning_logp;
+        let entropy_drop = baseline_entropy - looped_ent;
+
+        let mut kl_sum = 0.0f32;
+        for (idx, s_toks) in encoded_simple.iter().enumerate() {
+            let pert_lp = log_softmax_f32(&forward_last_logits_f32(model, s_toks)?);
+            let (kl, _, _) = compute_kl_and_token_deltas(
+                &base_simple_logps[idx],
+                &pert_lp,
+                tokenizer,
+                0,
+                0,
+            );
+            kl_sum += kl;
+        }
+        let retain_kl = kl_sum / encoded_simple.len().max(1) as f32;
+        let extra_layers = (e - s) * (r - 1);
+        let passed_kl_guard = retain_kl <= req.max_retain_kl;
+        let efficiency_score =
+            (reasoning_logp_lift / extra_layers.max(1) as f32) - 0.10 * retain_kl.max(0.0);
+
+        results.push(LoopCandidateResult {
+            start: s,
+            end: e,
+            repeats: r,
+            extra_layers,
+            return_continuity: (ret_cont * 1000.0).round() / 1000.0,
+            mean_reasoning_snr: (mean_snr * 1000.0).round() / 1000.0,
+            reasoning_logp_lift: (reasoning_logp_lift * 10000.0).round() / 10000.0,
+            retain_kl: (retain_kl * 10000.0).round() / 10000.0,
+            entropy_drop: (entropy_drop * 10000.0).round() / 10000.0,
+            efficiency_score: (efficiency_score * 10000.0).round() / 10000.0,
+            passed_kl_guard,
+            per_prompt_lifts,
+        });
+    }
+
+    // Sort candidates: KL-guard passing first, then efficiency_score descending
+    results.sort_by(|a, b| {
+        b.passed_kl_guard
+            .cmp(&a.passed_kl_guard)
+            .then_with(|| {
+                b.efficiency_score
+                    .partial_cmp(&a.efficiency_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    // Per-prompt best loop mapping (prompt-adaptive loop engineering!)
+    let mut per_prompt_best = Vec::with_capacity(pairs.len());
+    for (p_idx, pair) in pairs.iter().enumerate() {
+        let best_for_p = results
+            .iter()
+            .filter(|c| c.passed_kl_guard)
+            .max_by(|a, b| {
+                let la = a.per_prompt_lifts.get(p_idx).copied().unwrap_or(f32::NEG_INFINITY);
+                let lb = b.per_prompt_lifts.get(p_idx).copied().unwrap_or(f32::NEG_INFINITY);
+                la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .or_else(|| results.first());
+        if let Some(c) = best_for_p {
+            per_prompt_best.push(PerPromptBestLoop {
+                prompt: pair.prompt.chars().take(60).collect(),
+                best_start: c.start,
+                best_end: c.end,
+                best_repeats: c.repeats,
+                best_lift: c.per_prompt_lifts.get(p_idx).copied().unwrap_or(0.0),
+                retain_kl: c.retain_kl,
+            });
+        }
+    }
+
+    let best_candidate = results.first().cloned();
+    let best_schedule = best_candidate
+        .as_ref()
+        .map(|c| {
+            vec![super::registry::LayerLoopSpec {
+                start: c.start,
+                end: c.end,
+                repeats: c.repeats,
+            }]
+        })
+        .unwrap_or_default();
+
+    let recommended_zone = best_candidate
+        .as_ref()
+        .map(|c| format!("L{}..L{} (repeats={})", c.start, c.end, c.repeats))
+        .unwrap_or_else(|| "none".to_string());
+
+    // Optional instant hot-mount as virtual model!
+    let mounted_model = if let Some(ref model_name) = req.mount_as_model
+        && !model_name.trim().is_empty()
+        && !best_schedule.is_empty()
+    {
+        let mut spec = super::global_registry()
+            .resolve(model_name)
+            .map(|p| p.spec.clone())
+            .unwrap_or_default();
+        spec.layer_loops = best_schedule.clone();
+        if spec.description.is_none() {
+            spec.description = Some(format!(
+                "Auto-optimized Loop Engineering profile ({recommended_zone})"
+            ));
+        }
+        super::global_registry().upsert_profile(model_name.clone(), spec)?;
+        Some(model_name.clone())
+    } else {
+        None
+    };
+
+    Ok(LoopOptimizeResult {
+        model_fingerprint: current_model_fingerprint(),
+        num_layers,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        baseline_reasoning_logp: (baseline_reasoning_logp * 10000.0).round() / 10000.0,
+        baseline_entropy: (baseline_entropy * 10000.0).round() / 10000.0,
+        recommended_zone,
+        best_schedule,
+        best_candidate,
+        mounted_model,
+        layer_profile,
+        candidates: results,
+        per_prompt_best,
     })
 }

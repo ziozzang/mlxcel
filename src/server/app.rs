@@ -651,6 +651,11 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         post(crate::special::routes::post_scan_explain),
     ));
     inventory.push(reg(
+        "/v1/special/scan/loop_optimize",
+        Method::POST,
+        post(crate::special::routes::post_scan_loop_optimize),
+    ));
+    inventory.push(reg(
         "/v1/special/scan/baseline",
         Method::GET,
         get(crate::special::routes::get_scan_baseline)

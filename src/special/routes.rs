@@ -411,3 +411,24 @@ pub async fn post_scan_explain(Json(req): Json<super::scanner::ExplainRequest>) 
             .into_response(),
     }
 }
+
+/// POST /v1/special/scan/loop_optimize
+pub async fn post_scan_loop_optimize(
+    req: Option<Json<super::scanner::LoopOptimizeRequest>>,
+) -> Response {
+    let body = req.map(|Json(v)| v).unwrap_or_default();
+    let rx = super::scanner::submit_loop_optimize(body);
+    match tokio::time::timeout(std::time::Duration::from_secs(240), rx).await {
+        Ok(Ok(Ok(report))) => Json(serde_json::json!(report)).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "loop_optimize request timed out" })),
+        )
+            .into_response(),
+    }
+}

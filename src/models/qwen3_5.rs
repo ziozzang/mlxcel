@@ -1725,14 +1725,36 @@ impl Qwen35Model {
         // The only case needing a non-None SSM mask is resuming prefill after
         // partial generation, which is rare and can be added later.
 
-        for (layer_idx, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
-            let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
-            let mask = if layer.is_linear {
-                None
-            } else {
-                fa_mask.as_deref()
-            };
-            h = layer.forward(&h, mask, cache, position_ids);
+        if let Some(schedule) = crate::special::active_layer_schedule(self.layers.len())
+            && caches.len() == schedule.len()
+        {
+            let phys_total = self.layers.len();
+            for (visit_idx, (&phys_idx, cache)) in
+                schedule.iter().zip(caches.iter_mut()).enumerate()
+            {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer_visit(
+                    visit_idx,
+                    phys_idx,
+                    phys_total,
+                );
+                let layer = &self.layers[phys_idx];
+                let mask = if layer.is_linear {
+                    None
+                } else {
+                    fa_mask.as_deref()
+                };
+                h = layer.forward(&h, mask, cache, position_ids);
+            }
+        } else {
+            for (layer_idx, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
+                let mask = if layer.is_linear {
+                    None
+                } else {
+                    fa_mask.as_deref()
+                };
+                h = layer.forward(&h, mask, cache, position_ids);
+            }
         }
 
         let h = match last_pos {
@@ -1760,17 +1782,20 @@ impl Qwen35Model {
     /// One row's layer state must hold a layer per decoder layer, of the
     /// kind the layer is, before anything is forwarded over it.
     fn check_state_row(&self, row_idx: usize, row: &[LayerState]) -> Result<(), String> {
-        if row.len() != self.layers.len() {
+        let schedule = crate::special::active_layer_schedule(self.layers.len());
+        let expected_len = schedule.as_ref().map_or(self.layers.len(), Vec::len);
+        if row.len() != expected_len {
             return Err(format!(
-                "Qwen 3.5 forward: row {row_idx} holds {} layers of state, the model has {}",
+                "Qwen 3.5 forward: row {row_idx} holds {} layers of state, expected {expected_len}",
                 row.len(),
-                self.layers.len()
             ));
         }
-        for (layer_idx, (state, layer)) in row.iter().zip(&self.layers).enumerate() {
+        for (visit_idx, state) in row.iter().enumerate() {
+            let phys_idx = schedule.as_ref().map_or(visit_idx, |s| s[visit_idx]);
+            let layer = &self.layers[phys_idx];
             if !state.matches_kind(&self.layer_kind(layer.is_linear)) {
                 return Err(format!(
-                    "Qwen 3.5 forward: cache kind mismatch for row {row_idx}, layer {layer_idx}: \
+                    "Qwen 3.5 forward: cache kind mismatch for row {row_idx}, visit {visit_idx} (phys {phys_idx}): \
                      {} storage",
                     state.storage_name()
                 ));
@@ -3750,14 +3775,36 @@ impl Qwen35Model {
         } else {
             None
         };
-        for (layer_idx, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
-            let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
-            let mask = if layer.is_linear {
-                None
-            } else {
-                fa_mask.as_deref()
-            };
-            h = layer.forward(&h, mask, cache, position_ids);
+        if let Some(schedule) = crate::special::active_layer_schedule(self.layers.len())
+            && caches.len() == schedule.len()
+        {
+            let phys_total = self.layers.len();
+            for (visit_idx, (&phys_idx, cache)) in
+                schedule.iter().zip(caches.iter_mut()).enumerate()
+            {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer_visit(
+                    visit_idx,
+                    phys_idx,
+                    phys_total,
+                );
+                let layer = &self.layers[phys_idx];
+                let mask = if layer.is_linear {
+                    None
+                } else {
+                    fa_mask.as_deref()
+                };
+                h = layer.forward(&h, mask, cache, position_ids);
+            }
+        } else {
+            for (layer_idx, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
+                let mask = if layer.is_linear {
+                    None
+                } else {
+                    fa_mask.as_deref()
+                };
+                h = layer.forward(&h, mask, cache, position_ids);
+            }
         }
         self.norm.forward(&h)
     }
@@ -4763,6 +4810,21 @@ impl LanguageModel for Qwen35Model {
         Some(self.make_layer_states())
     }
 
+    fn make_layer_state_for_schedule(&self, layer_indices: &[usize]) -> Option<Vec<LayerState>> {
+        let mut out = Vec::with_capacity(layer_indices.len());
+        for &phys_idx in layer_indices {
+            let layer = self.layers.get(phys_idx)?;
+            if layer.is_linear {
+                out.push(fresh_gated_delta_layer_state());
+            } else {
+                out.push(LayerState::Kv(KVCache::new_with_mode(
+                    self.kv_cache_layer_modes.mode_for_layer(phys_idx),
+                )));
+            }
+        }
+        Some(out)
+    }
+
     fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
         Some(QWEN35_LAYER_STATE_SNAPSHOT)
     }
@@ -4864,7 +4926,8 @@ impl LanguageModel for Qwen35Model {
         // A masked batch, and a batched prefill under a quantized KV mode
         // (row-split sidecars are not supported), run row by row.
         let row_by_row = request.mask.is_some()
-            || (shape[1] != 1 && !self.configured_attention_kv_modes_all_fp16());
+            || (shape[1] != 1 && !self.configured_attention_kv_modes_all_fp16())
+            || crate::special::active_layer_schedule(self.layers.len()).is_some();
         if row_by_row {
             let mut result: Option<UniquePtr<MlxArray>> = None;
             for (row_idx, state) in rows.iter_mut().enumerate() {
