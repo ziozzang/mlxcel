@@ -33,7 +33,7 @@ use crate::LoadedModel;
 use crate::models::qwen4_exp::Qwen4ExpModel;
 use crate::tokenizer::MlxcelTokenizer;
 
-use super::finetune::{FinetuneProgress, FinetuneRequest, LrSchedule};
+use super::finetune::{FinetuneProgress, FinetuneRequest, LrSchedule, MonitorMetric};
 
 thread_local! {
     static AUTOGRAD_ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -139,18 +139,86 @@ pub fn apply_training_ple_override(
     Some(mlxcel_core::take(&combined, &order_arr, 0))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExampleMode {
+    #[default]
+    Learn,
+    Unlearn,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatasetSplit {
+    #[default]
+    Train,
+    Val,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct PleFact {
-    pub prompt: String,
-    pub answer: String,
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// Unified dataset example supporting:
+/// - `mode: "learn"` (default): `prompt` + `answer`, or OpenAI `messages`
+/// - `mode: "unlearn"`: `prompt` + `forget` (bounded-margin suppression) with optional `replace_with` (contrastive replacement/fact update)
+/// - per-example `weight`, `split` (`train` | `val`), `forget_margin`, `forget_weight`
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PleExampleInput {
+    #[serde(default)]
+    pub mode: Option<ExampleMode>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub answer: Option<String>,
+    #[serde(default, alias = "forget_answer", alias = "negative")]
+    pub forget: Option<String>,
+    #[serde(default, alias = "retain_answer", alias = "replacement")]
+    pub replace_with: Option<String>,
     #[serde(default)]
     pub system: Option<String>,
+    #[serde(default)]
+    pub messages: Option<Vec<ChatMessage>>,
+    #[serde(default)]
+    pub weight: Option<f32>,
+    #[serde(default)]
+    pub forget_margin: Option<f32>,
+    #[serde(default)]
+    pub forget_weight: Option<f32>,
+    #[serde(default)]
+    pub split: Option<DatasetSplit>,
+}
+
+/// Parsed native PLE dataset ready to be prepared on the scheduler thread.
+#[derive(Debug, Clone)]
+pub struct PleDatasetSpec {
+    pub train: Vec<PleExampleInput>,
+    pub val: Vec<PleExampleInput>,
+    pub erase_phrases: Vec<String>,
+    pub source_summary: String,
+}
+
+#[derive(Debug, Clone)]
+enum PreparedKind {
+    Learn {
+        tokens: Vec<i32>,
+        answer_start: usize,
+    },
+    Unlearn {
+        forget_tokens: Vec<i32>,
+        forget_start: usize,
+        replace: Option<(Vec<i32>, usize)>,
+        forget_margin: f32,
+        forget_weight: f32,
+    },
 }
 
 #[derive(Debug, Clone)]
 struct PreparedExample {
-    tokens: Vec<i32>,
-    answer_start: usize,
+    kind: PreparedKind,
+    weight: f32,
 }
 
 /// Resolved stopping criteria and mini-batch / LR schedule configuration.
@@ -166,6 +234,9 @@ struct ResolvedTrainConfig {
     min_steps: usize,
     max_steps: usize,
     grad_clip_norm: f32,
+    monitor: MonitorMetric,
+    forget_margin: f32,
+    forget_weight: f32,
     grad_accum_steps: usize,
     lr_schedule: LrSchedule,
     lr_max: f64,
@@ -233,6 +304,26 @@ impl ResolvedTrainConfig {
             .unwrap_or(5.0)
             .max(1e-6);
 
+        let monitor = crit
+            .and_then(|c| c.monitor)
+            .or_else(|| {
+                td.get("monitor")
+                    .and_then(|v| serde_json::from_value::<MonitorMetric>(v.clone()).ok())
+            })
+            .unwrap_or_default();
+
+        let forget_margin = crit
+            .and_then(|c| c.forget_margin)
+            .or_else(|| td_f32("forget_margin"))
+            .unwrap_or(5.5)
+            .max(0.5);
+
+        let forget_weight = crit
+            .and_then(|c| c.forget_weight)
+            .or_else(|| td_f32("forget_weight"))
+            .unwrap_or(1.0)
+            .max(1e-4);
+
         let grad_accum_steps = batch
             .and_then(|b| b.grad_accum_steps)
             .or_else(|| td_usize("grad_accum_steps"))
@@ -276,6 +367,9 @@ impl ResolvedTrainConfig {
             min_steps,
             max_steps,
             grad_clip_norm,
+            monitor,
+            forget_margin,
+            forget_weight,
             grad_accum_steps,
             lr_schedule,
             lr_max,
@@ -318,12 +412,16 @@ struct ActivePleJob {
     job_id: String,
     req: FinetuneRequest,
     artifact_path: PathBuf,
-    facts: Vec<PleFact>,
+    dataset: PleDatasetSpec,
     cfg: ResolvedTrainConfig,
     started: Instant,
     // Populated lazily on first worker tick (once we have model + tokenizer):
     prepared: bool,
     row_width: usize,
+    base_artifact_row_bytes: usize,
+    erased_rows_count: usize,
+    learn_count: usize,
+    unlearn_count: usize,
     row_ids: Vec<i64>,
     row_map: HashMap<i64, usize>,
     base_untouched_rows: BTreeMap<u32, Vec<u8>>,
@@ -334,6 +432,7 @@ struct ActivePleJob {
     adam_m: Vec<f32>,
     adam_v: Vec<f32>,
     examples: Vec<PreparedExample>,
+    val_examples: Vec<PreparedExample>,
     example_order: Vec<usize>,
     micro_step: usize,
     opt_step: usize,
@@ -345,6 +444,8 @@ struct ActivePleJob {
     last_loss: f32,
     last_batch_avg_loss: Option<f32>,
     last_epoch_avg_loss: Option<f32>,
+    last_val_loss: Option<f32>,
+    best_val_loss: Option<f32>,
     best_eval_loss: Option<f32>,
     no_improve_count: usize,
     last_gnorm: f32,
@@ -368,25 +469,250 @@ pub fn has_pending_work() -> bool {
     HAS_WORK.load(Ordering::Acquire)
 }
 
-/// Inspect `req.training_data` to see if it requests native in-server PLE
-/// fact training (`training_data.facts` is a non-empty array).
-pub fn parse_facts_if_native(req: &FinetuneRequest) -> Option<Vec<PleFact>> {
-    let facts_val = req.training_data.get("facts")?;
-    let facts: Vec<PleFact> = serde_json::from_value(facts_val.clone()).ok()?;
-    if facts.is_empty() {
-        None
-    } else {
-        Some(facts)
+fn push_parsed_example(
+    mut ex: PleExampleInput,
+    default_mode: Option<ExampleMode>,
+    default_split: Option<DatasetSplit>,
+    train: &mut Vec<PleExampleInput>,
+    val: &mut Vec<PleExampleInput>,
+    context: &str,
+) -> std::result::Result<(), String> {
+    if ex.mode.is_none() {
+        ex.mode = Some(if let Some(m) = default_mode {
+            m
+        } else if ex.forget.is_some() {
+            ExampleMode::Unlearn
+        } else {
+            ExampleMode::Learn
+        });
     }
+    let split = ex.split.or(default_split).unwrap_or(DatasetSplit::Train);
+    ex.split = Some(split);
+
+    // Validate minimum fields so malformed datasets fail fast with 400 Bad Request
+    let has_messages = ex.messages.as_ref().is_some_and(|m| !m.is_empty());
+    let has_prompt = ex.prompt.as_deref().is_some_and(|s| !s.is_empty());
+    match ex.mode.unwrap_or(ExampleMode::Learn) {
+        ExampleMode::Learn => {
+            if !has_messages {
+                if !has_prompt {
+                    return Err(format!("{context}: learn example missing 'prompt' or 'messages'"));
+                }
+                if ex.answer.as_deref().is_none_or(str::is_empty) {
+                    return Err(format!("{context}: learn example missing non-empty 'answer'"));
+                }
+            }
+        }
+        ExampleMode::Unlearn => {
+            if !has_messages {
+                if !has_prompt {
+                    return Err(format!("{context}: unlearn example missing 'prompt' or 'messages'"));
+                }
+                let has_forget = ex.forget.as_deref().is_some_and(|s| !s.is_empty());
+                let has_answer = ex.answer.as_deref().is_some_and(|s| !s.is_empty());
+                if !has_forget && !has_answer {
+                    return Err(format!(
+                        "{context}: unlearn example requires 'forget' (or 'answer')"
+                    ));
+                }
+            }
+        }
+    }
+
+    match split {
+        DatasetSplit::Train => train.push(ex),
+        DatasetSplit::Val => val.push(ex),
+    }
+    Ok(())
 }
 
-/// Enqueue a native in-server PLE training job to run time-sliced on the
-/// scheduler worker thread (zero server restart, zero duplicate model load).
+fn parse_container_value(
+    val: &serde_json::Value,
+    train: &mut Vec<PleExampleInput>,
+    val_examples: &mut Vec<PleExampleInput>,
+    erase_phrases: &mut Vec<String>,
+    origin: &str,
+) -> std::result::Result<(), String> {
+    if let Some(arr) = val.as_array() {
+        for (idx, item) in arr.iter().enumerate() {
+            let ex: PleExampleInput = serde_json::from_value(item.clone())
+                .map_err(|e| format!("{origin}[{idx}]: invalid example: {e}"))?;
+            push_parsed_example(ex, None, None, train, val_examples, &format!("{origin}[{idx}]"))?;
+        }
+        return Ok(());
+    }
+    let Some(obj) = val.as_object() else {
+        return Ok(());
+    };
+
+    for (key, def_mode, def_split) in [
+        ("facts", Some(ExampleMode::Learn), None),
+        ("examples", None, None),
+        ("dataset", None, None),
+        ("learn", Some(ExampleMode::Learn), None),
+        ("unlearn", Some(ExampleMode::Unlearn), None),
+        ("val_examples", None, Some(DatasetSplit::Val)),
+        ("val_facts", Some(ExampleMode::Learn), Some(DatasetSplit::Val)),
+    ] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            for (idx, item) in arr.iter().enumerate() {
+                let ex: PleExampleInput = serde_json::from_value(item.clone())
+                    .map_err(|e| format!("{origin}.{key}[{idx}]: invalid example: {e}"))?;
+                push_parsed_example(
+                    ex,
+                    def_mode,
+                    def_split,
+                    train,
+                    val_examples,
+                    &format!("{origin}.{key}[{idx}]"),
+                )?;
+            }
+        }
+    }
+
+    for key in ["erase_phrases", "unlearn_phrases"] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("{origin}.{key}[{idx}] must be a string"))?;
+                if !s.trim().is_empty() {
+                    erase_phrases.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn load_dataset_file(
+    path: &Path,
+    train: &mut Vec<PleExampleInput>,
+    val_examples: &mut Vec<PleExampleInput>,
+    erase_phrases: &mut Vec<String>,
+) -> std::result::Result<(), String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read dataset_path '{}': {e}", path.display()))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("dataset_path '{}' is empty", path.display()));
+    }
+    let is_jsonl = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl") || e.eq_ignore_ascii_case("ndjson"));
+
+    if !is_jsonl && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            return parse_container_value(
+                &val,
+                train,
+                val_examples,
+                erase_phrases,
+                &path.display().to_string(),
+            );
+        }
+    }
+
+    // Parse as JSONL (one JSON example object per non-empty, non-comment line)
+    for (line_no, line) in raw.lines().enumerate() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') || s.starts_with("//") {
+            continue;
+        }
+        let ex: PleExampleInput = serde_json::from_str(s).map_err(|e| {
+            format!(
+                "{}:{}: invalid JSONL example: {e}",
+                path.display(),
+                line_no + 1
+            )
+        })?;
+        push_parsed_example(
+            ex,
+            None,
+            None,
+            train,
+            val_examples,
+            &format!("{}:{}", path.display(), line_no + 1),
+        )?;
+    }
+    Ok(())
+}
+
+/// Inspect `req` (`dataset_path` + `training_data`) to parse a native in-server
+/// PLE dataset (`learn` / `unlearn` / `messages` / `val` split / `erase_phrases`).
+///
+/// Returns `Ok(None)` if the request does not target the native dataset schema,
+/// `Ok(Some(spec))` on valid native input, or `Err(msg)` for invalid file/schema.
+pub fn parse_dataset_if_native(
+    req: &FinetuneRequest,
+) -> std::result::Result<Option<PleDatasetSpec>, String> {
+    let mut train = Vec::new();
+    let mut val_examples = Vec::new();
+    let mut erase_phrases = Vec::new();
+    let mut sources = Vec::new();
+
+    let ds_path = req
+        .dataset_path
+        .as_deref()
+        .or_else(|| req.training_data.get("dataset_path").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(p) = ds_path {
+        load_dataset_file(Path::new(p), &mut train, &mut val_examples, &mut erase_phrases)?;
+        sources.push("file");
+    }
+
+    let before = train.len() + val_examples.len() + erase_phrases.len();
+    parse_container_value(
+        &req.training_data,
+        &mut train,
+        &mut val_examples,
+        &mut erase_phrases,
+        "training_data",
+    )?;
+    if train.len() + val_examples.len() + erase_phrases.len() > before {
+        sources.push("inline");
+    }
+
+    if train.is_empty() && erase_phrases.is_empty() {
+        return Ok(None);
+    }
+
+    // Optional automatic validation split when `val_split_ratio` is provided
+    if val_examples.is_empty()
+        && let Some(ratio) = req
+            .training_data
+            .get("val_split_ratio")
+            .and_then(|v| v.as_f64())
+        && ratio > 0.0
+        && ratio < 0.5
+        && train.len() >= 2
+    {
+        let n_val = ((train.len() as f64 * ratio).round() as usize)
+            .max(1)
+            .min(train.len() - 1);
+        let split_at = train.len() - n_val;
+        val_examples = train.split_off(split_at);
+    }
+
+    Ok(Some(PleDatasetSpec {
+        train,
+        val: val_examples,
+        erase_phrases,
+        source_summary: sources.join("+"),
+    }))
+}
+
+/// Enqueue a native in-server PLE training/unlearning/erase job to run time-sliced
+/// on the scheduler worker thread (zero server restart, zero duplicate model load).
 pub fn enqueue_native_ple_job(
     job_id: String,
     req: FinetuneRequest,
     artifact_path: PathBuf,
-    facts: Vec<PleFact>,
+    dataset: PleDatasetSpec,
 ) {
     let cfg = ResolvedTrainConfig::from_request(&req);
     let last_lr = cfg.lr_for_step(1);
@@ -395,11 +721,15 @@ pub fn enqueue_native_ple_job(
         job_id,
         req,
         artifact_path,
-        facts,
+        dataset,
         cfg,
         started: Instant::now(),
         prepared: false,
         row_width: 0,
+        base_artifact_row_bytes: 0,
+        erased_rows_count: 0,
+        learn_count: 0,
+        unlearn_count: 0,
         row_ids: Vec::new(),
         row_map: HashMap::new(),
         base_untouched_rows: BTreeMap::new(),
@@ -410,6 +740,7 @@ pub fn enqueue_native_ple_job(
         adam_m: Vec::new(),
         adam_v: Vec::new(),
         examples: Vec::new(),
+        val_examples: Vec::new(),
         example_order: Vec::new(),
         micro_step: 0,
         opt_step: 0,
@@ -421,6 +752,8 @@ pub fn enqueue_native_ple_job(
         last_loss: 0.0,
         last_batch_avg_loss: None,
         last_epoch_avg_loss: None,
+        last_val_loss: None,
+        best_val_loss: None,
         best_eval_loss: None,
         no_improve_count: 0,
         last_gnorm: 0.0,
@@ -487,19 +820,37 @@ pub fn run_one_step(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
         tracing::info!(
             job_id = %job.job_id,
             adapter = %job.req.adapter_name,
-            facts = job.examples.len(),
+            source = %job.dataset.source_summary,
+            train_examples = job.examples.len(),
+            val_examples = job.val_examples.len(),
+            learn = job.learn_count,
+            unlearn = job.unlearn_count,
+            erased_rows = job.erased_rows_count,
             trainable_rows = job.row_ids.len(),
             max_steps = job.cfg.max_steps,
             min_steps = job.cfg.min_steps,
             grad_accum_steps = job.cfg.grad_accum_steps,
+            monitor = ?job.cfg.monitor,
             target_loss = ?job.cfg.target_loss,
             target_loss_ratio = ?job.cfg.target_loss_ratio,
             loss_delta_threshold = ?job.cfg.loss_delta_threshold,
             patience = job.cfg.patience,
             lr = job.req.lr,
             lr_schedule = ?job.cfg.lr_schedule,
-            "started native in-server Qwen4 N-gram PLE training"
+            "started native in-server Qwen4 N-gram PLE job"
         );
+
+        // Pure 0-step surgical erase job (`erase_phrases` with no gradient training examples)
+        if job.examples.is_empty() {
+            job.stop_reason = Some("surgical_erase_complete".to_string());
+            let elapsed = job.started.elapsed().as_millis() as u64;
+            super::finetune::update_native_progress(&job.job_id, build_progress(&job), elapsed);
+            let res = finalize_sple(&job);
+            let elapsed = job.started.elapsed().as_millis() as u64;
+            super::finetune::complete_native_job(&job.job_id, &job.req, res, elapsed);
+            refresh_has_work();
+            return;
+        }
     }
 
     // 2. Run 1 time-sliced micro-step (forward + VJP backward, plus AdamW step every `grad_accum_steps`)
@@ -540,73 +891,100 @@ fn refresh_has_work() {
     }
 }
 
-fn prepare_job(
-    job: &mut ActivePleJob,
-    qwen4: &Qwen4ExpModel,
-    tokenizer: &MlxcelTokenizer,
-) -> Result<()> {
-    // Load optional base_artifact rows so incremental training preserves prior facts.
-    if let Some(base_path) = job.req.base_artifact.as_ref()
-        && Path::new(base_path).is_file()
+/// Render a `(prompt, target)` pair or OpenAI `messages` conversation into
+/// `(prefix_str, body_str, bridge_str, target_str)` for exact Qwen4 ChatML tokenization.
+fn render_chatml_parts(
+    cfg: &ResolvedTrainConfig,
+    system: Option<&str>,
+    prompt: &str,
+    target: &str,
+    prior_turns: Option<&[ChatMessage]>,
+) -> (String, String, String, String) {
+    if cfg.raw_mode {
+        return (
+            String::new(),
+            prompt.to_string(),
+            String::new(),
+            target.to_string(),
+        );
+    }
+    let mut prefix = String::from("<|im_start|>system\n");
+    if cfg.no_think {
+        prefix.push_str("Reasoning effort is set to off.");
+    } else {
+        prefix.push_str("Reasoning effort is set to high.");
+    }
+    if let Some(sys) = system
+        && !sys.trim().is_empty()
     {
-        job.base_untouched_rows = read_sple_raw(Path::new(base_path))?;
+        prefix.push_str("\n\n");
+        prefix.push_str(sys.trim());
+    }
+    prefix.push_str("<|im_end|>\n");
+
+    let mut body = String::new();
+    if let Some(turns) = prior_turns {
+        for (i, msg) in turns.iter().enumerate() {
+            if i == 0 && msg.role == "system" {
+                continue;
+            }
+            if i == 0 || (i == 1 && turns[0].role == "system") {
+                prefix.push_str(&format!("<|im_start|>{}\n", msg.role));
+                body.push_str(&msg.content);
+            } else {
+                body.push_str(&format!("<|im_end|>\n<|im_start|>{}\n{}", msg.role, msg.content));
+            }
+        }
+    } else {
+        prefix.push_str("<|im_start|>user\n");
+        body.push_str(prompt);
     }
 
-    let mut trainable_set: BTreeMap<i64, ()> = BTreeMap::new();
-    let mut boilerplate_set: HashMap<i64, ()> = HashMap::new();
-    let mut examples = Vec::with_capacity(job.facts.len());
+    let bridge = if cfg.no_think {
+        "<|im_end|>\n<|im_start|>assistant\n<think></think>".to_string()
+    } else {
+        "<|im_end|>\n<|im_start|>assistant\n<think>".to_string()
+    };
+    let answer = format!("{target}<|im_end|>");
+    (prefix, body, bridge, answer)
+}
 
-    for fact in &job.facts {
-        let (prefix_str, question_str, bridge_str, answer_str) = if job.cfg.raw_mode {
-            (
-                String::new(),
-                fact.prompt.clone(),
-                String::new(),
-                fact.answer.clone(),
-            )
-        } else {
-            let mut prefix = String::from("<|im_start|>system\n");
-            if job.cfg.no_think {
-                prefix.push_str("Reasoning effort is set to off.");
-            } else {
-                prefix.push_str("Reasoning effort is set to high.");
-            }
-            if let Some(sys) = fact.system.as_ref()
-                && !sys.trim().is_empty()
-            {
-                prefix.push_str("\n\n");
-                prefix.push_str(sys.trim());
-            }
-            prefix.push_str("<|im_end|>\n<|im_start|>user\n");
-            let bridge = if job.cfg.no_think {
-                "<|im_end|>\n<|im_start|>assistant\n<think></think>".to_string()
-            } else {
-                "<|im_end|>\n<|im_start|>assistant\n<think>".to_string()
-            };
-            let answer = format!("{}<|im_end|>", fact.answer);
-            (prefix, fact.prompt.clone(), bridge, answer)
-        };
+fn tokenize_and_collect_rows(
+    cfg: &ResolvedTrainConfig,
+    qwen4: &Qwen4ExpModel,
+    tokenizer: &MlxcelTokenizer,
+    system: Option<&str>,
+    prompt: &str,
+    target: &str,
+    prior_turns: Option<&[ChatMessage]>,
+    collect_trainable: bool,
+    trainable_set: &mut BTreeMap<i64, ()>,
+    boilerplate_set: &mut HashMap<i64, ()>,
+) -> Result<(Vec<i32>, usize)> {
+    let (prefix_str, body_str, bridge_str, answer_str) =
+        render_chatml_parts(cfg, system, prompt, target, prior_turns);
 
-        let prefix_ids = if prefix_str.is_empty() {
-            Vec::new()
-        } else {
-            tokenizer.encode(&prefix_str, false)?
-        };
-        let prompt_only = format!("{prefix_str}{question_str}{bridge_str}");
-        let prompt_ids = tokenizer.encode(&prompt_only, false)?;
-        let q_end_str = format!("{prefix_str}{question_str}");
-        let q_end_ids = tokenizer.encode(&q_end_str, false)?;
-        let full_str = format!("{prompt_only}{answer_str}");
-        let full_ids = tokenizer.encode(&full_str, false)?;
+    let prefix_ids = if prefix_str.is_empty() {
+        Vec::new()
+    } else {
+        tokenizer.encode(&prefix_str, false)?
+    };
+    let prompt_only = format!("{prefix_str}{body_str}{bridge_str}");
+    let prompt_ids = tokenizer.encode(&prompt_only, false)?;
+    let q_end_str = format!("{prefix_str}{body_str}");
+    let q_end_ids = tokenizer.encode(&q_end_str, false)?;
+    let full_str = format!("{prompt_only}{answer_str}");
+    let full_ids = tokenizer.encode(&full_str, false)?;
 
-        let answer_start = prompt_ids.len();
-        if answer_start == 0 || full_ids.len() <= answer_start {
-            bail!(
-                "fact prompt/answer produced empty answer span (prompt_len={answer_start}, full_len={})",
-                full_ids.len()
-            );
-        }
+    let answer_start = prompt_ids.len();
+    if answer_start == 0 || full_ids.len() <= answer_start {
+        bail!(
+            "example produced empty target span (prompt_len={answer_start}, full_len={})",
+            full_ids.len()
+        );
+    }
 
+    if collect_trainable {
         let full_i64: Vec<i64> = full_ids.iter().map(|&t| i64::from(t)).collect();
         let (all_row_ids, ngram_heads) = qwen4
             .ple_hash_token_ids(&full_i64)
@@ -622,19 +1000,264 @@ fn prepare_job(
                 boilerplate_set.insert(all_row_ids[base + h], ());
             }
         }
-        // Collect unique fact-specific row_ids from question body + answer body.
+        // Collect unique example-specific row_ids from question body + target body.
         for pos in (prefix_end..q_end).chain(answer_start..full_ids.len()) {
             let base = pos * ngram_heads;
             for h in 0..ngram_heads {
-                let rid = all_row_ids[base + h];
-                trainable_set.insert(rid, ());
+                trainable_set.insert(all_row_ids[base + h], ());
             }
         }
+    }
 
-        examples.push(PreparedExample {
-            tokens: full_ids.into_iter().map(|t| t as i32).collect(),
-            answer_start,
-        });
+    Ok((full_ids.into_iter().map(|t| t as i32).collect(), answer_start))
+}
+
+fn prepare_single_example(
+    ex: &PleExampleInput,
+    cfg: &ResolvedTrainConfig,
+    qwen4: &Qwen4ExpModel,
+    tokenizer: &MlxcelTokenizer,
+    collect_trainable: bool,
+    trainable_set: &mut BTreeMap<i64, ()>,
+    boilerplate_set: &mut HashMap<i64, ()>,
+) -> Result<PreparedExample> {
+    let weight = ex.weight.unwrap_or(1.0).max(1e-4);
+    let mode = ex.mode.unwrap_or(ExampleMode::Learn);
+
+    // Extract prompt/target/system from OpenAI `messages` if provided
+    let (msg_sys, prior_turns, msg_assistant): (Option<String>, Option<Vec<ChatMessage>>, Option<String>) =
+        if let Some(msgs) = ex.messages.as_ref()
+            && !msgs.is_empty()
+        {
+            let sys = msgs
+                .first()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.clone());
+            let last_is_assistant = msgs.last().is_some_and(|m| m.role == "assistant");
+            if last_is_assistant && msgs.len() >= 2 {
+                let assistant_text = msgs.last().unwrap().content.clone();
+                let prior = msgs[..msgs.len() - 1].to_vec();
+                (sys, Some(prior), Some(assistant_text))
+            } else {
+                (sys, Some(msgs.clone()), None)
+            }
+        } else {
+            (None, None, None)
+        };
+
+    let system = ex.system.as_deref().or(msg_sys.as_deref());
+    let prompt = ex.prompt.as_deref().unwrap_or("");
+
+    match mode {
+        ExampleMode::Learn => {
+            let answer = ex
+                .answer
+                .as_deref()
+                .or(msg_assistant.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("learn example missing answer"))?;
+            let (tokens, answer_start) = tokenize_and_collect_rows(
+                cfg,
+                qwen4,
+                tokenizer,
+                system,
+                prompt,
+                answer,
+                prior_turns.as_deref(),
+                collect_trainable,
+                trainable_set,
+                boilerplate_set,
+            )?;
+            Ok(PreparedExample {
+                kind: PreparedKind::Learn {
+                    tokens,
+                    answer_start,
+                },
+                weight,
+            })
+        }
+        ExampleMode::Unlearn => {
+            let forget = ex
+                .forget
+                .as_deref()
+                .or(msg_assistant.as_deref())
+                .or(ex.answer.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("unlearn example missing forget text"))?;
+            let replace_text = ex
+                .replace_with
+                .as_deref()
+                .or_else(|| {
+                    // If both `forget` and `answer` are specified, `answer` acts as replacement text
+                    if ex.forget.is_some() {
+                        ex.answer.as_deref()
+                    } else {
+                        None
+                    }
+                })
+                .filter(|s| !s.is_empty());
+
+            let (forget_tokens, forget_start) = tokenize_and_collect_rows(
+                cfg,
+                qwen4,
+                tokenizer,
+                system,
+                prompt,
+                forget,
+                prior_turns.as_deref(),
+                collect_trainable,
+                trainable_set,
+                boilerplate_set,
+            )?;
+
+            let replace = if let Some(rep) = replace_text {
+                let (rep_tokens, rep_start) = tokenize_and_collect_rows(
+                    cfg,
+                    qwen4,
+                    tokenizer,
+                    system,
+                    prompt,
+                    rep,
+                    prior_turns.as_deref(),
+                    collect_trainable,
+                    trainable_set,
+                    boilerplate_set,
+                )?;
+                Some((rep_tokens, rep_start))
+            } else {
+                None
+            };
+
+            let forget_margin = ex.forget_margin.unwrap_or(cfg.forget_margin).max(0.5);
+            let forget_weight = ex.forget_weight.unwrap_or(cfg.forget_weight).max(1e-4);
+
+            Ok(PreparedExample {
+                kind: PreparedKind::Unlearn {
+                    forget_tokens,
+                    forget_start,
+                    replace,
+                    forget_margin,
+                    forget_weight,
+                },
+                weight,
+            })
+        }
+    }
+}
+
+fn prepare_job(
+    job: &mut ActivePleJob,
+    qwen4: &Qwen4ExpModel,
+    tokenizer: &MlxcelTokenizer,
+) -> Result<()> {
+    // Load optional base_artifact rows so incremental learn/unlearn/erase preserves untouched facts.
+    if let Some(base_path) = job.req.base_artifact.as_ref()
+        && Path::new(base_path).is_file()
+    {
+        let (row_bytes, rows) = read_sple_raw(Path::new(base_path))?;
+        job.base_artifact_row_bytes = row_bytes;
+        job.base_untouched_rows = rows;
+    }
+
+    let mut boilerplate_set: HashMap<i64, ()> = HashMap::new();
+
+    // Seed boilerplate set with standard Qwen4 ChatML template tokens
+    if !job.cfg.raw_mode {
+        let tmpl = if job.cfg.no_think {
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>"
+        } else {
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think><|im_end|>"
+        };
+        if let Ok(ids) = tokenizer.encode(tmpl, false) {
+            let ids_i64: Vec<i64> = ids.into_iter().map(i64::from).collect();
+            if let Some((rids, _)) = qwen4.ple_hash_token_ids(&ids_i64) {
+                for rid in rids {
+                    boilerplate_set.insert(rid, ());
+                }
+            }
+        }
+    }
+
+    // Surgical erase: remove n-gram row_ids for `erase_phrases` from `base_untouched_rows`
+    let mut erased = 0usize;
+    for phrase in &job.dataset.erase_phrases {
+        let ids = tokenizer.encode(phrase, false)?;
+        let ids_i64: Vec<i64> = ids.into_iter().map(i64::from).collect();
+        if let Some((rids, _)) = qwen4.ple_hash_token_ids(&ids_i64) {
+            for rid in rids {
+                if !boilerplate_set.contains_key(&rid)
+                    && job.base_untouched_rows.remove(&(rid as u32)).is_some()
+                {
+                    erased += 1;
+                }
+            }
+        }
+        // Also hash phrase inside user-turn boundary to catch leading/trailing boundary trigrams
+        if !job.cfg.raw_mode {
+            let wrapped = format!("<|im_start|>user\n{phrase}<|im_end|>");
+            if let Ok(wids) = tokenizer.encode(&wrapped, false) {
+                let w_i64: Vec<i64> = wids.into_iter().map(i64::from).collect();
+                if let Some((rids, _)) = qwen4.ple_hash_token_ids(&w_i64) {
+                    for rid in rids {
+                        if !boilerplate_set.contains_key(&rid)
+                            && job.base_untouched_rows.remove(&(rid as u32)).is_some()
+                        {
+                            erased += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    job.erased_rows_count = erased;
+
+    // Pure surgical erase job (no gradient training examples): finish immediately in 0 steps!
+    if job.dataset.train.is_empty() {
+        if job.base_artifact_row_bytes == 0 {
+            // Query PLE row width from the loaded model via a dummy lookup of row 0
+            let (_, w) = qwen4
+                .ple_lookup_base_rows_f32(&[0])
+                .map_err(|e| anyhow::anyhow!("PLE row width query failed: {e}"))?;
+            job.row_width = w;
+            job.base_artifact_row_bytes = w * 2;
+        } else {
+            job.row_width = job.base_artifact_row_bytes / 2;
+        }
+        return Ok(());
+    }
+
+    let mut trainable_set: BTreeMap<i64, ()> = BTreeMap::new();
+    let mut examples = Vec::with_capacity(job.dataset.train.len());
+    let mut learn_count = 0usize;
+    let mut unlearn_count = 0usize;
+
+    for ex_in in &job.dataset.train {
+        let prep = prepare_single_example(
+            ex_in,
+            &job.cfg,
+            qwen4,
+            tokenizer,
+            true,
+            &mut trainable_set,
+            &mut boilerplate_set,
+        )?;
+        match prep.kind {
+            PreparedKind::Learn { .. } => learn_count += 1,
+            PreparedKind::Unlearn { .. } => unlearn_count += 1,
+        }
+        examples.push(prep);
+    }
+
+    let mut val_examples = Vec::with_capacity(job.dataset.val.len());
+    for ex_in in &job.dataset.val {
+        let prep = prepare_single_example(
+            ex_in,
+            &job.cfg,
+            qwen4,
+            tokenizer,
+            false,
+            &mut trainable_set,
+            &mut boilerplate_set,
+        )?;
+        val_examples.push(prep);
     }
 
     // Remove pure boilerplate rows from trainable set (unless that leaves nothing).
@@ -649,14 +1272,17 @@ fn prepare_job(
         filtered
     };
     if row_ids.is_empty() {
-        bail!("no trainable PLE row_ids extracted from facts");
+        bail!("no trainable PLE row_ids extracted from dataset");
     }
 
-    let (mut init_params, row_width) = qwen4
+    let (base_model_params, row_width) = qwen4
         .ple_lookup_base_rows_f32(&row_ids)
         .map_err(|e| anyhow::anyhow!("PLE base row lookup failed: {e}"))?;
+    let mut init_params = base_model_params.clone();
 
-    // Overlay any pre-existing rows from base_artifact into init_params.
+    // Overlay any pre-existing rows from base_artifact into init_params (starting point),
+    // while keeping `base_params` anchored to the clean pretrained model rows so unlearning
+    // L2 regularization pulls forgotten rows cleanly back toward base weights.
     let mut row_map = HashMap::with_capacity(row_ids.len());
     for (slot, &rid) in row_ids.iter().enumerate() {
         row_map.insert(rid, slot);
@@ -672,9 +1298,11 @@ fn prepare_job(
 
     let n_params = init_params.len();
     job.row_width = row_width;
+    job.learn_count = learn_count;
+    job.unlearn_count = unlearn_count;
     job.row_ids = row_ids;
     job.row_map = row_map;
-    job.base_params = init_params.clone();
+    job.base_params = base_model_params;
     job.best_params = init_params.clone();
     job.params = init_params;
     job.grad_accum = vec![0.0; n_params];
@@ -682,6 +1310,7 @@ fn prepare_job(
     job.adam_v = vec![0.0; n_params];
     job.example_order = (0..examples.len()).collect();
     job.examples = examples;
+    job.val_examples = val_examples;
     Ok(())
 }
 
@@ -757,10 +1386,14 @@ fn evaluate_stopping_criteria(
 
 fn build_progress(job: &ActivePleJob) -> FinetuneProgress {
     let ref_initial = job.initial_eval_loss.or(job.initial_loss);
-    let cur_eval = job
-        .last_epoch_avg_loss
-        .or(job.last_batch_avg_loss)
-        .unwrap_or(job.last_loss);
+    let cur_eval = match job.cfg.monitor {
+        MonitorMetric::ValLoss => job.last_val_loss,
+        MonitorMetric::Auto if !job.val_examples.is_empty() => job.last_val_loss,
+        _ => None,
+    }
+    .or(job.last_epoch_avg_loss)
+    .or(job.last_batch_avg_loss)
+    .unwrap_or(job.last_loss);
     let loss_ratio = ref_initial
         .filter(|&init| init > 1e-8)
         .map(|init| cur_eval / init);
@@ -773,6 +1406,8 @@ fn build_progress(job: &ActivePleJob) -> FinetuneProgress {
         current_loss: job.last_loss,
         batch_avg_loss: job.last_batch_avg_loss,
         epoch_avg_loss: job.last_epoch_avg_loss,
+        val_loss: job.last_val_loss,
+        best_val_loss: job.best_val_loss,
         best_loss: job.best_eval_loss,
         initial_loss: ref_initial,
         loss_ratio,
@@ -782,6 +1417,113 @@ fn build_progress(job: &ActivePleJob) -> FinetuneProgress {
         target_loss: job.cfg.target_loss,
         stop_reason: job.stop_reason.clone(),
     }
+}
+
+/// Numerically stable mean cross-entropy loss (`f32` scalar) over target tokens `tokens[target_start..]`.
+fn compute_ce_loss_mlx(
+    qwen4: &Qwen4ExpModel,
+    tokens: &[i32],
+    target_start: usize,
+) -> UniquePtr<MlxArray> {
+    let l = tokens.len() as i32;
+    let ans_start = target_start as i32;
+    let t_ans = l - ans_start;
+    let input_ids = mlxcel_core::from_slice_i32(tokens, &[1, l]);
+    let target_slice: Vec<i32> = tokens[target_start..].to_vec();
+    let targets_2d = mlxcel_core::from_slice_i32(&target_slice, &[t_ans, 1]);
+
+    let logits = qwen4.forward_logits_for_training(&input_ids);
+    let vocab = mlxcel_core::array_shape(&logits)[2];
+    let pred_logits = mlxcel_core::slice(&logits, &[0, ans_start - 1, 0], &[1, l - 1, vocab]);
+    let pred_2d = mlxcel_core::reshape(&pred_logits, &[t_ans, vocab]);
+    let logits_f32 = mlxcel_core::astype(&pred_2d, dtype::FLOAT32);
+
+    let max_l = mlxcel_core::max_axis(&logits_f32, -1, true);
+    let shifted = mlxcel_core::subtract(&logits_f32, &max_l);
+    let exp_s = mlxcel_core::exp(&shifted);
+    let sum_exp = mlxcel_core::sum_axis(&exp_s, -1, true);
+    let lse = mlxcel_core::add(&max_l, &mlxcel_core::log(&sum_exp));
+    let target_logits = mlxcel_core::take_along_axis(&logits_f32, &targets_2d, -1);
+    let nll = mlxcel_core::subtract(&lse, &target_logits);
+    let nll_1d = mlxcel_core::reshape(&nll, &[t_ans]);
+    mlxcel_core::mean_axis(&nll_1d, 0, false)
+}
+
+/// Differentiable loss for a single Learn or Bounded-Margin Unlearn (+ optional Replace) example.
+///
+/// Unlearning uses `softplus(forget_margin - ce_forget) = log(1 + exp(margin - ce_forget))`,
+/// which is strictly positive (`>= 0`) and automatically saturates to `0` once `ce_forget`
+/// exceeds `forget_margin`, preventing unbounded gradient-ascent explosion while remaining
+/// compatible with `target_loss` / `target_loss_ratio` / `patience` stopping criteria.
+fn compute_example_loss_mlx(
+    qwen4: &Qwen4ExpModel,
+    ex: &PreparedExample,
+) -> UniquePtr<MlxArray> {
+    let base_loss = match &ex.kind {
+        PreparedKind::Learn {
+            tokens,
+            answer_start,
+        } => compute_ce_loss_mlx(qwen4, tokens, *answer_start),
+        PreparedKind::Unlearn {
+            forget_tokens,
+            forget_start,
+            replace,
+            forget_margin,
+            forget_weight,
+        } => {
+            let ce_forget = compute_ce_loss_mlx(qwen4, forget_tokens, *forget_start);
+            let margin_arr = mlxcel_core::full_f32(&[1], *forget_margin, dtype::FLOAT32);
+            let gap = mlxcel_core::subtract(&margin_arr, &ce_forget);
+            let forget_loss = mlxcel_core::utils::softplus(&gap);
+            let forget_term = if (*forget_weight - 1.0).abs() > 1e-6 {
+                mlxcel_core::multiply_scalar(&forget_loss, *forget_weight)
+            } else {
+                forget_loss
+            };
+            if let Some((rep_tokens, rep_start)) = replace {
+                let ce_replace = compute_ce_loss_mlx(qwen4, rep_tokens, *rep_start);
+                mlxcel_core::add(&ce_replace, &forget_term)
+            } else {
+                forget_term
+            }
+        }
+    };
+    if (ex.weight - 1.0).abs() > 1e-6 {
+        mlxcel_core::multiply_scalar(&base_loss, ex.weight)
+    } else {
+        base_loss
+    }
+}
+
+/// Fast forward-only validation pass (runs without autograd using Metal inference kernels).
+fn evaluate_val_loss(job: &ActivePleJob, qwen4: &Qwen4ExpModel) -> Result<f32> {
+    if job.val_examples.is_empty() {
+        return Ok(0.0);
+    }
+    let k = job.row_ids.len() as i32;
+    let width = job.row_width as i32;
+    let primal = mlxcel_core::from_slice_f32(&job.params, &[k, width]);
+    let prev_profile = super::current_profile();
+    super::set_active_profile(None);
+    // SAFETY: `primal` and `job.row_map` live until `_override_guard` drops.
+    let _override_guard = unsafe { TrainOverrideGuard::enter(&primal, &job.row_map) };
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for ex in &job.val_examples {
+        let loss_arr = mlxcel_core::reshape(&compute_example_loss_mlx(qwen4, ex), &[]);
+        mlxcel_core::eval(&loss_arr);
+        let v = mlxcel_core::item_f32(&loss_arr);
+        if v.is_finite() {
+            sum += v;
+            count += 1;
+        }
+    }
+    drop(_override_guard);
+    super::set_active_profile(prev_profile);
+    if count == 0 {
+        bail!("all validation examples produced non-finite loss");
+    }
+    Ok(sum / (count as f32))
 }
 
 fn execute_micro_step(job: &mut ActivePleJob, qwen4: &Qwen4ExpModel) -> Result<bool> {
@@ -794,13 +1536,7 @@ fn execute_micro_step(job: &mut ActivePleJob, qwen4: &Qwen4ExpModel) -> Result<b
     let ex = &job.examples[ex_idx];
     let k = job.row_ids.len() as i32;
     let width = job.row_width as i32;
-    let l = ex.tokens.len() as i32;
-    let ans_start = ex.answer_start as i32;
-    let t_ans = l - ans_start;
 
-    let input_ids = mlxcel_core::from_slice_i32(&ex.tokens, &[1, l]);
-    let target_slice: Vec<i32> = ex.tokens[ex.answer_start..].to_vec();
-    let targets_2d = mlxcel_core::from_slice_i32(&target_slice, &[t_ans, 1]);
     let primal = mlxcel_core::from_slice_f32(&job.params, &[k, width]);
     let base_arr = mlxcel_core::from_slice_f32(&job.base_params, &[k, width]);
     let l2_reg = job.cfg.l2_reg;
@@ -811,36 +1547,20 @@ fn execute_micro_step(job: &mut ActivePleJob, qwen4: &Qwen4ExpModel) -> Result<b
         // SAFETY: `traced_rows` and `row_map_ref` outlive `_override_guard`.
         let _override_guard = unsafe { TrainOverrideGuard::enter(traced_rows, row_map_ref) };
 
-        let logits = qwen4.forward_logits_for_training(&input_ids);
-        let vocab = mlxcel_core::array_shape(&logits)[2];
-        // Predict token `t` from logits at position `t - 1`:
-        let pred_logits = mlxcel_core::slice(&logits, &[0, ans_start - 1, 0], &[1, l - 1, vocab]);
-        let pred_2d = mlxcel_core::reshape(&pred_logits, &[t_ans, vocab]);
-        let logits_f32 = mlxcel_core::astype(&pred_2d, dtype::FLOAT32);
-
-        // Numerically stable cross-entropy over target answer tokens:
-        let max_l = mlxcel_core::max_axis(&logits_f32, -1, true);
-        let shifted = mlxcel_core::subtract(&logits_f32, &max_l);
-        let exp_s = mlxcel_core::exp(&shifted);
-        let sum_exp = mlxcel_core::sum_axis(&exp_s, -1, true);
-        let lse = mlxcel_core::add(&max_l, &mlxcel_core::log(&sum_exp));
-        let target_logits = mlxcel_core::take_along_axis(&logits_f32, &targets_2d, -1);
-        let nll = mlxcel_core::subtract(&lse, &target_logits);
-        let nll_1d = mlxcel_core::reshape(&nll, &[t_ans]);
-        let ce_loss = mlxcel_core::mean_axis(&nll_1d, 0, false);
-
+        let task_loss = compute_example_loss_mlx(qwen4, ex);
         let total_loss = if l2_reg > 0.0 {
             let diff = mlxcel_core::subtract(traced_rows, &base_arr);
             let sq = mlxcel_core::square(&diff);
             let sq_1d = mlxcel_core::reshape(&sq, &[k * width]);
             let reg = mlxcel_core::multiply_scalar(&mlxcel_core::mean_axis(&sq_1d, 0, false), l2_reg);
-            mlxcel_core::add(&ce_loss, &reg)
+            mlxcel_core::add(&task_loss, &reg)
         } else {
-            ce_loss
+            task_loss
         };
         mlxcel_core::reshape(&total_loss, &[])
     })
     .map_err(|e| anyhow::anyhow!("native PLE VJP step failed: {e}"))?;
+    drop(_autograd_guard);
 
     let loss_val = mlxcel_core::item_f32(&loss_arr);
     if !loss_val.is_finite() {
@@ -978,13 +1698,48 @@ fn execute_micro_step(job: &mut ActivePleJob, qwen4: &Qwen4ExpModel) -> Result<b
         }
     }
 
+    // Evaluate validation split (if present) at epoch boundaries
+    if completed_epoch_avg.is_some() && !job.val_examples.is_empty() {
+        let vloss = evaluate_val_loss(job, qwen4)?;
+        job.last_val_loss = Some(vloss);
+        if job.best_val_loss.is_none_or(|b| vloss < b) {
+            job.best_val_loss = Some(vloss);
+        }
+        tracing::info!(
+            job_id = %job.job_id,
+            epoch = job.epoch,
+            opt_step = job.opt_step,
+            val_loss = format!("{vloss:.4}"),
+            best_val_loss = format!("{:.4}", job.best_val_loss.unwrap_or(vloss)),
+            "native PLE validation evaluation"
+        );
+    }
+
     // Evaluate stopping criteria on completed epoch OR full-batch optimizer step
-    let eval_loss = if let Some(avg) = completed_epoch_avg {
+    let train_eval_loss = if let Some(avg) = completed_epoch_avg {
         Some(avg)
     } else if did_opt_step && job.cfg.grad_accum_steps >= n_ex {
         job.last_batch_avg_loss
     } else {
         None
+    };
+
+    let eval_loss = match job.cfg.monitor {
+        MonitorMetric::TrainLoss => train_eval_loss,
+        MonitorMetric::ValLoss => {
+            if !job.val_examples.is_empty() {
+                completed_epoch_avg.and(job.last_val_loss)
+            } else {
+                train_eval_loss
+            }
+        }
+        MonitorMetric::Auto => {
+            if !job.val_examples.is_empty() {
+                completed_epoch_avg.and(job.last_val_loss)
+            } else {
+                train_eval_loss
+            }
+        }
     };
 
     let mut early_stop = false;
@@ -1024,6 +1779,11 @@ fn execute_micro_step(job: &mut ActivePleJob, qwen4: &Qwen4ExpModel) -> Result<b
 fn finalize_sple(job: &ActivePleJob) -> Result<(PathBuf, serde_json::Value)> {
     let mut rows: BTreeMap<u32, Vec<u8>> = job.base_untouched_rows.clone();
     let width = job.row_width;
+    let row_bytes = if width > 0 {
+        width * 2
+    } else {
+        job.base_artifact_row_bytes.max(256)
+    };
     for (slot, &rid) in job.row_ids.iter().enumerate() {
         let slice = &job.params[slot * width..(slot + 1) * width];
         let mut bf16_bytes = Vec::with_capacity(width * 2);
@@ -1036,7 +1796,7 @@ fn finalize_sple(job: &ActivePleJob) -> Result<(PathBuf, serde_json::Value)> {
         rows.insert(rid as u32, bf16_bytes);
     }
 
-    write_sple_raw(&job.artifact_path, width * 2, &rows)?;
+    write_sple_raw(&job.artifact_path, row_bytes, &rows)?;
     let file_bytes = std::fs::metadata(&job.artifact_path)?.len();
     let init_loss = job.initial_eval_loss.or(job.initial_loss).unwrap_or(job.last_loss);
     let final_loss = job
@@ -1051,7 +1811,12 @@ fn finalize_sple(job: &ActivePleJob) -> Result<(PathBuf, serde_json::Value)> {
     let metrics = serde_json::json!({
         "trainer": "native_mlx_vjp_in_server",
         "module_type": "ple_overlay",
+        "dataset_source": job.dataset.source_summary,
         "facts": job.examples.len(),
+        "learn_examples": job.learn_count,
+        "unlearn_examples": job.unlearn_count,
+        "val_examples": job.val_examples.len(),
+        "erased_rows": job.erased_rows_count,
         "trainable_rows": job.row_ids.len(),
         "rows_written": rows.len(),
         "steps_run": job.opt_step,
@@ -1059,12 +1824,16 @@ fn finalize_sple(job: &ActivePleJob) -> Result<(PathBuf, serde_json::Value)> {
         "epochs_completed": job.epoch,
         "grad_accum_steps": job.cfg.grad_accum_steps,
         "lr_schedule": job.cfg.lr_schedule,
+        "monitor": job.cfg.monitor,
         "target_loss": job.cfg.target_loss,
         "target_loss_ratio": job.cfg.target_loss_ratio,
         "loss_delta_threshold": job.cfg.loss_delta_threshold,
         "patience": job.cfg.patience,
+        "forget_margin": job.cfg.forget_margin,
         "initial_loss": init_loss,
         "final_loss": final_loss,
+        "val_loss": job.last_val_loss,
+        "best_val_loss": job.best_val_loss,
         "best_loss": job.best_eval_loss.unwrap_or(final_loss),
         "loss_ratio": loss_ratio,
         "stop_reason": job.stop_reason.clone().unwrap_or_else(|| "max_steps_reached".to_string()),
@@ -1073,7 +1842,7 @@ fn finalize_sple(job: &ActivePleJob) -> Result<(PathBuf, serde_json::Value)> {
     Ok((job.artifact_path.clone(), metrics))
 }
 
-fn read_sple_raw(path: &Path) -> Result<BTreeMap<u32, Vec<u8>>> {
+fn read_sple_raw(path: &Path) -> Result<(usize, BTreeMap<u32, Vec<u8>>)> {
     let raw = std::fs::read(path)
         .with_context(|| format!("failed to read base SPLE {}", path.display()))?;
     if raw.len() < 16 || &raw[0..4] != b"SPLE" {
@@ -1095,7 +1864,7 @@ fn read_sple_raw(path: &Path) -> Result<BTreeMap<u32, Vec<u8>>> {
         let rid = u32::from_le_bytes(raw[off..off + 4].try_into()?);
         out.insert(rid, raw[off + 4..off + rec].to_vec());
     }
-    Ok(out)
+    Ok((row_bytes, out))
 }
 
 fn write_sple_raw(path: &Path, row_bytes: usize, rows: &BTreeMap<u32, Vec<u8>>) -> Result<()> {
@@ -1141,6 +1910,7 @@ mod tests {
             criteria: None,
             batch: None,
             base_artifact: None,
+            dataset_path: None,
             model_path: None,
             training_data: serde_json::json!({}),
         }
@@ -1157,6 +1927,9 @@ mod tests {
             min_steps: Some(6),
             max_steps: Some(40),
             grad_clip_norm: Some(2.5),
+            monitor: Some(MonitorMetric::ValLoss),
+            forget_margin: Some(9.5),
+            forget_weight: Some(1.5),
         });
         req.batch = Some(BatchConfig {
             grad_accum_steps: Some(3),
@@ -1172,6 +1945,9 @@ mod tests {
         assert_eq!(cfg.patience, 4);
         assert_eq!(cfg.min_steps, 6);
         assert_eq!(cfg.max_steps, 40);
+        assert_eq!(cfg.monitor, MonitorMetric::ValLoss);
+        assert!((cfg.forget_margin - 9.5).abs() < 1e-6);
+        assert!((cfg.forget_weight - 1.5).abs() < 1e-6);
         assert_eq!(cfg.grad_accum_steps, 3);
         assert_eq!(cfg.lr_schedule, LrSchedule::Linear);
         assert!((cfg.lr_min - 0.02).abs() < 1e-6);
@@ -1195,6 +1971,9 @@ mod tests {
             min_steps: Some(3),
             max_steps: Some(20),
             grad_clip_norm: None,
+            monitor: None,
+            forget_margin: None,
+            forget_weight: None,
         });
         let cfg = ResolvedTrainConfig::from_request(&req);
         assert_eq!(cfg.target_loss, None);
@@ -1232,6 +2011,44 @@ mod tests {
         let (_, s3) =
             evaluate_stopping_criteria(&cfg, 8, 0.994, &mut init2, &mut best2, &mut no_imp2);
         assert_eq!(s3.as_deref(), Some("loss_plateau_early_stop"));
+    }
+
+    #[test]
+    fn parses_jsonl_learn_unlearn_messages_val_and_erase() {
+        let dir = std::env::temp_dir().join(format!(
+            "mlxcel_ple_ds_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jsonl_path = dir.join("dataset.jsonl");
+        std::fs::write(
+            &jsonl_path,
+            concat!(
+                "# comment line\n",
+                "{\"mode\":\"learn\",\"prompt\":\"Q1\",\"answer\":\"A1\",\"weight\":2.0}\n",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"Q2\"},{\"role\":\"assistant\",\"content\":\"A2\"}],\"split\":\"val\"}\n",
+                "{\"mode\":\"unlearn\",\"prompt\":\"Q3\",\"forget\":\"OLD\",\"replace_with\":\"NEW\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let mut req = base_req();
+        req.dataset_path = Some(jsonl_path.to_string_lossy().to_string());
+        req.training_data = serde_json::json!({
+            "erase_phrases": ["secret phrase"],
+        });
+
+        let ds = parse_dataset_if_native(&req).unwrap().unwrap();
+        assert_eq!(ds.source_summary, "file+inline");
+        assert_eq!(ds.train.len(), 2);
+        assert_eq!(ds.val.len(), 1);
+        assert_eq!(ds.erase_phrases, vec!["secret phrase".to_string()]);
+        assert_eq!(ds.train[0].mode, Some(ExampleMode::Learn));
+        assert_eq!(ds.train[1].mode, Some(ExampleMode::Unlearn));
+        assert_eq!(ds.train[1].forget.as_deref(), Some("OLD"));
+        assert_eq!(ds.train[1].replace_with.as_deref(), Some("NEW"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

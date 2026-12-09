@@ -41,13 +41,26 @@ pub enum LrSchedule {
     Linear,
 }
 
+/// Metric monitored for stopping criteria (`target_loss`, `target_loss_ratio`, `patience`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorMetric {
+    /// Monitor `val_loss` when a validation split is present, otherwise `train_loss`.
+    #[default]
+    Auto,
+    /// Always monitor epoch-average training loss.
+    TrainLoss,
+    /// Monitor validation loss (falls back to `train_loss` if no validation split exists).
+    ValLoss,
+}
+
 /// Stopping & optimization criteria for live micro-module fine-tuning.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TrainingCriteria {
-    /// Stop once epoch-average loss reaches `<= target_loss` (alias: `early_stop_loss`).
+    /// Stop once monitored loss reaches `<= target_loss` (alias: `early_stop_loss`).
     #[serde(default, alias = "early_stop_loss")]
     pub target_loss: Option<f32>,
-    /// Optional relative loss-reduction target (e.g. `0.05` = stop once `epoch_avg_loss / initial_loss <= 0.05`).
+    /// Optional relative loss-reduction target (e.g. `0.05` = stop once `loss / initial_loss <= 0.05`).
     #[serde(default)]
     pub target_loss_ratio: Option<f32>,
     /// Plateau early-stopping threshold: minimum improvement required to reset `patience`.
@@ -65,6 +78,15 @@ pub struct TrainingCriteria {
     /// Gradient L2 norm clipping threshold (default 5.0).
     #[serde(default)]
     pub grad_clip_norm: Option<f32>,
+    /// Metric monitored for stopping criteria (`auto`, `train_loss`, `val_loss`).
+    #[serde(default)]
+    pub monitor: Option<MonitorMetric>,
+    /// Bounded-margin unlearning NLL target (`softplus(forget_margin - ce_forget)`, default `5.5`).
+    #[serde(default)]
+    pub forget_margin: Option<f32>,
+    /// Relative weight on the forget-suppression term in contrastive unlearn+replace (default `1.0`).
+    #[serde(default)]
+    pub forget_weight: Option<f32>,
 }
 
 /// Mini-batch gradient accumulation and learning-rate schedule controls.
@@ -102,6 +124,10 @@ pub struct FinetuneProgress {
     pub batch_avg_loss: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub epoch_avg_loss: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub val_loss: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_val_loss: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_loss: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -154,6 +180,9 @@ pub struct FinetuneRequest {
     /// Optional base artifact path (e.g. for selective unlearning or incremental adapter delta).
     #[serde(default)]
     pub base_artifact: Option<String>,
+    /// Optional path to a `.jsonl` or `.json` dataset file (`learn` / `unlearn` / `messages` / `val` split).
+    #[serde(default)]
+    pub dataset_path: Option<String>,
     /// Optional model path override for MLX forward-pass training.
     #[serde(default)]
     pub model_path: Option<String>,
@@ -268,6 +297,21 @@ pub async fn post_finetune(Json(req): Json<FinetuneRequest>) -> Response {
         uuid::Uuid::new_v4().simple().to_string().chars().take(6).collect::<String>()
     );
 
+    let native_dataset = if req.module_type == AdapterKind::PleOverlay {
+        match super::ple_trainer::parse_dataset_if_native(&req) {
+            Ok(ds) => ds,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": err })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+
     let job = FinetuneJob {
         job_id: job_id.clone(),
         module_type: req.module_type.clone(),
@@ -288,13 +332,11 @@ pub async fn post_finetune(Json(req): Json<FinetuneRequest>) -> Response {
     }
 
     let jid = job_id.clone();
-    if req.module_type == AdapterKind::PleOverlay
-        && let Some(facts) = super::ple_trainer::parse_facts_if_native(&req)
-    {
+    if let Some(dataset) = native_dataset {
         let out_dir = adapters_output_dir();
         let artifact_path = out_dir.join(format!("{}.ple", req.adapter_name));
         update_job(&jid, |j| j.status = FinetuneStatus::Running);
-        super::ple_trainer::enqueue_native_ple_job(jid, req, artifact_path, facts);
+        super::ple_trainer::enqueue_native_ple_job(jid, req, artifact_path, dataset);
     } else {
         tokio::task::spawn_blocking(move || run_finetune_job(jid, req));
     }
@@ -357,6 +399,7 @@ fn run_finetune_job(job_id: String, req: FinetuneRequest) {
             "alpha": req.alpha,
             "gamma": req.gamma,
             "base_artifact": req.base_artifact,
+            "dataset_path": req.dataset_path,
             "model_path": req.model_path,
             "training_data": req.training_data,
         });
