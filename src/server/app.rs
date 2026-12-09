@@ -604,6 +604,17 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         Method::POST,
         post(crate::special::routes::post_reload),
     ));
+    inventory.push(reg(
+        "/v1/special/finetune",
+        Method::POST,
+        get(crate::special::finetune::list_finetune_jobs)
+            .post(crate::special::finetune::post_finetune),
+    ));
+    inventory.push(reg(
+        "/v1/special/finetune/{job_id}",
+        Method::GET,
+        get(crate::special::finetune::get_finetune_job),
+    ));
 
     // Health check
     inventory.push(reg("/health", Method::GET, get(routes::health_check)));

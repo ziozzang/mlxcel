@@ -1,0 +1,382 @@
+// Copyright 2025-2026 Lablup Inc. / Special Qwen4 Dynamic Platform Fork
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+//! Live micro-module fine-tuning REST API (`/v1/special/finetune`) with
+//! automatic adapter registration, model mingling, config persistence, and
+//! zero-restart hot-mount into the running `mlxcel-server`.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use axum::extract::Path;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Json, Response};
+use serde::{Deserialize, Serialize};
+
+use super::registry::{AdapterEntry, AdapterKind, ProfileSpec, Rank2Binding};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinetuneStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FinetuneRequest {
+    pub module_type: AdapterKind,
+    pub adapter_name: String,
+    /// Optional: create/update a dedicated virtual model profile mounting this adapter.
+    #[serde(default)]
+    pub mount_as_model: Option<String>,
+    /// Optional: mingle this newly trained adapter into an existing virtual model profile.
+    #[serde(default)]
+    pub mingle_into_model: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Alpha mixing weight for `rank2_diff` adapters (default 1.0).
+    #[serde(default = "default_one")]
+    pub alpha: f32,
+    /// CAA steering strength for `persona_cartridge` adapters (default 0.35).
+    #[serde(default = "default_gamma")]
+    pub gamma: f32,
+    #[serde(default)]
+    pub refusal_text: Option<String>,
+    /// Optional named decoding policy to reference on `mount_as_model` (inherits `defaults` if omitted).
+    #[serde(default)]
+    pub policy: Option<String>,
+    /// Training hyperparameters and dataset payload forwarded verbatim to the trainer worker.
+    #[serde(default = "default_steps")]
+    pub steps: usize,
+    #[serde(default = "default_lr")]
+    pub lr: f32,
+    /// Optional base artifact path (e.g. for selective unlearning or incremental adapter delta).
+    #[serde(default)]
+    pub base_artifact: Option<String>,
+    /// Optional model path override for MLX forward-pass training.
+    #[serde(default)]
+    pub model_path: Option<String>,
+    /// Arbitrary JSON training examples (facts, contrastive pairs, scope prompts, unlearn phrases).
+    #[serde(default)]
+    pub training_data: serde_json::Value,
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+fn default_gamma() -> f32 {
+    0.35
+}
+fn default_steps() -> usize {
+    40
+}
+fn default_lr() -> f32 {
+    0.05
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FinetuneJob {
+    pub job_id: String,
+    pub module_type: AdapterKind,
+    pub adapter_name: String,
+    pub mount_as_model: Option<String>,
+    pub mingle_into_model: Option<String>,
+    pub status: FinetuneStatus,
+    pub created_unix: u64,
+    pub elapsed_ms: Option<u64>,
+    pub artifact_path: Option<String>,
+    pub registry_revision: Option<u64>,
+    pub metrics: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+
+struct JobStore {
+    jobs: RwLock<BTreeMap<String, FinetuneJob>>,
+}
+
+static JOB_STORE: OnceLock<Arc<JobStore>> = OnceLock::new();
+
+fn store() -> &'static Arc<JobStore> {
+    JOB_STORE.get_or_init(|| {
+        Arc::new(JobStore {
+            jobs: RwLock::new(BTreeMap::new()),
+        })
+    })
+}
+
+fn adapters_output_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("MLXCEL_SPECIAL_ADAPTERS_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(cfg_path) = super::global_registry().config_path()
+        && let Some(parent) = cfg_path.parent()
+    {
+        return parent.join("special_adapters");
+    }
+    PathBuf::from("./special_adapters")
+}
+
+fn worker_script_path() -> PathBuf {
+    if let Ok(path) = std::env::var("MLXCEL_FINETUNE_WORKER")
+        && !path.trim().is_empty()
+    {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/scripts/special_finetune_worker.py"
+    ))
+}
+
+fn python_bin() -> String {
+    std::env::var("MLXCEL_FINETUNE_PYTHON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "python3".to_string())
+}
+
+fn update_job<F: FnOnce(&mut FinetuneJob)>(job_id: &str, f: F) {
+    if let Ok(mut map) = store().jobs.write()
+        && let Some(job) = map.get_mut(job_id)
+    {
+        f(job);
+    }
+}
+
+/// POST /v1/special/finetune
+pub async fn post_finetune(Json(req): Json<FinetuneRequest>) -> Response {
+    if req.adapter_name.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "adapter_name must not be empty" })),
+        )
+            .into_response();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let job_id = format!(
+        "ft-{}-{}-{}",
+        req.adapter_name,
+        now,
+        uuid::Uuid::new_v4().simple().to_string().chars().take(6).collect::<String>()
+    );
+
+    let job = FinetuneJob {
+        job_id: job_id.clone(),
+        module_type: req.module_type.clone(),
+        adapter_name: req.adapter_name.clone(),
+        mount_as_model: req.mount_as_model.clone(),
+        mingle_into_model: req.mingle_into_model.clone(),
+        status: FinetuneStatus::Queued,
+        created_unix: now,
+        elapsed_ms: None,
+        artifact_path: None,
+        registry_revision: None,
+        metrics: None,
+        error: None,
+    };
+    if let Ok(mut map) = store().jobs.write() {
+        map.insert(job_id.clone(), job.clone());
+    }
+
+    let jid = job_id.clone();
+    tokio::task::spawn_blocking(move || run_finetune_job(jid, req));
+
+    (StatusCode::ACCEPTED, Json(job)).into_response()
+}
+
+/// GET /v1/special/finetune
+pub async fn list_finetune_jobs() -> Json<serde_json::Value> {
+    let jobs: Vec<FinetuneJob> = store()
+        .jobs
+        .read()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+    Json(serde_json::json!({ "jobs": jobs }))
+}
+
+/// GET /v1/special/finetune/{job_id}
+pub async fn get_finetune_job(Path(job_id): Path<String>) -> Response {
+    let found = store()
+        .jobs
+        .read()
+        .ok()
+        .and_then(|m| m.get(&job_id).cloned());
+    match found {
+        Some(job) => Json(job).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("finetune job '{job_id}' not found") })),
+        )
+            .into_response(),
+    }
+}
+
+fn run_finetune_job(job_id: String, req: FinetuneRequest) {
+    let started = Instant::now();
+    update_job(&job_id, |j| j.status = FinetuneStatus::Running);
+
+    let result: anyhow::Result<(PathBuf, serde_json::Value, u64)> = (|| {
+        let out_dir = adapters_output_dir();
+        std::fs::create_dir_all(&out_dir)?;
+        let ext = match req.module_type {
+            AdapterKind::PleOverlay => "ple",
+            AdapterKind::Rank2Diff | AdapterKind::PersonaCartridge => "safetensors",
+        };
+        let artifact_path = out_dir.join(format!("{}.{ext}", req.adapter_name));
+        let spec_path = out_dir.join(format!("{job_id}.spec.json"));
+        let metrics_path = out_dir.join(format!("{job_id}.metrics.json"));
+
+        let spec_json = serde_json::json!({
+            "job_id": job_id,
+            "module_type": req.module_type,
+            "adapter_name": req.adapter_name,
+            "artifact_path": artifact_path.to_string_lossy(),
+            "metrics_path": metrics_path.to_string_lossy(),
+            "steps": req.steps,
+            "lr": req.lr,
+            "alpha": req.alpha,
+            "gamma": req.gamma,
+            "base_artifact": req.base_artifact,
+            "model_path": req.model_path,
+            "training_data": req.training_data,
+        });
+        std::fs::write(&spec_path, serde_json::to_string_pretty(&spec_json)?)?;
+
+        let worker = worker_script_path();
+        let output = std::process::Command::new(python_bin())
+            .arg(&worker)
+            .arg(&spec_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::bail!(
+                "finetune worker exited {}: {} {}",
+                output.status,
+                stderr.trim(),
+                stdout.trim()
+            );
+        }
+
+        let metrics: serde_json::Value = if metrics_path.is_file() {
+            serde_json::from_str(&std::fs::read_to_string(&metrics_path)?)?
+        } else {
+            serde_json::json!({})
+        };
+
+        // Automatically register adapter + mount / mingle into live SpecialRegistry!
+        let reg = super::global_registry();
+        let entry = AdapterEntry {
+            kind: req.module_type.clone(),
+            path: artifact_path.to_string_lossy().to_string(),
+            description: req.description.clone(),
+            default_alpha: Some(req.alpha),
+            gamma: Some(req.gamma),
+            refusal_text: req.refusal_text.clone(),
+        };
+        let mut rev = reg.upsert_adapter(req.adapter_name.clone(), entry)?;
+
+        if let Some(model_name) = req.mount_as_model.as_ref() {
+            let mut spec = reg
+                .config_snapshot()
+                .profiles
+                .get(model_name)
+                .cloned()
+                .unwrap_or_default();
+            spec.description = req.description.clone().or(spec.description);
+            if let Some(policy_name) = req.policy.as_ref() {
+                spec.policy = Some(policy_name.clone());
+            }
+            attach_adapter_to_profile(&mut spec, &req);
+            rev = reg.upsert_profile(model_name.clone(), spec)?;
+        }
+
+        if let Some(mingle_target) = req.mingle_into_model.as_ref() {
+            let mut spec = reg
+                .config_snapshot()
+                .profiles
+                .get(mingle_target)
+                .cloned()
+                .unwrap_or_default();
+            attach_adapter_to_profile(&mut spec, &req);
+            rev = reg.upsert_profile(mingle_target.clone(), spec)?;
+        }
+
+        let _ = std::fs::remove_file(&spec_path);
+        Ok((artifact_path, metrics, rev))
+    })();
+
+    let elapsed = started.elapsed().as_millis() as u64;
+    match result {
+        Ok((artifact_path, metrics, rev)) => {
+            tracing::info!(
+                job_id = %job_id,
+                artifact = %artifact_path.display(),
+                revision = rev,
+                elapsed_ms = elapsed,
+                "micro-module finetune completed and hot-mounted"
+            );
+            update_job(&job_id, |j| {
+                j.status = FinetuneStatus::Completed;
+                j.elapsed_ms = Some(elapsed);
+                j.artifact_path = Some(artifact_path.to_string_lossy().to_string());
+                j.registry_revision = Some(rev);
+                j.metrics = Some(metrics);
+            });
+        }
+        Err(err) => {
+            tracing::error!(job_id = %job_id, "micro-module finetune failed: {err}");
+            update_job(&job_id, |j| {
+                j.status = FinetuneStatus::Failed;
+                j.elapsed_ms = Some(elapsed);
+                j.error = Some(err.to_string());
+            });
+        }
+    }
+}
+
+fn attach_adapter_to_profile(spec: &mut ProfileSpec, req: &FinetuneRequest) {
+    match req.module_type {
+        AdapterKind::PleOverlay => {
+            if !spec.ple_overlays.contains(&req.adapter_name) {
+                spec.ple_overlays.push(req.adapter_name.clone());
+            }
+        }
+        AdapterKind::Rank2Diff => {
+            if let Some(existing) = spec
+                .rank2_adapters
+                .iter_mut()
+                .find(|b| b.name == req.adapter_name)
+            {
+                existing.alpha = req.alpha;
+            } else {
+                spec.rank2_adapters.push(Rank2Binding {
+                    name: req.adapter_name.clone(),
+                    alpha: req.alpha,
+                });
+            }
+        }
+        AdapterKind::PersonaCartridge => {
+            spec.persona_cartridge = Some(req.adapter_name.clone());
+            spec.persona_gamma = Some(req.gamma);
+            if let Some(refusal) = req.refusal_text.as_ref() {
+                spec.refusal_text = Some(refusal.clone());
+            }
+        }
+    }
+}
