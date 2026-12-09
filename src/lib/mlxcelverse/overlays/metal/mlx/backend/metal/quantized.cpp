@@ -636,12 +636,18 @@ inline bool use_mlxcel_qmm_rows(
     int K,
     int vector_limit,
     metal::Device& d) {
+#ifdef MLXCEL_METAL_JIT_PREBUILT_METALLIB
+  (void)biases; (void)mode; (void)group_size; (void)bits;
+  (void)M; (void)N; (void)K; (void)vector_limit; (void)d;
+  return false;
+#else
   return mode == QuantizationMode::Affine && biases.has_value() &&
       (bits == 4 || bits == 8) &&
       (group_size == 32 || group_size == 64 || group_size == 128) &&
       M >= 5 && M <= 8 && M < vector_limit && N % 32 == 0 && K % 64 == 0 &&
       d.get_architecture_gen() < 15 &&
       mlxcel_qmv_wide_flag().load(std::memory_order_relaxed);
+#endif
 }
 
 void mlxcel_qmm_rows(

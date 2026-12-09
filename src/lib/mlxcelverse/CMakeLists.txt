@@ -353,6 +353,59 @@ foreach(_pf ${_all_patches})
   endforeach()
 endforeach()
 
+# Auto-fallback to MLX_METAL_JIT=ON when macOS has CommandLineTools only (no `xcrun metal`).
+if(APPLE AND MLX_BUILD_METAL)
+  execute_process(
+    COMMAND xcrun -sdk macosx -f metal
+    RESULT_VARIABLE _xcrun_metal_rc
+    OUTPUT_QUIET ERROR_QUIET)
+  if(NOT _xcrun_metal_rc EQUAL 0)
+    message(STATUS "xcrun metal unavailable; enabling MLX_METAL_JIT=ON + Python preamble + prebuilt mlx.metallib")
+    set(MLX_METAL_JIT ON CACHE BOOL "Use JIT compilation for Metal kernels" FORCE)
+    file(READ "${mlx_SOURCE_DIR}/CMakeLists.txt" _mlx_cmakelists)
+    string(FIND "${_mlx_cmakelists}" "xcrun -sdk macosx metal" _has_metal_probe)
+    if(NOT _has_metal_probe EQUAL -1)
+      string(REGEX REPLACE
+        "execute_process\\([\r\n\t ]*COMMAND[\r\n\t ]+zsh[^\n]*\n[^\n]*xcrun -sdk macosx metal[^\n]*\n[^\n]*OUTPUT_VARIABLE MLX_METAL_VERSION[^\n]*\n[^\n]*OUTPUT_STRIP_TRAILING_WHITESPACE[^\\)]*\\)"
+        "set(MLX_METAL_VERSION 320)"
+        _mlx_cmakelists_patched
+        "${_mlx_cmakelists}")
+      file(WRITE "${mlx_SOURCE_DIR}/CMakeLists.txt" "${_mlx_cmakelists_patched}")
+      message(STATUS "Patched MLX CMakeLists.txt Metal version probe -> 320 for JIT build")
+    endif()
+    # Replace make_compiled_preamble.sh with Python header expander (zero xcrun metal needed)
+    file(WRITE "${mlx_SOURCE_DIR}/mlx/backend/metal/make_compiled_preamble.sh"
+      "#!/bin/bash\nset -e\nexec python3 \"${CMAKE_CURRENT_SOURCE_DIR}/make_compiled_preamble_nox.py\" \"$@\"\n")
+    # Locate prebuilt mlx.metallib (for the 12 base AOT kernels) instead of running xcrun metal/metallib
+    set(_prebuilt_metallib "$ENV{MLX_PREBUILT_METALLIB}")
+    if(NOT _prebuilt_metallib OR NOT EXISTS "${_prebuilt_metallib}")
+      execute_process(
+        COMMAND python3 -c "import mlx, pathlib; p = pathlib.Path(mlx.__file__).parent / 'lib' / 'mlx.metallib'; print(p if p.is_file() else '')"
+        OUTPUT_VARIABLE _py_metallib
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+      if(_py_metallib AND EXISTS "${_py_metallib}")
+        set(_prebuilt_metallib "${_py_metallib}")
+      endif()
+    endif()
+    if(NOT _prebuilt_metallib OR NOT EXISTS "${_prebuilt_metallib}")
+      message(FATAL_ERROR "xcrun metal unavailable and prebuilt mlx.metallib not found; set MLX_PREBUILT_METALLIB=/path/to/mlx.metallib or install Xcode MetalToolchain")
+    endif()
+    file(WRITE "${mlx_SOURCE_DIR}/mlx/backend/metal/kernels/CMakeLists.txt"
+      "target_compile_definitions(mlx PRIVATE MLXCEL_METAL_JIT_PREBUILT_METALLIB)\n"
+      "add_custom_command(\n"
+      "  OUTPUT \${MLX_METAL_PATH}/mlx.metallib\n"
+      "  COMMAND \${CMAKE_COMMAND} -E make_directory \${MLX_METAL_PATH}\n"
+      "  COMMAND \${CMAKE_COMMAND} -E copy_if_different \"${_prebuilt_metallib}\" \${MLX_METAL_PATH}/mlx.metallib\n"
+      "  COMMENT \"Copying prebuilt mlx.metallib\"\n"
+      "  VERBATIM)\n"
+      "add_custom_target(mlx-metallib DEPENDS \${MLX_METAL_PATH}/mlx.metallib)\n"
+      "add_dependencies(mlx mlx-metallib)\n"
+      "include(GNUInstallDirs)\n"
+      "install(FILES \${MLX_METAL_PATH}/mlx.metallib DESTINATION \${CMAKE_INSTALL_LIBDIR} COMPONENT metallib)\n")
+  endif()
+endif()
+
 add_subdirectory(${mlx_SOURCE_DIR} ${mlx_BINARY_DIR})
 
 # ----------------------------- CUDA CCCL ---------------------------------
