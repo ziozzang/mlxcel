@@ -38,11 +38,32 @@ use mlxcel_core::{MlxArray, UniquePtr, dtype};
 use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 
+use super::param_id::parse_param_ids;
 use super::rank2_adapter::BranchSite;
 use super::registry::ResolvedProfile;
 
 fn default_monitor_threshold() -> f32 {
     0.60
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+/// Inline Parameter-ID monitor coordinate (no `.safetensors` file required).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorParamEntry {
+    /// Parameter ID (e.g. `"51.mlp#679"` or `"mlxcel://qwen3_5:64L:5120H/51.mlp#679"`).
+    pub id: String,
+    /// Relative directional weight for this neuron (automatically L2-normalized per site).
+    #[serde(default = "default_one_f32")]
+    pub weight: f32,
+    /// Normal-prompt mean activation of this neuron (`z = 0.0`).
+    #[serde(default)]
+    pub baseline: f32,
+    /// Target-concept mean activation of this neuron (`z = 1.0`).
+    #[serde(default = "default_one_f32")]
+    pub target: f32,
 }
 
 /// Action taken when a real-time activation monitor's normalized score exceeds `threshold`.
@@ -61,8 +82,15 @@ pub enum MonitorAction {
 /// Declarative activation monitor binding inside `ProfileSpec`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorBinding {
-    /// Adapter name in `adapters` (or direct `.safetensors` file path).
+    /// Monitor name (and default adapter lookup key when `adapter` and `params` are omitted).
     pub name: String,
+    /// Optional explicit adapter name or `.safetensors` path (defaults to `name` when `params` is empty).
+    #[serde(default)]
+    pub adapter: Option<String>,
+    /// Optional inline Parameter IDs (e.g. `[{"id": "51.mlp#679", "weight": 0.71, "baseline": 0.12, "target": 2.45}]`).
+    /// When non-empty, monitors these exact coordinates directly with NO `.safetensors` file needed!
+    #[serde(default)]
+    pub params: Vec<MonitorParamEntry>,
     /// Optional label returned in telemetry (defaults to `name`).
     #[serde(default)]
     pub label: Option<String>,
@@ -91,7 +119,8 @@ pub struct MonitorBinding {
 #[derive(Debug, Clone)]
 pub struct ResolvedMonitorBinding {
     pub label: String,
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
+    pub params: Vec<MonitorParamEntry>,
     pub sites: Vec<String>,
     pub threshold: f32,
     pub action: MonitorAction,
@@ -103,7 +132,11 @@ pub struct ResolvedMonitorBinding {
 /// Calibrated unit direction and baseline/target projection means for one site.
 #[derive(Debug, Clone)]
 pub struct MonitorSiteCalib {
+    /// Dense unit direction `[hidden]` (used for `.safetensors` monitors).
     pub unit_dir: Vec<f32>,
+    /// Sparse unit direction `[(channel, weight)]` (used for inline `params` monitors where
+    /// `hidden` is resolved lazily from live forward tensor shape).
+    pub sparse_weights: Option<Vec<(usize, f32)>>,
     pub rms_scale: f32,
     pub proj_norm: f32,
     pub proj_targ: f32,
@@ -211,88 +244,148 @@ impl MonitorSet {
         let mut max_layer_idx = 0usize;
 
         for b in bindings {
-            let bytes = std::fs::read(&b.path)
-                .with_context(|| format!("failed to read monitor adapter {}", b.path.display()))?;
-            let st = SafeTensors::deserialize(&bytes)
-                .with_context(|| format!("failed to parse monitor safetensors {}", b.path.display()))?;
-
-            let filters: Vec<(usize, Option<BranchSite>)> = b
-                .sites
-                .iter()
-                .filter_map(|s| parse_site_filter(s))
-                .collect();
-            if !b.sites.is_empty() && filters.is_empty() {
-                tracing::warn!(
-                    monitor = %b.label,
-                    sites = ?b.sites,
-                    "monitor site filter parsed to 0 valid sites; skipping"
-                );
-                continue;
-            }
-
-            let mut layer_ids: Vec<usize> = st
-                .names()
-                .into_iter()
-                .filter_map(|name| {
-                    let rest = name.strip_prefix("layers.")?;
-                    let (idx_str, _) = rest.split_once('.')?;
-                    idx_str.parse::<usize>().ok()
-                })
-                .collect();
-            layer_ids.sort_unstable();
-            layer_ids.dedup();
-
             let mut by_site = HashMap::new();
-            for layer_idx in layer_ids {
-                for site in [BranchSite::Attn, BranchSite::Mlp] {
-                    if !site_matches_filter(&filters, layer_idx, site) {
-                        continue;
-                    }
-                    let prefix = format!("layers.{layer_idx}.{}", site.as_str());
-                    let Ok(b_view) = st.tensor(&format!("{prefix}.B")) else {
-                        continue;
-                    };
-                    let shape = b_view.shape();
-                    if shape.len() != 2 || shape[0] == 0 || shape[1] == 0 {
-                        continue;
-                    }
-                    let (hidden, rank) = (shape[0], shape[1]);
-                    let b_vec = tensor_to_f32(&b_view)?;
-                    // Column 0 of `B` is the unit contrast direction `d`
-                    let mut unit_dir = Vec::with_capacity(hidden);
-                    for r in 0..hidden {
-                        unit_dir.push(b_vec[r * rank]);
-                    }
-                    let rms_scale = st
-                        .tensor(&format!("{prefix}.rms"))
-                        .ok()
-                        .and_then(|v| tensor_to_f32(&v).ok())
-                        .and_then(|v| v.first().copied())
-                        .unwrap_or(1.0);
-                    let proj_norm = st
-                        .tensor(&format!("{prefix}.proj_norm"))
-                        .ok()
-                        .and_then(|v| tensor_to_f32(&v).ok())
-                        .and_then(|v| v.first().copied())
-                        .unwrap_or(0.0);
-                    let proj_targ = st
-                        .tensor(&format!("{prefix}.proj_targ"))
-                        .ok()
-                        .and_then(|v| tensor_to_f32(&v).ok())
-                        .and_then(|v| v.first().copied())
-                        .unwrap_or_else(|| rms_scale * (hidden as f32).sqrt() * 0.25);
 
+            if !b.params.is_empty() {
+                // Inline Parameter-ID monitor (zero .safetensors file required!)
+                let mut grouped: HashMap<(usize, BranchSite), Vec<(usize, f32, f32, f32)>> =
+                    HashMap::new();
+                for entry in &b.params {
+                    let ids = parse_param_ids(&entry.id).with_context(|| {
+                        format!(
+                            "invalid monitor param id '{}' in monitor '{}'",
+                            entry.id, b.label
+                        )
+                    })?;
+                    for pid in ids {
+                        let Some(ch) = pid.channel else {
+                            bail!(
+                                "inline monitor param '{}' must specify a channel '#<idx>'",
+                                entry.id
+                            );
+                        };
+                        grouped.entry((pid.layer, pid.site)).or_default().push((
+                            ch,
+                            entry.weight,
+                            entry.baseline,
+                            entry.target,
+                        ));
+                    }
+                }
+                for ((layer_idx, site), coords) in grouped {
+                    let norm = coords
+                        .iter()
+                        .map(|&(_, w, _, _)| (w as f64) * (w as f64))
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-12);
+                    let mut sparse = Vec::with_capacity(coords.len());
+                    let mut proj_norm = 0.0f64;
+                    let mut proj_targ = 0.0f64;
+                    for (ch, w, base, targ) in coords {
+                        let u = (w as f64) / norm;
+                        sparse.push((ch, u as f32));
+                        proj_norm += u * (base as f64);
+                        proj_targ += u * (targ as f64);
+                    }
                     by_site.insert(
                         (layer_idx, site),
                         MonitorSiteCalib {
-                            unit_dir,
-                            rms_scale,
-                            proj_norm,
-                            proj_targ,
+                            unit_dir: Vec::new(),
+                            sparse_weights: Some(sparse),
+                            rms_scale: 1.0,
+                            proj_norm: proj_norm as f32,
+                            proj_targ: proj_targ as f32,
                         },
                     );
                     watched_sites.insert((layer_idx, site));
                     max_layer_idx = max_layer_idx.max(layer_idx);
+                }
+            } else if let Some(ref path) = b.path {
+                let bytes = std::fs::read(path)
+                    .with_context(|| format!("failed to read monitor adapter {}", path.display()))?;
+                let st = SafeTensors::deserialize(&bytes).with_context(|| {
+                    format!("failed to parse monitor safetensors {}", path.display())
+                })?;
+
+                let filters: Vec<(usize, Option<BranchSite>)> = b
+                    .sites
+                    .iter()
+                    .filter_map(|s| parse_site_filter(s))
+                    .collect();
+                if !b.sites.is_empty() && filters.is_empty() {
+                    tracing::warn!(
+                        monitor = %b.label,
+                        sites = ?b.sites,
+                        "monitor site filter parsed to 0 valid sites; skipping"
+                    );
+                    continue;
+                }
+
+                let mut layer_ids: Vec<usize> = st
+                    .names()
+                    .into_iter()
+                    .filter_map(|name| {
+                        let rest = name.strip_prefix("layers.")?;
+                        let (idx_str, _) = rest.split_once('.')?;
+                        idx_str.parse::<usize>().ok()
+                    })
+                    .collect();
+                layer_ids.sort_unstable();
+                layer_ids.dedup();
+
+                for layer_idx in layer_ids {
+                    for site in [BranchSite::Attn, BranchSite::Mlp] {
+                        if !site_matches_filter(&filters, layer_idx, site) {
+                            continue;
+                        }
+                        let prefix = format!("layers.{layer_idx}.{}", site.as_str());
+                        let Ok(b_view) = st.tensor(&format!("{prefix}.B")) else {
+                            continue;
+                        };
+                        let shape = b_view.shape();
+                        if shape.len() != 2 || shape[0] == 0 || shape[1] == 0 {
+                            continue;
+                        }
+                        let (hidden, rank) = (shape[0], shape[1]);
+                        let b_vec = tensor_to_f32(&b_view)?;
+                        // Column 0 of `B` is the unit contrast direction `d`
+                        let mut unit_dir = Vec::with_capacity(hidden);
+                        for r in 0..hidden {
+                            unit_dir.push(b_vec[r * rank]);
+                        }
+                        let rms_scale = st
+                            .tensor(&format!("{prefix}.rms"))
+                            .ok()
+                            .and_then(|v| tensor_to_f32(&v).ok())
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or(1.0);
+                        let proj_norm = st
+                            .tensor(&format!("{prefix}.proj_norm"))
+                            .ok()
+                            .and_then(|v| tensor_to_f32(&v).ok())
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or(0.0);
+                        let proj_targ = st
+                            .tensor(&format!("{prefix}.proj_targ"))
+                            .ok()
+                            .and_then(|v| tensor_to_f32(&v).ok())
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or_else(|| rms_scale * (hidden as f32).sqrt() * 0.25);
+
+                        by_site.insert(
+                            (layer_idx, site),
+                            MonitorSiteCalib {
+                                unit_dir,
+                                sparse_weights: None,
+                                rms_scale,
+                                proj_norm,
+                                proj_targ,
+                            },
+                        );
+                        watched_sites.insert((layer_idx, site));
+                        max_layer_idx = max_layer_idx.max(layer_idx);
+                    }
                 }
             }
 
@@ -332,6 +425,7 @@ struct CachedMonitorSite {
 struct ThreadMonitorCache {
     cache_salt: Option<String>,
     dtype: i32,
+    hidden: usize,
     by_site: HashMap<(usize, BranchSite), Vec<CachedMonitorSite>>,
 }
 
@@ -429,27 +523,46 @@ pub fn observe_and_maybe_steer(
         mlxcel_core::reshape(&s, &[1, h_dim])
     };
 
+    let hidden_usize = h_dim.max(0) as usize;
     MONITOR_DEV_CACHE.with(|cell| {
         let mut cache_opt = cell.borrow_mut();
         let needs_rebuild = match cache_opt.as_ref() {
-            Some(c) => c.cache_salt != profile.adapter_cache_salt || c.dtype != act_dtype,
+            Some(c) => {
+                c.cache_salt != profile.adapter_cache_salt
+                    || c.dtype != act_dtype
+                    || c.hidden != hidden_usize
+            }
             None => true,
         };
         if needs_rebuild {
             let mut by_site: HashMap<(usize, BranchSite), Vec<CachedMonitorSite>> = HashMap::new();
             for (m_idx, mon) in mon_set.monitors.iter().enumerate() {
                 for (&k, calib) in &mon.by_site {
-                    let h = calib.unit_dir.len() as i32;
-                    let col_f32 = mlxcel_core::from_slice_f32(&calib.unit_dir, &[h, 1]);
+                    let dense_dir: Vec<f32> = if let Some(ref sparse) = calib.sparse_weights {
+                        let mut v = vec![0.0f32; hidden_usize];
+                        for &(ch, w) in sparse {
+                            if ch < hidden_usize {
+                                v[ch] += w;
+                            }
+                        }
+                        v
+                    } else {
+                        calib.unit_dir.clone()
+                    };
+                    if dense_dir.len() != hidden_usize || dense_dir.is_empty() {
+                        continue;
+                    }
+                    let h = dense_dir.len() as i32;
+                    let col_f32 = mlxcel_core::from_slice_f32(&dense_dir, &[h, 1]);
                     let d_col = mlxcel_core::astype(&col_f32, act_dtype);
                     mlxcel_core::eval(&d_col);
 
                     let steer_bias = if mon.action == MonitorAction::Steer
                         && let Some(ss) = mon.steer_scale.filter(|s| s.is_finite() && *s != 0.0)
                     {
-                        let l2_norm = calib.rms_scale * (calib.unit_dir.len() as f32).sqrt();
+                        let l2_norm = calib.rms_scale * (dense_dir.len() as f32).sqrt();
                         let amp = ss * l2_norm;
-                        let vec: Vec<f32> = calib.unit_dir.iter().map(|&v| v * amp).collect();
+                        let vec: Vec<f32> = dense_dir.iter().map(|&v| v * amp).collect();
                         let b_f32 = mlxcel_core::from_slice_f32(&vec, &[1, 1, h]);
                         let b_cast = mlxcel_core::astype(&b_f32, act_dtype);
                         mlxcel_core::eval(&b_cast);
@@ -458,11 +571,18 @@ pub fn observe_and_maybe_steer(
                         None
                     };
 
+                    let span_signed = calib.proj_targ - calib.proj_norm;
+                    let proj_span = if span_signed.abs() < 1e-4 {
+                        if span_signed < 0.0 { -1e-4 } else { 1e-4 }
+                    } else {
+                        span_signed
+                    };
+
                     by_site.entry(k).or_default().push(CachedMonitorSite {
                         monitor_idx: m_idx,
                         d_col,
                         proj_norm: calib.proj_norm,
-                        proj_span: (calib.proj_targ - calib.proj_norm).abs().max(1e-4),
+                        proj_span,
                         threshold: mon.threshold,
                         action: mon.action,
                         steer_bias,
@@ -472,6 +592,7 @@ pub fn observe_and_maybe_steer(
             *cache_opt = Some(ThreadMonitorCache {
                 cache_salt: profile.adapter_cache_salt.clone(),
                 dtype: act_dtype,
+                hidden: hidden_usize,
                 by_site,
             });
         }

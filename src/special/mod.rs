@@ -14,6 +14,7 @@ pub mod disk_cache;
 pub mod finetune;
 pub mod heretic_trainer;
 pub mod monitor;
+pub mod param_id;
 pub mod persona_cartridge;
 pub mod ple_overlay;
 pub mod ple_trainer;
@@ -25,7 +26,8 @@ use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
 pub use decoding_policy::{DecodingPolicySpec, DualTempSpec, ScriptMaskSpec};
-pub use monitor::{MonitorAction, MonitorBinding, MonitorResult};
+pub use monitor::{MonitorAction, MonitorBinding, MonitorParamEntry, MonitorResult};
+pub use param_id::{ModelGeometry, ParamId, ParamPatchOp, ParamPatchSpec};
 pub use registry::{
     AdapterEntry, AdapterKind, LayerLoopSpec, ProfileSpec, Rank2Binding, ResolvedProfile,
     SpecialConfigFile, SpecialRegistry, expand_layer_loops,

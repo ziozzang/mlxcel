@@ -202,6 +202,10 @@ pub struct ProfileSpec {
     /// Optional real-time activation monitors / risk / PII / adult-content detectors.
     #[serde(default)]
     pub monitors: Vec<super::monitor::MonitorBinding>,
+    /// Optional direct surgical parameter patches addressed by Parameter ID
+    /// (e.g. `[{"id": "51.mlp#679", "op": "zero"}]`). No `.safetensors` file required.
+    #[serde(default)]
+    pub param_patches: Vec<super::param_id::ParamPatchSpec>,
     /// Optional named decoding policy from top-level `policies` (merged over `defaults`).
     #[serde(default)]
     pub policy: Option<String>,
@@ -252,6 +256,8 @@ pub struct ResolvedProfile {
     pub layer_loops: Arc<Vec<LayerLoopSpec>>,
     /// Pre-loaded real-time activation monitors (`flag` / `block` / `steer`).
     pub monitors: Option<Arc<super::monitor::MonitorSet>>,
+    /// Pre-compiled direct surgical Parameter-ID patches (`zero` / `scale` / `add` / `clamp`).
+    pub param_patches: Option<Arc<super::param_id::ParamPatchSet>>,
 }
 
 impl ResolvedProfile {
@@ -487,6 +493,7 @@ fn compute_adapter_cache_salt(
     persona: Option<&(PathBuf, f32, String)>,
     layer_loops: &[LayerLoopSpec],
     monitors: &[super::monitor::ResolvedMonitorBinding],
+    param_patches: &[super::param_id::ParamPatchSpec],
 ) -> Option<String> {
     let has_loops = layer_loops.iter().any(|s| s.start < s.end && s.repeats > 1);
     if ple_paths.is_empty()
@@ -494,6 +501,7 @@ fn compute_adapter_cache_salt(
         && persona.is_none()
         && !has_loops
         && monitors.is_empty()
+        && param_patches.is_empty()
     {
         return None;
     }
@@ -535,11 +543,24 @@ fn compute_adapter_cache_salt(
     "monitors".hash(&mut hasher);
     for m in monitors {
         m.label.hash(&mut hasher);
-        hash_file_sig(&mut hasher, &m.path);
+        if let Some(ref p) = m.path {
+            hash_file_sig(&mut hasher, p);
+        }
+        for pe in &m.params {
+            pe.id.hash(&mut hasher);
+            pe.weight.to_bits().hash(&mut hasher);
+            pe.baseline.to_bits().hash(&mut hasher);
+            pe.target.to_bits().hash(&mut hasher);
+        }
         m.sites.hash(&mut hasher);
         m.threshold.to_bits().hash(&mut hasher);
         m.action.hash(&mut hasher);
         m.steer_scale.map(f32::to_bits).hash(&mut hasher);
+        m.monitor_decode.hash(&mut hasher);
+    }
+    "param_patches".hash(&mut hasher);
+    for pp in param_patches {
+        pp.hash_into(&mut hasher);
     }
     Some(format!("adapters:{:016x}", hasher.finish()))
 }
@@ -677,10 +698,15 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
 
         let mut resolved_monitors = Vec::new();
         for mb in &spec.monitors {
-            let path = if let Some(entry) = config.adapters.get(&mb.name) {
-                PathBuf::from(&entry.path)
+            let path = if mb.params.is_empty() {
+                let lookup_key = mb.adapter.as_deref().unwrap_or(&mb.name);
+                Some(if let Some(entry) = config.adapters.get(lookup_key) {
+                    PathBuf::from(&entry.path)
+                } else {
+                    PathBuf::from(lookup_key)
+                })
             } else {
-                PathBuf::from(&mb.name)
+                None
             };
             let label = mb.label.clone().unwrap_or_else(|| mb.name.clone());
             let block_text = mb.block_text.clone().unwrap_or_else(|| {
@@ -689,6 +715,7 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             resolved_monitors.push(super::monitor::ResolvedMonitorBinding {
                 label,
                 path,
+                params: mb.params.clone(),
                 sites: mb.sites.clone(),
                 threshold: mb.threshold,
                 action: mb.action,
@@ -719,6 +746,27 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             }
         };
 
+        let param_patches = if spec.param_patches.is_empty() {
+            None
+        } else {
+            match super::param_id::ParamPatchSet::compile(&spec.param_patches) {
+                Ok(set) if !set.by_site.is_empty() => {
+                    tracing::info!(
+                        profile = %name,
+                        patches = set.patch_count,
+                        sites = set.by_site.len(),
+                        "compiled surgical Parameter-ID patches"
+                    );
+                    Some(set)
+                }
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::warn!(profile = %name, "failed to compile param_patches: {err}");
+                    None
+                }
+            }
+        };
+
         let layer_loops = Arc::new(spec.layer_loops.clone());
         let adapter_cache_salt = compute_adapter_cache_salt(
             &ple_paths,
@@ -726,6 +774,7 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             persona.as_ref(),
             &layer_loops,
             &resolved_monitors,
+            &spec.param_patches,
         );
         out.insert(
             name.clone(),
@@ -743,6 +792,7 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
                 persona_cartridge,
                 layer_loops,
                 monitors,
+                param_patches,
             }),
         );
     }

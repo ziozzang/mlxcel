@@ -502,94 +502,110 @@ fn apply_active_rank2_visit(
         branch
     };
 
-    let Some(set) = profile.rank2_adapters.as_ref() else {
-        return branch;
-    };
-    let lookup_idx = if physical_layers > 0 && set.max_layer_idx < physical_layers {
-        phys_idx
+    let branch = if let Some(set) = profile.rank2_adapters.as_ref() {
+        let lookup_idx = if physical_layers > 0 && set.max_layer_idx < physical_layers {
+            phys_idx
+        } else {
+            visit_idx
+        };
+        let key = (lookup_idx, site);
+        if set.by_site.contains_key(&key) {
+            let dtype = mlxcel_core::array_dtype(&branch);
+            DEVICE_CACHE.with(|cell| {
+                let mut cache_opt = cell.borrow_mut();
+                let needs_rebuild = match cache_opt.as_ref() {
+                    Some(c) => c.cache_salt != profile.adapter_cache_salt || c.dtype != dtype,
+                    None => true,
+                };
+                if needs_rebuild {
+                    let mut by_site = HashMap::with_capacity(set.by_site.len());
+                    for (&k, host_terms) in &set.by_site {
+                        let dev_terms = host_terms
+                            .iter()
+                            .map(|t| {
+                                let (left, right_t) = if t.rank > 0 && t.signed_scale != 0.0 {
+                                    let l_f32 = mlxcel_core::from_slice_f32(
+                                        &t.left,
+                                        &[t.hidden as i32, t.rank as i32],
+                                    );
+                                    let r_f32 = mlxcel_core::from_slice_f32(
+                                        &t.right_t,
+                                        &[t.rank as i32, t.hidden as i32],
+                                    );
+                                    let left = mlxcel_core::astype(&l_f32, dtype);
+                                    let right_t = mlxcel_core::astype(&r_f32, dtype);
+                                    mlxcel_core::eval(&left);
+                                    mlxcel_core::eval(&right_t);
+                                    (Some(left), Some(right_t))
+                                } else {
+                                    (None, None)
+                                };
+                                let steering_bias = t.steering_bias.as_ref().map(|bv| {
+                                    let b_f32 =
+                                        mlxcel_core::from_slice_f32(bv, &[1, 1, bv.len() as i32]);
+                                    let b_cast = mlxcel_core::astype(&b_f32, dtype);
+                                    mlxcel_core::eval(&b_cast);
+                                    b_cast
+                                });
+                                CachedDeviceTerm {
+                                    left,
+                                    right_t,
+                                    signed_scale: t.signed_scale,
+                                    steering_bias,
+                                }
+                            })
+                            .collect();
+                        by_site.insert(k, dev_terms);
+                    }
+                    *cache_opt = Some(ThreadRank2Cache {
+                        cache_salt: profile.adapter_cache_salt.clone(),
+                        dtype,
+                        by_site,
+                    });
+                }
+
+                let cache = cache_opt.as_ref().unwrap();
+                let Some(terms) = cache.by_site.get(&key) else {
+                    return branch;
+                };
+
+                let mut out = branch;
+                for term in terms {
+                    if let (Some(left), Some(right_t)) = (term.left.as_ref(), term.right_t.as_ref())
+                        && term.signed_scale != 0.0
+                    {
+                        let proj = mlxcel_core::matmul(&out, left);
+                        let back = mlxcel_core::matmul(&proj, right_t);
+                        let scale_arr = mlxcel_core::full_f32(&[1], term.signed_scale, dtype);
+                        let delta = mlxcel_core::multiply(&back, &scale_arr);
+                        out = mlxcel_core::add(&out, &delta);
+                    }
+                    if let Some(bias) = term.steering_bias.as_ref() {
+                        out = mlxcel_core::add(&out, bias);
+                    }
+                }
+                out
+            })
+        } else {
+            branch
+        }
     } else {
-        visit_idx
+        branch
     };
-    let key = (lookup_idx, site);
-    if !set.by_site.contains_key(&key) {
-        return branch;
+
+    // Direct surgical Parameter-ID patches (`zero` / `scale` / `add` / `clamp`).
+    if profile.param_patches.is_some() {
+        super::param_id::apply_active_param_patches(
+            visit_idx,
+            phys_idx,
+            physical_layers,
+            site,
+            branch,
+            &profile,
+        )
+    } else {
+        branch
     }
-
-    let dtype = mlxcel_core::array_dtype(&branch);
-    DEVICE_CACHE.with(|cell| {
-        let mut cache_opt = cell.borrow_mut();
-        let needs_rebuild = match cache_opt.as_ref() {
-            Some(c) => c.cache_salt != profile.adapter_cache_salt || c.dtype != dtype,
-            None => true,
-        };
-        if needs_rebuild {
-            let mut by_site = HashMap::with_capacity(set.by_site.len());
-            for (&k, host_terms) in &set.by_site {
-                let dev_terms = host_terms
-                    .iter()
-                    .map(|t| {
-                        let (left, right_t) = if t.rank > 0 && t.signed_scale != 0.0 {
-                            let l_f32 = mlxcel_core::from_slice_f32(
-                                &t.left,
-                                &[t.hidden as i32, t.rank as i32],
-                            );
-                            let r_f32 = mlxcel_core::from_slice_f32(
-                                &t.right_t,
-                                &[t.rank as i32, t.hidden as i32],
-                            );
-                            let left = mlxcel_core::astype(&l_f32, dtype);
-                            let right_t = mlxcel_core::astype(&r_f32, dtype);
-                            mlxcel_core::eval(&left);
-                            mlxcel_core::eval(&right_t);
-                            (Some(left), Some(right_t))
-                        } else {
-                            (None, None)
-                        };
-                        let steering_bias = t.steering_bias.as_ref().map(|bv| {
-                            let b_f32 = mlxcel_core::from_slice_f32(bv, &[1, 1, bv.len() as i32]);
-                            let b_cast = mlxcel_core::astype(&b_f32, dtype);
-                            mlxcel_core::eval(&b_cast);
-                            b_cast
-                        });
-                        CachedDeviceTerm {
-                            left,
-                            right_t,
-                            signed_scale: t.signed_scale,
-                            steering_bias,
-                        }
-                    })
-                    .collect();
-                by_site.insert(k, dev_terms);
-            }
-            *cache_opt = Some(ThreadRank2Cache {
-                cache_salt: profile.adapter_cache_salt.clone(),
-                dtype,
-                by_site,
-            });
-        }
-
-        let cache = cache_opt.as_ref().unwrap();
-        let Some(terms) = cache.by_site.get(&key) else {
-            return branch;
-        };
-
-        let mut out = branch;
-        for term in terms {
-            if let (Some(left), Some(right_t)) = (term.left.as_ref(), term.right_t.as_ref())
-                && term.signed_scale != 0.0
-            {
-                let proj = mlxcel_core::matmul(&out, left);
-                let back = mlxcel_core::matmul(&proj, right_t);
-                let scale_arr = mlxcel_core::full_f32(&[1], term.signed_scale, dtype);
-                let delta = mlxcel_core::multiply(&back, &scale_arr);
-                out = mlxcel_core::add(&out, &delta);
-            }
-            if let Some(bias) = term.steering_bias.as_ref() {
-                out = mlxcel_core::add(&out, bias);
-            }
-        }
-        out
-    })
 }
 
 /// Legacy convenience wrapper (defaults to `BranchSite::Attn`).

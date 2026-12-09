@@ -898,6 +898,10 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     .layer_state_kinds()
                     .filter(|_| model.supports_paged_sliding_state())
                     .map_or_else(|| model.num_layers(), |kinds| kinds.len());
+                crate::special::param_id::register_model_geometry_from_dir(
+                    &model_path,
+                    model.num_layers(),
+                );
                 let fp8 = crate::cli::kv_fp8::decide_paged_fp8(
                     fp8_requested,
                     kv_in_pool,
