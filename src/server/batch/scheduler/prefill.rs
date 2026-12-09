@@ -1102,52 +1102,109 @@ impl BatchScheduler {
             self.batch_observability.record_sequence_completed();
             return;
         }
-        // Adaptive Test-Time Compute (`adaptive_loops`): if prefill monitor scores
-        // matched a rule on this unlooped profile, promote the sequence into the
-        // matched dynamic `layer_loops` (+ Pseudo-mHC) schedule and re-prefill cleanly
-        // so prefill & decode share 100% consistent looped KV/SSM caches across all
-        // architectures while keeping easy prompts on the 0%-overhead base path.
-        let adaptive_promotion = seq
+        // Adaptive Test-Time Compute & Adaptive Temperature (`adaptive_loops`):
+        // evaluates prefill monitor scores against `profile.adaptive_loops`.
+        // - Temperature-only rules (e.g. hallucination cooling `0.9 -> 0.05`) apply
+        //   in-place right before token #0 with ZERO extra prefill latency on ANY model.
+        // - Loop rules promote the sequence into dynamic `layer_loops` (+ Pseudo-mHC)
+        //   and re-prefill cleanly for 100% KV/SSM parity.
+        let adaptive_action = seq
             .special_profile
             .as_deref()
             .filter(|p| p.has_adaptive_loops() && !p.has_layer_loops())
             .and_then(|prof| {
                 let phys_layers = self.engine.model().num_layers();
-                crate::special::monitor::evaluate_adaptive_loops(seq.seq_id, prof, phys_layers)
-                    .map(|(loops, telemetry)| (prof.with_promoted_layer_loops(loops), telemetry))
+                crate::special::monitor::evaluate_adaptive_loops(
+                    seq.seq_id,
+                    prof,
+                    phys_layers,
+                    seq.sampling.temperature,
+                )
+                .map(|action| {
+                    let promoted = if !action.layer_loops.is_empty() {
+                        Some(prof.with_promoted_layer_loops(action.layer_loops.clone()))
+                    } else {
+                        None
+                    };
+                    (action, promoted)
+                })
             });
-        if let Some((promoted_profile, telemetry)) = adaptive_promotion {
-            let old_seq_id = seq.seq_id;
-            self.prompt_cache_seq_ctx.remove(&old_seq_id);
-            self.release_sequence_caches(old_seq_id);
-            match self.allocate_sequence_state_for_profile(Some(&promoted_profile)) {
-                Ok(new_seq_id) => {
-                    tracing::info!(
-                        old_seq_id = %old_seq_id,
-                        new_seq_id = %new_seq_id,
-                        monitor = %telemetry.monitor,
-                        score = telemetry.score,
-                        min_score = telemetry.min_score,
-                        physical_layers = telemetry.physical_layers,
-                        virtual_layers = telemetry.virtual_layers,
-                        "adaptive TTC promoted sequence into dynamic layer_loops"
-                    );
-                    crate::special::monitor::transfer_sequence_telemetry(old_seq_id, new_seq_id);
-                    seq.seq_id = new_seq_id;
-                    seq.special_profile = Some(promoted_profile);
-                    seq.already_cached_tokens = 0;
-                    seq.prefill_start_offset = 0;
-                    seq.prefill_offset = 0;
-                    crate::special::monitor::reset_trace();
-                    crate::special::set_active_profile(seq.special_profile.clone());
-                    self.execute_full_prefill(seq);
-                    return;
+        if let Some((action, maybe_promoted)) = adaptive_action {
+            // 1. Apply Adaptive Temperature / Dual-Temp immediately (0ms overhead!)
+            if let Some(dt) = action.dual_temp.clone() {
+                let mut pol = seq
+                    .decoding_policy
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                pol.dual_temp = Some(dt.clone());
+                seq.decoding_policy = Some(Arc::new(pol));
+                seq.sampling.temperature = if seq.thinking.is_disabled() {
+                    dt.answer_temp
+                } else {
+                    dt.think_temp
+                };
+            }
+            if let Some(cool_temp) = action.temperature {
+                let prev_temp = seq.sampling.temperature;
+                seq.sampling.temperature = cool_temp;
+                // Also clamp any active `dual_temp` so it never reheats past the safety ceiling.
+                if let Some(pol_arc) = seq.decoding_policy.as_ref()
+                    && pol_arc.dual_temp.is_some()
+                {
+                    let mut pol = (**pol_arc).clone();
+                    if let Some(ref mut dt) = pol.dual_temp {
+                        dt.think_temp = dt.think_temp.min(cool_temp);
+                        dt.answer_temp = dt.answer_temp.min(cool_temp);
+                    }
+                    seq.decoding_policy = Some(Arc::new(pol));
                 }
-                Err(err) => {
-                    let msg = format!("adaptive_loops sequence allocation failed: {err}");
-                    tracing::error!("{msg}");
-                    self.abort_sequence(seq, &msg);
-                    return;
+                tracing::info!(
+                    seq_id = %seq.seq_id,
+                    fired = ?action.telemetry.fired_monitors,
+                    from_temp = prev_temp,
+                    to_temp = cool_temp,
+                    "adaptive temperature override applied"
+                );
+            }
+            // 2. If a loop tier also fired, promote into looped virtual schedule & re-prefill.
+            if let Some(promoted_profile) = maybe_promoted {
+                let old_seq_id = seq.seq_id;
+                self.prompt_cache_seq_ctx.remove(&old_seq_id);
+                self.release_sequence_caches(old_seq_id);
+                match self.allocate_sequence_state_for_profile(Some(&promoted_profile)) {
+                    Ok(new_seq_id) => {
+                        tracing::info!(
+                            old_seq_id = %old_seq_id,
+                            new_seq_id = %new_seq_id,
+                            monitor = %action.telemetry.monitor,
+                            score = action.telemetry.score,
+                            min_score = action.telemetry.min_score,
+                            physical_layers = action.telemetry.physical_layers,
+                            virtual_layers = action.telemetry.virtual_layers,
+                            applied_temp = ?action.telemetry.applied_temperature,
+                            "adaptive TTC promoted sequence into dynamic layer_loops"
+                        );
+                        crate::special::monitor::transfer_sequence_telemetry(
+                            old_seq_id,
+                            new_seq_id,
+                        );
+                        seq.seq_id = new_seq_id;
+                        seq.special_profile = Some(promoted_profile);
+                        seq.already_cached_tokens = 0;
+                        seq.prefill_start_offset = 0;
+                        seq.prefill_offset = 0;
+                        crate::special::monitor::reset_trace();
+                        crate::special::set_active_profile(seq.special_profile.clone());
+                        self.execute_full_prefill(seq);
+                        return;
+                    }
+                    Err(err) => {
+                        let msg = format!("adaptive_loops sequence allocation failed: {err}");
+                        tracing::error!("{msg}");
+                        self.abort_sequence(seq, &msg);
+                        return;
+                    }
                 }
             }
         }

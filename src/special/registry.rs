@@ -206,20 +206,33 @@ fn default_adaptive_min_score() -> f32 {
     0.50
 }
 
-/// Declarative Adaptive Test-Time Compute rule inside `ProfileSpec`:
-/// if the named prefill activation `monitor` reaches `score >= min_score`,
-/// dynamically promote the request into `layer_loops` (with optional Pseudo-mHC)
-/// while simple prompts stay on the fast unlooped base depth (0% decode overhead).
+/// Declarative monitor-driven Adaptive Test-Time Compute & Adaptive Temperature rule
+/// inside `ProfileSpec`: when the named prefill activation `monitor` reaches
+/// `score >= min_score`, dynamically engages `layer_loops` (with optional Pseudo-mHC)
+/// and/or overrides decoding `temperature` / `dual_temp` (e.g. hallucination cooling
+/// `temperature: 0.05` when `hallucination` fires) with 0% overhead on normal prompts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdaptiveLoopRule {
     /// Name (or label) of a monitor declared in `profile.monitors`.
     pub monitor: String,
-    /// Minimum normalized monitor score `z` required to engage `layer_loops` (default `0.50`).
+    /// Minimum normalized monitor score `z` required to fire this rule (default `0.50`).
     #[serde(default = "default_adaptive_min_score")]
     pub min_score: f32,
-    /// Dynamic `layer_loops` schedule engaged when triggered.
+    /// Optional dynamic `layer_loops` schedule engaged when triggered (may be empty for
+    /// temperature-only rules such as hallucination cooling).
+    #[serde(default)]
     pub layer_loops: Vec<LayerLoopSpec>,
+    /// Optional temperature ceiling/override applied to this sequence when triggered
+    /// (e.g. `0.05` on hallucination detection or `0.2` on coding/math). When multiple
+    /// rules fire simultaneously, the lowest (coolest) `temperature` wins.
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    /// Optional dual-phase thinking temperature schedule applied when triggered.
+    #[serde(default)]
+    pub dual_temp: Option<DecodingPolicySpecDualTempAlias>,
 }
+
+pub type DecodingPolicySpecDualTempAlias = super::decoding_policy::DualTempSpec;
 
 /// Declarative definition of one virtual model name exposed via `/v1/models`
 /// and routed on `/v1/chat/completions` & `/v1/completions`.
@@ -334,13 +347,16 @@ impl ResolvedProfile {
             .any(|s| s.start < s.end && s.repeats > 1)
     }
 
-    /// Returns `true` when this profile defines monitor-driven Adaptive Test-Time Compute rules.
+    /// Returns `true` when this profile defines monitor-driven Adaptive Test-Time Compute
+    /// or Adaptive Temperature rules.
     #[inline]
     pub fn has_adaptive_loops(&self) -> bool {
         self.adaptive_loops.iter().any(|r| {
             r.layer_loops
                 .iter()
                 .any(|s| s.start < s.end && s.repeats > 1)
+                || r.temperature.is_some()
+                || r.dual_temp.is_some()
         })
     }
 
