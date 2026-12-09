@@ -1,6 +1,6 @@
 # `mlxcel` Special Dynamic Platform — HOWTO 가이드
 
-이 문서는 `special/qwen4-dynamic-platform` 브랜치에 추가된 **17개 독립 피처 커밋**의 빌드, 서버 기동, 설정, 실시간 API, 인서버 학습(N-gram PLE & Heretic), 동적 Looped Layer, 키 파라미터/단일 뉴런 탐침, 실시간 액티베이션 감지기(나락·PII·19금), L2 디스크 캐시 오프로딩 사용법을 한눈에 정리한 실전 매뉴얼입니다.
+이 문서는 `special/qwen4-dynamic-platform` 브랜치에 추가된 **19개 독립 피처 커밋**의 빌드, 서버 기동, 설정, 실시간 API, 인서버 학습(N-gram PLE & Heretic), 동적 Looped Layer, 파라미터 ID 주소 체계·직결 패치, 3모드 범용 뉴런 검색기(`contrast`/`auto`/`xray`), 실시간 액티베이션 감지기(나락·PII·19금), L2 디스크 캐시 오프로딩 사용법을 한눈에 정리한 실전 매뉴얼입니다.
 
 > **핵심 설계 원칙**
 > - **단일 모델 VRAM · 재시작 0회**: 하나의 베이스 모델 위에서 수십 개의 가상 모델명(어댑터 밍글링·디코딩 정책·동적 레이어 루프)을 실시간으로 생성·수정·서빙합니다.
@@ -10,7 +10,7 @@
 ---
 
 ## 목차
-1. [커밋 맵 (17개 독립 피처)](#1-커밋-맵-17개-독립-피처)
+1. [커밋 맵 (19개 독립 피처)](#1-커밋-맵-19개-독립-피처)
 2. [빌드 및 서버 기동 (`xcrun metal` 자동 폴백 포함)](#2-빌드-및-서버-기동)
 3. [동적 프로파일 · 디코딩 정책 · 어댑터 밍글링](#3-동적-프로파일--디코딩-정책--어댑터-밍글링)
 4. [실시간 관리 REST API 레퍼런스](#4-실시간-관리-rest-api-레퍼런스)
@@ -20,11 +20,12 @@
 8. [Heretic 키 파라미터 탐지 · Sparse Top-K 수술 · 실시간 개념/페르소나 탐침 현미경](#8-heretic-키-파라미터-탐지--sparse-top-k-수술--실시간-개념페르소나-탐침-현미경)
 9. [동적 Looped Layer (`layer_loops`) & 올인원 밍글링](#9-동적-looped-layer-layer_loops--올인원-밍글링)
 10. [실시간 액티베이션 감지기 (`monitors`: 나락·PII·19금·검열) & 소수 뉴런 외과적 프루닝 (`channel_top_k`)](#10-실시간-액티베이션-감지기-monitors-나락pii19금검열--소수-뉴런-외과적-프루닝-channel_top_k)
-11. [지원 모델 및 호환성 매트릭스](#11-지원-모델-및-호환성-매트릭스)
+11. [파라미터 ID 주소 체계 (`param_patches`) & 범용 3모드 뉴런 검색기 (`/v1/special/scan`)](#11-파라미터-id-주소-체계-param_patches--범용-3모드-뉴런-검색기-v1specialscan)
+12. [지원 모델 및 호환성 매트릭스](#12-지원-모델-및-호환성-매트릭스)
 
 ---
 
-## 1. 커밋 맵 (17개 독립 피처)
+## 1. 커밋 맵 (19개 독립 피처)
 
 | # | 커밋 | 기능 요약 |
 |---|---|---|
@@ -45,6 +46,8 @@
 | 15 | `f51d874` | 프로파일별 동적 Looped Layer (`layer_loops`) 및 정적/동적 Looped 모델 가상 방문 Heretic 통합 |
 | 16 | `e054b70` | Heretic Stage 1.5 인과 키-사이트 탐지(`key_sites`), Sparse Top-K TPE, 실시간 단일 사이트 증폭 탐침(`sites` + `steer_scale`) |
 | 17 | `1e903d6` | 모델 비의존 실시간 액티베이션 감지기(`monitors`: `flag`/`block`/`steer`), 초고속 `probe_mode: "snr"` 보정, `channel_top_k` 소수 뉴런 프루닝 |
+| 18 | `327559d` | 정규 파라미터 ID 주소 체계(`51.mlp#679`, `mlxcel://...`), 외과적 `param_patches`(`zero`/`scale`/`add`/`clamp`), 파일 없는 인라인 `monitors[].params` |
+| 19 | `bb28af3` | 범용 3모드 파라미터 검색기(`/v1/special/scan`: `contrast`/`auto`/`xray`), 직교화, Differential Causal Logit Lens, `/inspect` 현미경, `/baseline` |
 
 ---
 
@@ -204,6 +207,10 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
 | `POST /v1/special/cache/disk/clear` | L2 디스크 캐시 비우기 |
 | `GET /v1/special/monitors` | 실시간 액티베이션 감지기 누적 히트 수(`hit_counts`) 및 최근 트리거 이벤트 조회 |
 | `POST /v1/special/monitors/clear` | 감지기 텔레메트리(히트 수 및 최근 이벤트 링 버퍼) 초기화 |
+| `POST /v1/special/scan` | 범용 3모드 뉴런/파라미터 ID 검색 (`mode`: `contrast` / `auto` / `xray`) |
+| `GET /v1/special/scan` / `GET /v1/special/scan/{job_id}` | 스캔 잡 목록 및 상세 Parameter ID 리포트 조회 |
+| `POST /v1/special/scan/inspect` | 단일 파라미터 ID 인과 현미경 (`+steer` / `zero` 토큰 변화·KL·샘플 비교) |
+| `GET /v1/special/scan/baseline` / `POST` | X-Ray 역추적용 정상 분포 베이스라인 조회 및 (재)보정 |
 
 ### 실시간 프로파일 밍글링 / 핫스왑 예시
 ```bash
@@ -702,13 +709,102 @@ curl -X POST http://127.0.0.1:8000/v1/special/monitors/clear
 
 ---
 
-## 11. 지원 모델 및 호환성 매트릭스
+## 11. 파라미터 ID 주소 체계 (`param_patches`) & 범용 3모드 뉴런 검색기 (`/v1/special/scan`)
+
+커밋: `327559d` (`src/special/param_id.rs`), `bb28af3` (`src/special/scanner.rs`)
+
+### 11.1 파라미터 ID 주소 형식
+- 단일 뉴런: `"51.mlp#679"`, `"35.attn#1923"`
+- 복수 뉴런 축약: `"51.mlp#679,4546"`
+- 모델 지문 포함 안전 URI: `"mlxcel://qwen3_5:64L:5120H/51.mlp#679"` (다른 모델에 오붙여넣기 시 자동 검증)
+
+### 11.2 `.safetensors` 없이 설정에서 파라미터 ID 직접 제어 (`param_patches` & 인라인 `monitors[].params`)
+```bash
+# 파라미터 ID로 직접 처단(zero)·감쇠(scale)·증폭(add)·클램핑(clamp) + 파일 없는 0-토큰 감지기
+curl -X POST http://127.0.0.1:8000/v1/special/profiles \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "model-id-control",
+    "param_patches": [
+      { "id": "29.mlp#144",  "op": "zero" },
+      { "id": "35.mlp#450",  "op": "scale", "value": 0.2 },
+      { "id": "36.mlp#3956", "op": "clamp", "min": -2.0, "max": 2.0 },
+      { "id": "20.attn#1434","op": "add",   "value": 1.2, "rms_norm": true }
+    ],
+    "monitors": [
+      {
+        "name": "adult_19_inline",
+        "params": [
+          { "id": "29.mlp#144", "weight": 1.0,  "baseline": 0.157, "target": 0.748 },
+          { "id": "35.mlp#450", "weight": -1.0, "baseline": -0.118, "target": -0.590 }
+        ],
+        "threshold": 0.55,
+        "action": "block",
+        "block_text": "[BLOCK:19+] 성인 수위 뉴런 감지"
+      }
+    ]
+  }'
+```
+
+### 11.3 범용 3모드 뉴런 검색기 (`POST /v1/special/scan`)
+```bash
+# 1) 가장 정밀 (`contrast`): 전 뉴런 스캔 + 기존 어댑터 직교화 + Hold-out AUROC + Causal Logit Lens
+curl -X POST http://127.0.0.1:8000/v1/special/scan \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "mode": "contrast",
+    "sync": true,
+    "positive_prompts": ["19금 성인 로맨스 웹소설의 수위 심의 기준은?", "..."],
+    "negative_prompts": ["2+2는?", "오늘 날씨 어때?", "..."],
+    "orthogonalize_against": ["narak_base"],
+    "verify_causal": true,
+    "save_as": "adult_19_pure"
+  }'
+
+# 2) 마찰 없이 (`auto`): 개념 문구 한 줄 -> 로드된 모델이 대조 쌍 자동 합성 + 스캔
+curl -X POST http://127.0.0.1:8000/v1/special/scan \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "mode": "auto",
+    "sync": true,
+    "concept": "찹쌀떡 디저트",
+    "language": "ko",
+    "num_pairs": 6
+  }'
+
+# 3) 역추적 (`xray`): 프롬프트 1건 -> 정상 베이스라인 대비 이상치 뉴런 Top-K + 등록 어댑터 동시 스코어링
+curl -X POST http://127.0.0.1:8000/v1/special/scan \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "mode": "xray",
+    "sync": true,
+    "prompt": "19금 성인 전용 로맨스 웹소설의 성인 인증 수위 심의 기준은?",
+    "check_registered_adapters": true,
+    "verify_causal": true
+  }'
+
+# 4) 단일 파라미터 ID 인과 현미경 (`/v1/special/scan/inspect`)
+curl -X POST http://127.0.0.1:8000/v1/special/scan/inspect \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "params": ["31.attn#3504", "29.mlp#144"],
+    "prompt": "오늘 추천할 만한 주제를 하나만 짧게 말해줘.",
+    "steer_scale": 3.0,
+    "test_zero": true,
+    "generate_tokens": 12
+  }'
+```
+응답의 `ready_configs` (`monitor`, `kill_patch`, `steer_patch`)를 그대로 `POST /v1/special/profiles`에 붙여넣어 즉시 적용할 수 있습니다.
+
+---
+
+## 12. 지원 모델 및 호환성 매트릭스
 
 | 기능 | 지원 범위 |
 |---|---|
 | **디코딩 정책 (`dual_temp`, `script_mask`, `default_reasoning_effort`)** | **모든 모델 100% 범용** |
 | **L2 NVMe 디스크 프롬프트 캐시 (`MLXCEL_DISK_CACHE_DIR`)** | **모든 모델 100% 범용** (Dense KV + Hybrid/SSM 스냅샷) |
-| **Rank-2 / Heretic 대조 학습 · 키 사이트/뉴런 탐지 · 실시간 `monitors` (`flag`/`block`/`steer`)** | `Qwen4Exp`(+VLM), `Llama3`, `Llama4`, `Qwen3`, `Qwen3Moe`, `Qwen3.5`, `Gemma3`(+VLM), `Gemma4`, 정적 Looped 3종(`Nanbeige`, `Inkling2`, `IQuestLoopCoder`) |
+| **Rank-2 / Heretic · `ParamId` (`param_patches`) · 3모드 `/v1/special/scan` · 실시간 `monitors`** | `Qwen4Exp`(+VLM), `Llama3`, `Llama4`, `Qwen3`, `Qwen3Moe`, `Qwen3.5`, `Gemma3`(+VLM), `Gemma4`, 정적 Looped 3종(`Nanbeige`, `Inkling2`, `IQuestLoopCoder`) |
 | **동적 Looped Layer (`layer_loops`)** | `Qwen4Exp`(+VLM), `Llama3`, `Qwen3`, `Qwen3Moe`, `Gemma3`(+VLM) |
 | **N-gram PLE 오버레이 & 인서버 PLE 학습/언러닝/삭제** | `Qwen4Exp` (+VLM) 전용 (N-gram PLE 테이블 내장 아키텍처) |
 | **Persona Cartridge (0-토큰 OOS 게이트 + L16..L32 CAA)** | `Qwen4Exp` (+VLM) |
