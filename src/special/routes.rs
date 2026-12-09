@@ -384,3 +384,30 @@ pub async fn post_scan_baseline(
             .into_response(),
     }
 }
+
+/// POST /v1/special/scan/explain
+pub async fn post_scan_explain(Json(req): Json<super::scanner::ExplainRequest>) -> Response {
+    let rx = match super::scanner::submit_explain(req) {
+        Ok(rx) => rx,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(180), rx).await {
+        Ok(Ok(Ok(report))) => Json(serde_json::json!(report)).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "explain request timed out" })),
+        )
+            .into_response(),
+    }
+}

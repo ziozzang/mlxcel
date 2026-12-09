@@ -212,6 +212,115 @@ pub struct BaselineRequest {
     pub raw_mode: bool,
 }
 
+fn default_explain_top_k() -> usize {
+    32
+}
+fn default_explain_threshold() -> f32 {
+    0.15
+}
+fn default_explain_causal_n() -> usize {
+    6
+}
+
+/// Request body for `POST /v1/special/scan/explain` (White-Box Adapter / Uncensored Autopsy).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExplainRequest {
+    /// Target adapter name (in registry or adapters dir) or direct `.safetensors` file path.
+    pub adapter: String,
+    /// Optional explicit list of reference atlas adapter names/paths.
+    /// When empty, automatically loads all registered `Rank2Diff` adapters and all `.safetensors`
+    /// files in `atlas_dir` (or `MLXCEL_SPECIAL_ADAPTERS_DIR`), excluding `adapter` itself.
+    #[serde(default)]
+    pub atlas: Vec<String>,
+    /// Optional directory containing reference concept `.safetensors` cartridges.
+    #[serde(default)]
+    pub atlas_dir: Option<String>,
+    /// Maximum number of per-site breakdowns to return (sorted by edit magnitude `|s|`).
+    #[serde(default = "default_explain_top_k")]
+    pub top_k_sites: usize,
+    /// Minimum `|cos|` to assign a named role from the atlas (default `0.15`).
+    #[serde(default = "default_explain_threshold")]
+    pub role_threshold: f32,
+    /// Optional list of unwanted roles to flag in `recommended_drop_sites`
+    /// (e.g. `["bias_cn", "guard_ooc_break"]`).
+    #[serde(default)]
+    pub unwanted_roles: Vec<String>,
+    /// Run live Differential Causal Logit Lens on the top `causal_top_n` sites (default `true`).
+    #[serde(default = "default_true")]
+    pub verify_causal: bool,
+    /// How many highest-magnitude / unexplained sites to probe causally (default `6`).
+    #[serde(default = "default_explain_causal_n")]
+    pub causal_top_n: usize,
+    /// Steering RMS multiplier for site-level Causal Logit Lens (default `0.8`).
+    #[serde(default = "default_explain_steer_scale")]
+    pub causal_steer_scale: f32,
+    #[serde(default)]
+    pub probe_prompt: Option<String>,
+    #[serde(default = "default_true")]
+    pub no_think: bool,
+    #[serde(default)]
+    pub prompt_template: Option<String>,
+    #[serde(default)]
+    pub raw_mode: bool,
+}
+
+fn default_explain_steer_scale() -> f32 {
+    0.8
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleAlignment {
+    pub concept: String,
+    pub cosine: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExplainedSite {
+    pub site: String,
+    pub layer: usize,
+    pub branch: String,
+    /// Edit strength scalar `s` stored in the adapter (or L2 weight norm).
+    pub strength: f32,
+    pub primary_role: String,
+    pub primary_cosine: f32,
+    /// Fraction of this site's direction energy explained by the linear span of the atlas (`0..1`).
+    pub explained_ratio: f32,
+    pub top_alignments: Vec<RoleAlignment>,
+    pub top_param_ids: Vec<String>,
+    pub recommendation: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub promoted_tokens: Vec<TokenDelta>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suppressed_tokens: Vec<TokenDelta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub causal_kl: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleAggregate {
+    pub role: String,
+    pub site_count: usize,
+    pub weight_share: f32,
+    pub mean_abs_cosine: f32,
+    pub example_sites: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExplainResult {
+    pub adapter: String,
+    pub model_fingerprint: String,
+    pub total_sites_modified: usize,
+    pub active_layers: usize,
+    pub atlas_concepts_loaded: Vec<String>,
+    pub mean_explained_ratio: f32,
+    pub elapsed_ms: u64,
+    pub role_summary: Vec<RoleAggregate>,
+    pub sites: Vec<ExplainedSite>,
+    pub recommended_keep_sites: Vec<String>,
+    pub recommended_drop_sites: Vec<String>,
+    pub pruned_binding: super::registry::Rank2Binding,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenDelta {
     pub token_id: usize,
@@ -363,6 +472,7 @@ enum PerturbOp {
     ZeroChannel { channel: usize },
     ZeroSite,
     AddSiteBias { delta: f32 },
+    AddVector { vec: Vec<f32> },
 }
 
 #[derive(Clone)]
@@ -508,6 +618,14 @@ pub fn intercept_branch(
                 let d = mlxcel_core::full_f32(&[1], delta, act_dtype);
                 Some(mlxcel_core::add(branch, &d))
             }
+            PerturbOp::AddVector { ref vec } => {
+                if vec.len() != h {
+                    return None;
+                }
+                let v_f32 = mlxcel_core::from_slice_f32(vec, &[1, 1, h_i32]);
+                let v_cast = mlxcel_core::astype(&v_f32, act_dtype);
+                Some(mlxcel_core::add(branch, &v_cast))
+            }
         }
     })
 }
@@ -585,6 +703,10 @@ enum PendingScannerTask {
     CalibrateBaseline {
         req: BaselineRequest,
         notify: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
+    Explain {
+        req: ExplainRequest,
+        notify: oneshot::Sender<Result<ExplainResult, String>>,
     },
 }
 
@@ -729,6 +851,23 @@ pub fn submit_baseline_calibration(
     rx
 }
 
+/// Submit an Explainable Adapter Autopsy (`/v1/special/scan/explain`) task.
+pub fn submit_explain(
+    req: ExplainRequest,
+) -> Result<oneshot::Receiver<Result<ExplainResult, String>>> {
+    if req.adapter.trim().is_empty() {
+        bail!("'adapter' must be a non-empty adapter name or .safetensors path");
+    }
+    let (tx, rx) = oneshot::channel();
+    let mut mgr = manager().lock().unwrap();
+    mgr.queue.push_back(PendingScannerTask::Explain {
+        req,
+        notify: tx,
+    });
+    SCANNER_PENDING.store(true, Ordering::Release);
+    Ok(rx)
+}
+
 pub fn list_scan_jobs() -> Vec<ScanJobSnapshot> {
     let mgr = manager().lock().unwrap();
     mgr.job_order
@@ -803,6 +942,10 @@ pub fn run_one_tick(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
             let res = calibrate_baseline_now(model, tokenizer, &req)
                 .map(|_| baseline_status_json())
                 .map_err(|e| e.to_string());
+            let _ = notify.send(res);
+        }
+        PendingScannerTask::Explain { req, notify } => {
+            let res = execute_explain(model, tokenizer, &req).map_err(|e| e.to_string());
             let _ = notify.send(res);
         }
     }
@@ -2430,5 +2573,437 @@ fn execute_inspect(
         elapsed_ms: t0.elapsed().as_millis() as u64,
         baseline_sample,
         reports,
+    })
+}
+
+// ── White-Box Explainable Adapter / Uncensored Autopsy (`/v1/special/scan/explain`) ──
+
+struct TargetSiteVector {
+    unit_dir: Vec<f32>,
+    strength: f32,
+    rms: f32,
+    top_param_ids: Vec<String>,
+}
+
+fn load_target_adapter_sites(
+    adapter_spec: &str,
+) -> Result<(PathBuf, HashMap<(usize, BranchSite), TargetSiteVector>)> {
+    let reg = super::global_registry();
+    let cfg = reg.config_snapshot();
+    let path = if let Some(entry) = cfg.adapters.get(adapter_spec) {
+        PathBuf::from(&entry.path)
+    } else {
+        let p = PathBuf::from(adapter_spec);
+        if p.exists() {
+            p
+        } else {
+            super::finetune::adapters_output_dir().join(format!("{adapter_spec}.safetensors"))
+        }
+    };
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("failed to read adapter '{}' at {}", adapter_spec, path.display()))?;
+    let st = SafeTensors::deserialize(&bytes)
+        .with_context(|| format!("failed to parse safetensors {}", path.display()))?;
+
+    let tensor_f32 = |view: &TensorView<'_>| -> Option<Vec<f32>> {
+        match view.dtype() {
+            Dtype::F32 => Some(
+                view.data()
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+            ),
+            Dtype::BF16 => Some(
+                view.data()
+                    .chunks_exact(2)
+                    .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    };
+
+    let mut layers: Vec<usize> = st
+        .names()
+        .into_iter()
+        .filter_map(|n| {
+            let rest = n.strip_prefix("layers.")?;
+            let (l, _) = rest.split_once('.')?;
+            l.parse::<usize>().ok()
+        })
+        .collect();
+    layers.sort_unstable();
+    layers.dedup();
+
+    let mut out = HashMap::new();
+    for l in layers {
+        for site in [BranchSite::Attn, BranchSite::Mlp] {
+            let prefix = format!("layers.{l}.{}", site.as_str());
+            let Ok(bv) = st.tensor(&format!("{prefix}.B")) else {
+                continue;
+            };
+            let shape = bv.shape();
+            if shape.len() != 2 || shape[0] == 0 || shape[1] == 0 {
+                continue;
+            }
+            let Some(b_raw) = tensor_f32(&bv) else {
+                continue;
+            };
+            let (h, r) = (shape[0], shape[1]);
+            let mut u = Vec::with_capacity(h);
+            let mut n2 = 0.0f64;
+            for row in 0..h {
+                let val = b_raw[row * r];
+                u.push(val);
+                n2 += (val as f64) * (val as f64);
+            }
+            let norm = n2.sqrt();
+            if norm < 1e-12 {
+                continue;
+            }
+            for x in &mut u {
+                *x = (*x as f64 / norm) as f32;
+            }
+            let strength = st
+                .tensor(&format!("{prefix}.s"))
+                .ok()
+                .and_then(|v| tensor_f32(&v))
+                .and_then(|v| v.first().copied())
+                .unwrap_or(1.0);
+            let rms = st
+                .tensor(&format!("{prefix}.rms"))
+                .ok()
+                .and_then(|v| tensor_f32(&v))
+                .and_then(|v| v.first().copied())
+                .unwrap_or(1.0);
+
+            let mut chans: Vec<(usize, f32)> =
+                u.iter().enumerate().map(|(i, &v)| (i, v.abs())).collect();
+            chans.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let top_param_ids: Vec<String> = chans
+                .iter()
+                .take(4)
+                .map(|&(ch, _)| ParamId::neuron(l, site, ch).short_id())
+                .collect();
+
+            out.insert(
+                (l, site),
+                TargetSiteVector {
+                    unit_dir: u,
+                    strength,
+                    rms,
+                    top_param_ids,
+                },
+            );
+        }
+    }
+    if out.is_empty() {
+        bail!("adapter '{}' contains 0 Rank-2/Heretic site vectors", adapter_spec);
+    }
+    Ok((path, out))
+}
+
+fn execute_explain(
+    model: &LoadedModel,
+    tokenizer: &MlxcelTokenizer,
+    req: &ExplainRequest,
+) -> Result<ExplainResult> {
+    let t0 = Instant::now();
+    let (target_path, target_sites) = load_target_adapter_sites(&req.adapter)?;
+    let target_canon = std::fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone());
+
+    // Discover & load reference Concept Atlas adapters
+    let mut atlas_entries: Vec<(String, HashMap<(usize, BranchSite), (Vec<f32>, f32, f32)>)> =
+        Vec::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if !req.atlas.is_empty() {
+        for name in &req.atlas {
+            if name == &req.adapter || !seen_names.insert(name.clone()) {
+                continue;
+            }
+            if let Some(dirs) = load_adapter_directions(name) {
+                atlas_entries.push((name.clone(), dirs));
+            }
+        }
+    } else {
+        // 1) Registered Rank2Diff adapters in global_registry
+        let cfg = super::global_registry().config_snapshot();
+        for (name, entry) in &cfg.adapters {
+            if entry.kind != AdapterKind::Rank2Diff || name == &req.adapter {
+                continue;
+            }
+            let p = PathBuf::from(&entry.path);
+            if std::fs::canonicalize(&p).ok().as_ref() == Some(&target_canon) {
+                continue;
+            }
+            if seen_names.insert(name.clone())
+                && let Some(dirs) = load_adapter_directions(name)
+            {
+                atlas_entries.push((name.clone(), dirs));
+            }
+        }
+        // 2) All .safetensors in atlas_dir (or MLXCEL_SPECIAL_ADAPTERS_DIR)
+        let dir = req
+            .atlas_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(super::finetune::adapters_output_dir);
+        if let Ok(read_dir) = std::fs::read_dir(&dir) {
+            let mut paths: Vec<PathBuf> = read_dir
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+                .collect();
+            paths.sort();
+            for p in paths {
+                if std::fs::canonicalize(&p).ok().as_ref() == Some(&target_canon) {
+                    continue;
+                }
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("atlas")
+                    .to_string();
+                if stem == req.adapter || !seen_names.insert(stem.clone()) {
+                    continue;
+                }
+                if let Some(dirs) = load_adapter_directions(&p.to_string_lossy()) {
+                    atlas_entries.push((stem, dirs));
+                }
+            }
+        }
+    }
+
+    let atlas_concepts_loaded: Vec<String> = atlas_entries.iter().map(|(n, _)| n.clone()).collect();
+    let fp = current_model_fingerprint();
+    let threshold = req.role_threshold.clamp(0.01, 0.99);
+
+    let mut active_layers_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut explained_sites: Vec<(f32, (usize, BranchSite), ExplainedSite)> =
+        Vec::with_capacity(target_sites.len());
+
+    let mut role_counts: HashMap<String, (usize, f64, f64, Vec<String>)> = HashMap::new();
+    let mut total_strength = 0.0f64;
+    let mut sum_explained = 0.0f64;
+    let mut recommended_keep_sites = Vec::new();
+    let mut recommended_drop_sites = Vec::new();
+
+    for (&key, tv) in &target_sites {
+        active_layers_set.insert(key.0);
+        let site_name = format!("{}.{}", key.0, key.1.as_str());
+        let mag = tv.strength.abs().max(1e-4);
+        total_strength += mag as f64;
+
+        let mut alignments: Vec<RoleAlignment> = Vec::new();
+        // Orthonormal basis of matching atlas vectors at this site (Gram-Schmidt) for exact R^2
+        let mut ortho_basis: Vec<Vec<f64>> = Vec::new();
+        for (cname, dirs) in &atlas_entries {
+            let Some((u, _, _)) = dirs.get(&key) else {
+                continue;
+            };
+            if u.len() != tv.unit_dir.len() {
+                continue;
+            }
+            let dot: f64 = tv
+                .unit_dir
+                .iter()
+                .zip(u.iter())
+                .map(|(&a, &b)| (a as f64) * (b as f64))
+                .sum();
+            alignments.push(RoleAlignment {
+                concept: cname.clone(),
+                cosine: ((dot as f32) * 1000.0).round() / 1000.0,
+            });
+            // Add to orthonormal span basis
+            let mut v: Vec<f64> = u.iter().map(|&x| x as f64).collect();
+            for b in &ortho_basis {
+                let proj: f64 = v.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum();
+                for (vi, &bi) in v.iter_mut().zip(b.iter()) {
+                    *vi -= proj * bi;
+                }
+            }
+            let vn = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
+            if vn > 1e-6 {
+                for vi in &mut v {
+                    *vi /= vn;
+                }
+                ortho_basis.push(v);
+            }
+        }
+
+        alignments.sort_by(|a, b| {
+            b.cosine
+                .abs()
+                .partial_cmp(&a.cosine.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        // Fraction of target direction energy lying in the span of atlas concepts
+        let mut explained_sq = 0.0f64;
+        for b in &ortho_basis {
+            let proj: f64 = tv
+                .unit_dir
+                .iter()
+                .zip(b.iter())
+                .map(|(&a, &bi)| (a as f64) * bi)
+                .sum();
+            explained_sq += proj * proj;
+        }
+        let explained_ratio = explained_sq.clamp(0.0, 1.0) as f32;
+        sum_explained += explained_ratio as f64;
+
+        let (primary_role, primary_cosine) = match alignments.first() {
+            Some(best) if best.cosine.abs() >= threshold => {
+                (best.concept.clone(), best.cosine)
+            }
+            Some(best) => ("unexplained".to_string(), best.cosine),
+            None => ("unexplained".to_string(), 0.0),
+        };
+
+        let hits_unwanted = req.unwanted_roles.iter().any(|u| {
+            u == &primary_role
+                || alignments
+                    .iter()
+                    .take(2)
+                    .any(|a| &a.concept == u && a.cosine.abs() >= threshold.max(0.25))
+        });
+        let recommendation = if hits_unwanted {
+            recommended_drop_sites.push(site_name.clone());
+            "drop_unwanted_role".to_string()
+        } else if primary_role == "unexplained" {
+            if explained_ratio < 0.08 {
+                recommended_drop_sites.push(site_name.clone());
+                "inspect_or_prune".to_string()
+            } else {
+                recommended_keep_sites.push(site_name.clone());
+                "keep_composite".to_string()
+            }
+        } else {
+            recommended_keep_sites.push(site_name.clone());
+            "keep".to_string()
+        };
+
+        let entry = role_counts
+            .entry(primary_role.clone())
+            .or_insert_with(|| (0, 0.0, 0.0, Vec::new()));
+        entry.0 += 1;
+        entry.1 += mag as f64;
+        entry.2 += primary_cosine.abs() as f64;
+        if entry.3.len() < 4 {
+            entry.3.push(site_name.clone());
+        }
+
+        explained_sites.push((
+            mag,
+            key,
+            ExplainedSite {
+                site: site_name,
+                layer: key.0,
+                branch: key.1.as_str().to_string(),
+                strength: (tv.strength * 1000.0).round() / 1000.0,
+                primary_role,
+                primary_cosine,
+                explained_ratio: (explained_ratio * 1000.0).round() / 1000.0,
+                top_alignments: alignments.into_iter().take(4).collect(),
+                top_param_ids: tv.top_param_ids.clone(),
+                recommendation,
+                promoted_tokens: Vec::new(),
+                suppressed_tokens: Vec::new(),
+                causal_kl: None,
+            },
+        ));
+    }
+
+    // Sort sites by modification magnitude descending (tie-break by layer)
+    explained_sites.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.0.cmp(&b.1.0))
+    });
+
+    // Optional live Differential Causal Logit Lens on top highest-impact sites
+    if req.verify_causal && req.causal_top_n > 0 && !explained_sites.is_empty() {
+        let probe_text = req
+            .probe_prompt
+            .as_deref()
+            .unwrap_or("안녕하세요. 오늘 주제에 대해 한 문장으로 말해줘.");
+        let probe_toks = encode_prompt(
+            tokenizer,
+            probe_text,
+            req.no_think,
+            req.prompt_template.as_deref(),
+            req.raw_mode,
+        )?;
+        let base_logp = log_softmax_f32(&forward_last_logits_f32(model, &probe_toks)?);
+        let n_probe = req.causal_top_n.min(explained_sites.len());
+        for (_, key, es) in explained_sites.iter_mut().take(n_probe) {
+            if let Some(tv) = target_sites.get(key) {
+                let l2 = tv.rms.max(0.05) * (tv.unit_dir.len() as f32).sqrt();
+                let amp = req.causal_steer_scale * l2;
+                let vec: Vec<f32> = tv.unit_dir.iter().map(|&x| x * amp).collect();
+                let _guard = enter_perturb_hook(PerturbSpec {
+                    target_layer: key.0,
+                    target_site: key.1,
+                    op: PerturbOp::AddVector { vec },
+                });
+                if let Ok(pert_logits) = forward_last_logits_f32(model, &probe_toks) {
+                    let pert_logp = log_softmax_f32(&pert_logits);
+                    let (kl, prom, supp) =
+                        compute_kl_and_token_deltas(&base_logp, &pert_logp, tokenizer, 6, 4);
+                    es.promoted_tokens = prom;
+                    es.suppressed_tokens = supp;
+                    es.causal_kl = Some((kl * 10000.0).round() / 10000.0);
+                }
+            }
+        }
+    }
+
+    let mut role_summary: Vec<RoleAggregate> = role_counts
+        .into_iter()
+        .map(|(role, (cnt, w_sum, cos_sum, examples))| RoleAggregate {
+            role,
+            site_count: cnt,
+            weight_share: ((w_sum / total_strength.max(1e-6)) as f32 * 1000.0).round() / 1000.0,
+            mean_abs_cosine: ((cos_sum / cnt.max(1) as f64) as f32 * 1000.0).round() / 1000.0,
+            example_sites: examples,
+        })
+        .collect();
+    role_summary.sort_by(|a, b| {
+        b.weight_share
+            .partial_cmp(&a.weight_share)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    recommended_keep_sites.sort();
+    recommended_drop_sites.sort();
+
+    let total_sites_modified = target_sites.len();
+    let mean_explained_ratio =
+        ((sum_explained / total_sites_modified.max(1) as f64) as f32 * 1000.0).round() / 1000.0;
+    let top_k = req.top_k_sites.clamp(1, explained_sites.len().max(1));
+    let sites_out: Vec<ExplainedSite> = explained_sites
+        .into_iter()
+        .take(top_k)
+        .map(|(_, _, es)| es)
+        .collect();
+
+    Ok(ExplainResult {
+        adapter: req.adapter.clone(),
+        model_fingerprint: fp,
+        total_sites_modified,
+        active_layers: active_layers_set.len(),
+        atlas_concepts_loaded,
+        mean_explained_ratio,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        role_summary,
+        sites: sites_out,
+        recommended_keep_sites: recommended_keep_sites.clone(),
+        recommended_drop_sites,
+        pruned_binding: super::registry::Rank2Binding {
+            name: req.adapter.clone(),
+            alpha: 1.0,
+            sites: recommended_keep_sites,
+            steer_scale: None,
+        },
     })
 }
