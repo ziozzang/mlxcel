@@ -79,6 +79,23 @@ impl BatchScheduler {
         batched_window_admits_lora(true, active, seq_lora)
     }
 
+    /// Whether `seq`'s special adapter profile (PLE / Rank-2 / Persona) may
+    /// share a forward batch with the currently active decode batch.
+    pub(crate) fn special_profile_compatible_with_active(
+        &self,
+        seq_profile: Option<&Arc<crate::special::ResolvedProfile>>,
+    ) -> bool {
+        if self.active_batch.is_empty() {
+            return true;
+        }
+        let active = self
+            .active_batch
+            .iter_sequences()
+            .next()
+            .and_then(|seq| seq.special_profile.as_ref());
+        crate::special::profiles_batch_compatible(active, seq_profile)
+    }
+
     /// Announce, for the duration of the returned guard, how many positions the
     /// sequence whose prefill is about to run will span.
     ///
@@ -141,6 +158,18 @@ impl BatchScheduler {
             tracing::debug!(
                 "runtime lora: deferring prefill of a mismatched-snapshot head ({:?})",
                 head_lora
+            );
+            let ids = self.active_batch.sequence_ids();
+            if !ids.is_empty() {
+                self.execute_decode_step(&ids);
+            }
+            return;
+        }
+        if let Some(head_profile) = self.prefill_queue.peek_special_profile()
+            && !self.special_profile_compatible_with_active(head_profile.as_ref())
+        {
+            tracing::debug!(
+                "special profile: deferring prefill of mismatched adapter profile head"
             );
             let ids = self.active_batch.sequence_ids();
             if !ids.is_empty() {
@@ -391,6 +420,11 @@ impl BatchScheduler {
         {
             return false;
         }
+        if let Some(head_profile) = self.prefill_queue.peek_special_profile()
+            && !self.special_profile_compatible_with_active(head_profile.as_ref())
+        {
+            return false;
+        }
         // The batched path runs no paged block-budget admission of its own, so
         // a head that does not fit the free budget takes `execute_prefill`,
         // whose `admit_paged_prefill` reclaims, defers, or rejects it (#1982).
@@ -460,6 +494,8 @@ impl BatchScheduler {
         // later tick under their own snapshot; without this the second
         // request's adapters would silently serve the first one's output.
         let head_lora: Option<Arc<Vec<f32>>> = self.prefill_queue.peek_lora_scales().flatten();
+        let head_profile: Option<Arc<crate::special::ResolvedProfile>> =
+            self.prefill_queue.peek_special_profile().flatten();
         let lora_partitioned = self.lora_runtime.is_some();
         let mut seqs: Vec<SequenceInfo> = Vec::with_capacity(batch_size);
         let mut window_max_len = 0usize;
@@ -482,6 +518,13 @@ impl BatchScheduler {
             let next_lora = self.prefill_queue.peek_lora_scales().flatten();
             if !batched_window_admits_lora(lora_partitioned, head_lora.as_ref(), next_lora.as_ref())
             {
+                break;
+            }
+            let next_profile = self.prefill_queue.peek_special_profile().flatten();
+            if !crate::special::profiles_batch_compatible(
+                head_profile.as_ref(),
+                next_profile.as_ref(),
+            ) {
                 break;
             }
             let Some(seq) = self.prefill_queue.dequeue() else {

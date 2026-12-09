@@ -468,11 +468,11 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             None
         } else {
             match super::rank2_adapter::Rank2AdapterSet::load_mingled(&rank2) {
-                Ok(set) if !set.by_layer.is_empty() => {
+                Ok(set) if !set.by_site.is_empty() => {
                     tracing::info!(
                         profile = %name,
                         adapters = set.adapter_count,
-                        layers = set.by_layer.len(),
+                        sites = set.by_site.len(),
                         "loaded mingled Rank-2 output-projection diff adapters"
                     );
                     Some(set)

@@ -773,11 +773,19 @@ impl DecoderLayer {
         // Pre-norm attention
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward(&normed, cache, mask);
+        let attn_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            attn_out,
+        );
         let h = mlxcel_core::add(x, &attn_out);
 
         // Pre-norm MLP/MoE
         let normed = self.post_attention_layernorm.forward(&h);
         let mlp_out = self.mlp.forward(&normed);
+        let mlp_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            mlp_out,
+        );
         mlxcel_core::add(&h, &mlp_out)
     }
 
@@ -878,6 +886,10 @@ impl DecoderLayer {
             mask,
         );
         let attn_out = self.self_attn.o_proj.forward(&attn_concat);
+        let attn_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            attn_out,
+        );
         let h = mlxcel_core::add(x, &attn_out);
         let attn_ms = if profile {
             mlxcel_core::eval(&h);
@@ -901,6 +913,10 @@ impl DecoderLayer {
             }
             _ => self.mlp.forward(&normed),
         };
+        let mlp_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            mlp_out,
+        );
         let out = mlxcel_core::add(&h, &mlp_out);
         let mlp_ms = if profile {
             mlxcel_core::eval(&out);
@@ -1033,6 +1049,7 @@ impl Qwen3MoeModel {
         let mut attn_ms_total = 0.0f64;
         let mut moe_ms_total = 0.0f64;
         for (i, layer) in self.layers.iter().enumerate() {
+            let _layer_guard = crate::special::rank2_adapter::enter_layer(i);
             if profile_blocks {
                 let is_moe = matches!(layer.mlp, MLPType::MoE(_));
                 let (next_h, attn_ms, mlp_ms) = layer.forward_profiled(&h, &mut caches[i], mask);
@@ -1087,6 +1104,7 @@ impl Qwen3MoeModel {
         let mut attn_ms_total = 0.0f64;
         let mut mlp_ms_total = 0.0f64;
         for layer_idx in 0..self.layers.len() {
+            let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
             let mut layer_caches: Vec<&mut KVCache> = batch_caches
                 .iter_mut()
                 .map(|caches| &mut caches[layer_idx])

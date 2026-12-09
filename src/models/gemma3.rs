@@ -567,12 +567,20 @@ impl TransformerBlock {
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward(&normed, cache, mask);
         let post_attn_normed = self.post_attention_layernorm.forward(&attn_out);
+        let post_attn_normed = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            post_attn_normed,
+        );
         let h = mlxcel_core::compiled_clip_residual(x, &post_attn_normed);
 
         // Pre-norm FFN
         let normed = self.pre_feedforward_layernorm.forward(&h);
         let ff_out = self.mlp.forward(&normed);
         let post_ff_normed = self.post_feedforward_layernorm.forward(&ff_out);
+        let post_ff_normed = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            post_ff_normed,
+        );
         mlxcel_core::compiled_clip_residual(&h, &post_ff_normed)
     }
 
@@ -584,11 +592,19 @@ impl TransformerBlock {
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward_batched_decode(&normed, caches);
         let post_attn_normed = self.post_attention_layernorm.forward(&attn_out);
+        let post_attn_normed = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            post_attn_normed,
+        );
         let h = mlxcel_core::compiled_clip_residual(x, &post_attn_normed);
 
         let normed = self.pre_feedforward_layernorm.forward(&h);
         let ff_out = self.mlp.forward(&normed);
         let post_ff_normed = self.post_feedforward_layernorm.forward(&ff_out);
+        let post_ff_normed = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            post_ff_normed,
+        );
         mlxcel_core::compiled_clip_residual(&h, &post_ff_normed)
     }
 
@@ -1237,6 +1253,7 @@ impl Gemma3Model {
                 None
             };
             for (i, layer) in self.layers.iter().enumerate() {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(i);
                 let is_global =
                     (i % self.sliding_window_pattern) == (self.sliding_window_pattern - 1);
                 let mask = if is_global {
@@ -1252,6 +1269,7 @@ impl Gemma3Model {
             // which returns None from create_attention_mask when N=1.
             // The fused SDPA handles single-token attention without explicit masks.
             for (i, layer) in self.layers.iter().enumerate() {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(i);
                 h = layer.forward(&h, caches[i].as_interface(), None);
                 pipeline_hint(&h, i, n);
             }
@@ -1294,6 +1312,7 @@ impl Gemma3Model {
             };
 
             for (i, layer) in self.layers.iter().enumerate() {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(i);
                 let is_global =
                     (i % self.sliding_window_pattern) == (self.sliding_window_pattern - 1);
                 let mask = if is_global {
@@ -1357,6 +1376,7 @@ impl Gemma3Model {
 
         let n = self.layers.len();
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
             let mut layer_caches: Vec<&mut C> = batch_caches
                 .iter_mut()
                 .map(|caches| &mut caches.as_mut()[layer_idx])
@@ -1593,6 +1613,7 @@ impl Gemma3StageModel {
             });
 
             for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
                 let mask = if self.is_global_layer(layer_idx) {
                     None
                 } else {
@@ -1607,6 +1628,7 @@ impl Gemma3StageModel {
             }
         } else {
             for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
                 hidden = layer.forward(
                     hidden.as_ref().unwrap(),
                     caches[layer_idx].as_interface(),

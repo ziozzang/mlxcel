@@ -492,7 +492,11 @@ impl DecoderLayer {
             });
         }
         let branch = if self.is_trunk {
-            crate::special::rank2_adapter::apply_active_rank2(self.layer_idx, branch)
+            crate::special::rank2_adapter::apply_active_rank2_site(
+                self.layer_idx,
+                crate::special::rank2_adapter::BranchSite::Attn,
+                branch,
+            )
         } else {
             branch
         };
@@ -504,7 +508,11 @@ impl DecoderLayer {
         trace::record("mlp mixed", &mixed);
         let branch = self.mlp.forward(&mixed, exact);
         let branch = if self.is_trunk {
-            crate::special::rank2_adapter::apply_active_rank2(self.layer_idx, branch)
+            crate::special::rank2_adapter::apply_active_rank2_site(
+                self.layer_idx,
+                crate::special::rank2_adapter::BranchSite::Mlp,
+                branch,
+            )
         } else {
             branch
         };

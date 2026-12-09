@@ -559,11 +559,19 @@ impl TransformerBlock {
         // Pre-norm attention
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward(&normed, cache, mask);
+        let attn_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            attn_out,
+        );
         let h = mlxcel_core::add(x, &attn_out);
 
         // Pre-norm FFN
         let normed = self.post_attention_layernorm.forward(&h);
         let ff_out = self.mlp.forward(&normed);
+        let ff_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            ff_out,
+        );
         mlxcel_core::add(&h, &ff_out)
     }
 
@@ -621,6 +629,10 @@ impl TransformerBlock {
 
         // Batched output projection
         let attn_out = self.self_attn.o_proj.forward(&attn_concat);
+        let attn_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            attn_out,
+        );
 
         // Residual connection
         let h = mlxcel_core::add(x, &attn_out);
@@ -628,6 +640,10 @@ impl TransformerBlock {
         // Batched post-attention norm + FFN
         let normed = self.post_attention_layernorm.forward(&h);
         let ff_out = self.mlp.forward(&normed);
+        let ff_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            ff_out,
+        );
         mlxcel_core::add(&h, &ff_out)
     }
 
@@ -743,6 +759,7 @@ impl Qwen3Model {
         // Pass through transformer layers
         let n = self.layers.len();
         for (i, layer) in self.layers.iter().enumerate() {
+            let _layer_guard = crate::special::rank2_adapter::enter_layer(i);
             h = layer.forward(&h, &mut caches[i], mask);
             crate::models::dense_speculative::capture_layer(i, &h, capture_layer_ids, captured);
             pipeline_hint(&h, i, n);
@@ -838,6 +855,7 @@ impl Qwen3Model {
 
         // Pass through transformer layers with split-attention
         for layer_idx in 0..self.layers.len() {
+            let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
             // Collect per-sequence caches for this layer
             let mut layer_caches: Vec<&mut KVCache> = batch_caches
                 .iter_mut()

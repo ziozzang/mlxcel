@@ -24,7 +24,23 @@ use anyhow::{Context, Result, bail};
 use mlxcel_core::{MlxArray, UniquePtr};
 use safetensors::{Dtype, SafeTensors};
 
-/// One low-rank term stored in host f32 (`Send + Sync`, tiny ~8 KiB/layer).
+/// Decoder layer sub-block site where a Rank-2 / Heretic directional adapter applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BranchSite {
+    Attn,
+    Mlp,
+}
+
+impl BranchSite {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BranchSite::Attn => "attn",
+            BranchSite::Mlp => "mlp",
+        }
+    }
+}
+
+/// One low-rank / directional term stored in host f32 (`Send + Sync`, tiny ~8 KiB/layer).
 #[derive(Debug, Clone)]
 pub struct Rank2LayerHostTerm {
     /// `[hidden, rank]` left projection (`B` for orthogonal diff, or `A` for asymmetric low-rank)
@@ -35,12 +51,14 @@ pub struct Rank2LayerHostTerm {
     pub rank: usize,
     /// Effective signed coefficient (negative for orthogonal removal `-alpha*s`, positive for additive).
     pub signed_scale: f32,
+    /// Optional additive directional steering vector `[hidden]` pre-scaled by `alpha`.
+    pub steering_bias: Option<Vec<f32>>,
 }
 
-/// Collection of mingled Rank-2 diff adapters for one virtual model profile.
+/// Collection of mingled Rank-2 / Heretic directional adapters for one virtual model profile.
 #[derive(Debug, Clone)]
 pub struct Rank2AdapterSet {
-    pub by_layer: HashMap<usize, Vec<Rank2LayerHostTerm>>,
+    pub by_site: HashMap<(usize, BranchSite), Vec<Rank2LayerHostTerm>>,
     pub adapter_count: usize,
 }
 
@@ -98,11 +116,89 @@ fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     dst
 }
 
+fn load_term_with_prefix(
+    st: &SafeTensors<'_>,
+    path: &std::path::Path,
+    prefix: &str,
+    alpha: f32,
+) -> Result<Option<Rank2LayerHostTerm>> {
+    let b_key = format!("{prefix}.B");
+    let bias_key = format!("{prefix}.bias");
+    let has_b = st.tensor(&b_key).is_ok();
+    let has_bias = st.tensor(&bias_key).is_ok();
+    if !has_b && !has_bias {
+        return Ok(None);
+    }
+
+    let steering_bias = if has_bias {
+        let bv = st.tensor(&bias_key)?;
+        let mut v = tensor_to_f32(&bv)?;
+        for x in &mut v {
+            *x *= alpha;
+        }
+        Some(v)
+    } else {
+        None
+    };
+
+    if has_b {
+        let b_view = st.tensor(&b_key)?;
+        let shape = b_view.shape();
+        if shape.len() != 2 {
+            bail!(
+                "rank2 adapter {} {b_key} has non-2D shape {shape:?}",
+                path.display()
+            );
+        }
+        let (hidden, rank) = (shape[0], shape[1]);
+        let b_vec = tensor_to_f32(&b_view)?;
+        let b_t = transpose_2d(&b_vec, hidden, rank);
+
+        let s_val = match st.tensor(&format!("{prefix}.s")) {
+            Ok(sv) => tensor_to_f32(&sv)?.first().copied().unwrap_or(1.0),
+            Err(_) => 1.0,
+        };
+
+        // Optional asymmetric `{prefix}.A` -> additive low-rank `y + (alpha*s)*((y @ A) @ B^T)`.
+        // Standard orthogonal diff (only `B` + `s`) -> `y - (alpha*s)*((y @ B) @ B^T)`.
+        let (left, signed_scale) = match st.tensor(&format!("{prefix}.A")) {
+            Ok(a_view) => {
+                let a_vec = tensor_to_f32(&a_view)?;
+                (a_vec, alpha * s_val)
+            }
+            Err(_) => (b_vec, -(alpha * s_val)),
+        };
+
+        Ok(Some(Rank2LayerHostTerm {
+            left,
+            right_t: b_t,
+            hidden,
+            rank,
+            signed_scale,
+            steering_bias,
+        }))
+    } else {
+        // Steering-bias-only term
+        let hidden = steering_bias.as_ref().map_or(0, Vec::len);
+        Ok(Some(Rank2LayerHostTerm {
+            left: Vec::new(),
+            right_t: Vec::new(),
+            hidden,
+            rank: 0,
+            signed_scale: 0.0,
+            steering_bias,
+        }))
+    }
+}
+
 impl Rank2AdapterSet {
-    /// Load and mingle one or more `.safetensors` Rank-2 adapters with their
+    /// Load and mingle one or more `.safetensors` Rank-2 / Heretic adapters with their
     /// per-adapter `alpha` mixing scales.
+    ///
+    /// Supports both site-specific keys (`layers.{L}.attn.{B,s,A,bias}`,
+    /// `layers.{L}.mlp.{B,s,A,bias}`) and legacy shared keys (`layers.{L}.{B,s,A,bias}`).
     pub fn load_mingled(bindings: &[(PathBuf, f32)]) -> Result<Arc<Self>> {
-        let mut by_layer: HashMap<usize, Vec<Rank2LayerHostTerm>> = HashMap::new();
+        let mut by_site: HashMap<(usize, BranchSite), Vec<Rank2LayerHostTerm>> = HashMap::new();
         let mut loaded_count = 0usize;
 
         for (path, alpha) in bindings {
@@ -114,94 +210,116 @@ impl Rank2AdapterSet {
             let st = SafeTensors::deserialize(&bytes)
                 .with_context(|| format!("failed to parse safetensors {}", path.display()))?;
 
-            // Discover all layer indices from `layers.{L}.B`
+            // Discover all layer indices referenced under `layers.{L}.*`
             let mut layer_ids: Vec<usize> = st
                 .names()
                 .into_iter()
                 .filter_map(|name| {
                     let rest = name.strip_prefix("layers.")?;
-                    let (idx_str, suffix) = rest.split_once('.')?;
-                    (suffix == "B").then(|| idx_str.parse::<usize>().ok())?
+                    let (idx_str, _) = rest.split_once('.')?;
+                    idx_str.parse::<usize>().ok()
                 })
                 .collect();
             layer_ids.sort_unstable();
             layer_ids.dedup();
 
             for layer_idx in layer_ids {
-                let b_view = st.tensor(&format!("layers.{layer_idx}.B"))?;
-                let shape = b_view.shape();
-                if shape.len() != 2 {
-                    bail!(
-                        "rank2 adapter {} layers.{layer_idx}.B has non-2D shape {shape:?}",
-                        path.display()
-                    );
+                let attn_prefix = format!("layers.{layer_idx}.attn");
+                let mlp_prefix = format!("layers.{layer_idx}.mlp");
+                let shared_prefix = format!("layers.{layer_idx}");
+
+                let attn_term = load_term_with_prefix(&st, path, &attn_prefix, *alpha)?;
+                let mlp_term = load_term_with_prefix(&st, path, &mlp_prefix, *alpha)?;
+                let shared_term = load_term_with_prefix(&st, path, &shared_prefix, *alpha)?;
+
+                if let Some(t) = attn_term {
+                    by_site.entry((layer_idx, BranchSite::Attn)).or_default().push(t);
+                } else if let Some(t) = shared_term.clone() {
+                    by_site.entry((layer_idx, BranchSite::Attn)).or_default().push(t);
                 }
-                let (hidden, rank) = (shape[0], shape[1]);
-                let b_vec = tensor_to_f32(&b_view)?;
-                let b_t = transpose_2d(&b_vec, hidden, rank);
 
-                let s_val = match st.tensor(&format!("layers.{layer_idx}.s")) {
-                    Ok(sv) => tensor_to_f32(&sv)?.first().copied().unwrap_or(1.0),
-                    Err(_) => 1.0,
-                };
-
-                // Optional asymmetric `layers.{L}.A` -> additive low-rank `y + (alpha*s)*((y @ A) @ B^T)`.
-                // Standard orthogonal diff (only `B` + `s`) -> `y - (alpha*s)*((y @ B) @ B^T)`.
-                let (left, signed_scale) = match st.tensor(&format!("layers.{layer_idx}.A")) {
-                    Ok(a_view) => {
-                        let a_vec = tensor_to_f32(&a_view)?;
-                        (a_vec, *alpha * s_val)
-                    }
-                    Err(_) => (b_vec, -(*alpha * s_val)),
-                };
-
-                by_layer.entry(layer_idx).or_default().push(Rank2LayerHostTerm {
-                    left,
-                    right_t: b_t,
-                    hidden,
-                    rank,
-                    signed_scale,
-                });
+                if let Some(t) = mlp_term {
+                    by_site.entry((layer_idx, BranchSite::Mlp)).or_default().push(t);
+                } else if let Some(t) = shared_term {
+                    by_site.entry((layer_idx, BranchSite::Mlp)).or_default().push(t);
+                }
             }
             loaded_count += 1;
         }
 
         Ok(Arc::new(Self {
-            by_layer,
+            by_site,
             adapter_count: loaded_count,
         }))
     }
 }
 
 struct CachedDeviceTerm {
-    left: UniquePtr<MlxArray>,
-    right_t: UniquePtr<MlxArray>,
+    left: Option<UniquePtr<MlxArray>>,
+    right_t: Option<UniquePtr<MlxArray>>,
     signed_scale: f32,
+    steering_bias: Option<UniquePtr<MlxArray>>,
 }
 
 struct ThreadRank2Cache {
     cache_salt: Option<String>,
     dtype: i32,
-    layers: HashMap<usize, Vec<CachedDeviceTerm>>,
+    by_site: HashMap<(usize, BranchSite), Vec<CachedDeviceTerm>>,
 }
 
 thread_local! {
     static DEVICE_CACHE: RefCell<Option<ThreadRank2Cache>> = const { RefCell::new(None) };
+    static CURRENT_LAYER_IDX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Apply all mingled Rank-2 output-projection diff terms bound to the active
-/// profile on `layer_idx`.
+/// Scoped RAII guard binding the current decoder `layer_idx` for models whose
+/// `TransformerBlock::forward` does not store `layer_idx` on the struct itself.
+pub struct LayerScopeGuard {
+    prev: Option<usize>,
+}
+
+impl Drop for LayerScopeGuard {
+    fn drop(&mut self) {
+        CURRENT_LAYER_IDX.with(|c| c.set(self.prev));
+    }
+}
+
+#[inline]
+pub fn enter_layer(layer_idx: usize) -> LayerScopeGuard {
+    let prev = CURRENT_LAYER_IDX.with(|c| c.replace(Some(layer_idx)));
+    LayerScopeGuard { prev }
+}
+
+/// Apply active Rank-2 / Heretic directional terms using the thread-local
+/// `layer_idx` set by [`enter_layer`] (zero-cost no-op when unset or inactive).
+#[inline]
+pub fn apply_active_rank2_current_layer(
+    site: BranchSite,
+    branch: UniquePtr<MlxArray>,
+) -> UniquePtr<MlxArray> {
+    match CURRENT_LAYER_IDX.with(|c| c.get()) {
+        Some(layer_idx) => apply_active_rank2_site(layer_idx, site, branch),
+        None => branch,
+    }
+}
+
+/// Apply all mingled Rank-2 / directional terms bound to `(layer_idx, site)`.
 ///
-/// Fast path: when no active profile or no terms exist for `layer_idx`,
+/// Fast path: when no active profile or no terms exist for `(layer_idx, site)`,
 /// returns `branch` untouched with zero GPU operations.
-pub fn apply_active_rank2(layer_idx: usize, branch: UniquePtr<MlxArray>) -> UniquePtr<MlxArray> {
+pub fn apply_active_rank2_site(
+    layer_idx: usize,
+    site: BranchSite,
+    branch: UniquePtr<MlxArray>,
+) -> UniquePtr<MlxArray> {
     let Some(profile) = super::current_profile() else {
         return branch;
     };
     let Some(set) = profile.rank2_adapters.as_ref() else {
         return branch;
     };
-    if !set.by_layer.contains_key(&layer_idx) {
+    let key = (layer_idx, site);
+    if !set.by_site.contains_key(&key) {
         return branch;
     }
 
@@ -213,52 +331,76 @@ pub fn apply_active_rank2(layer_idx: usize, branch: UniquePtr<MlxArray>) -> Uniq
             None => true,
         };
         if needs_rebuild {
-            let mut layers = HashMap::with_capacity(set.by_layer.len());
-            for (&lid, host_terms) in &set.by_layer {
+            let mut by_site = HashMap::with_capacity(set.by_site.len());
+            for (&k, host_terms) in &set.by_site {
                 let dev_terms = host_terms
                     .iter()
                     .map(|t| {
-                        let l_f32 = mlxcel_core::from_slice_f32(
-                            &t.left,
-                            &[t.hidden as i32, t.rank as i32],
-                        );
-                        let r_f32 = mlxcel_core::from_slice_f32(
-                            &t.right_t,
-                            &[t.rank as i32, t.hidden as i32],
-                        );
-                        let left = mlxcel_core::astype(&l_f32, dtype);
-                        let right_t = mlxcel_core::astype(&r_f32, dtype);
-                        mlxcel_core::eval(&left);
-                        mlxcel_core::eval(&right_t);
+                        let (left, right_t) = if t.rank > 0 && t.signed_scale != 0.0 {
+                            let l_f32 = mlxcel_core::from_slice_f32(
+                                &t.left,
+                                &[t.hidden as i32, t.rank as i32],
+                            );
+                            let r_f32 = mlxcel_core::from_slice_f32(
+                                &t.right_t,
+                                &[t.rank as i32, t.hidden as i32],
+                            );
+                            let left = mlxcel_core::astype(&l_f32, dtype);
+                            let right_t = mlxcel_core::astype(&r_f32, dtype);
+                            mlxcel_core::eval(&left);
+                            mlxcel_core::eval(&right_t);
+                            (Some(left), Some(right_t))
+                        } else {
+                            (None, None)
+                        };
+                        let steering_bias = t.steering_bias.as_ref().map(|bv| {
+                            let b_f32 = mlxcel_core::from_slice_f32(bv, &[1, 1, bv.len() as i32]);
+                            let b_cast = mlxcel_core::astype(&b_f32, dtype);
+                            mlxcel_core::eval(&b_cast);
+                            b_cast
+                        });
                         CachedDeviceTerm {
                             left,
                             right_t,
                             signed_scale: t.signed_scale,
+                            steering_bias,
                         }
                     })
                     .collect();
-                layers.insert(lid, dev_terms);
+                by_site.insert(k, dev_terms);
             }
             *cache_opt = Some(ThreadRank2Cache {
                 cache_salt: profile.adapter_cache_salt.clone(),
                 dtype,
-                layers,
+                by_site,
             });
         }
 
         let cache = cache_opt.as_ref().unwrap();
-        let Some(terms) = cache.layers.get(&layer_idx) else {
+        let Some(terms) = cache.by_site.get(&key) else {
             return branch;
         };
 
         let mut out = branch;
         for term in terms {
-            let proj = mlxcel_core::matmul(&out, &term.left);
-            let back = mlxcel_core::matmul(&proj, &term.right_t);
-            let scale_arr = mlxcel_core::full_f32(&[1], term.signed_scale, dtype);
-            let delta = mlxcel_core::multiply(&back, &scale_arr);
-            out = mlxcel_core::add(&out, &delta);
+            if let (Some(left), Some(right_t)) = (term.left.as_ref(), term.right_t.as_ref())
+                && term.signed_scale != 0.0
+            {
+                let proj = mlxcel_core::matmul(&out, left);
+                let back = mlxcel_core::matmul(&proj, right_t);
+                let scale_arr = mlxcel_core::full_f32(&[1], term.signed_scale, dtype);
+                let delta = mlxcel_core::multiply(&back, &scale_arr);
+                out = mlxcel_core::add(&out, &delta);
+            }
+            if let Some(bias) = term.steering_bias.as_ref() {
+                out = mlxcel_core::add(&out, bias);
+            }
         }
         out
     })
+}
+
+/// Legacy convenience wrapper (defaults to `BranchSite::Attn`).
+pub fn apply_active_rank2(layer_idx: usize, branch: UniquePtr<MlxArray>) -> UniquePtr<MlxArray> {
+    apply_active_rank2_site(layer_idx, BranchSite::Attn, branch)
 }

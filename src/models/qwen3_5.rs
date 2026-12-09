@@ -1419,12 +1419,20 @@ impl Qwen35DecoderLayer {
             }
         };
 
+        let r = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            r,
+        );
         let h = mlxcel_core::add(x, &r);
 
         let mlp_out = match &self.mlp {
             Qwen35MLPVariant::Dense(mlp) => mlp.forward(&self.post_attention_layernorm.forward(&h)),
             Qwen35MLPVariant::MoE(moe) => moe.forward(&self.post_attention_layernorm.forward(&h)),
         };
+        let mlp_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            mlp_out,
+        );
         mlxcel_core::add(&h, &mlp_out)
     }
 
@@ -1717,7 +1725,8 @@ impl Qwen35Model {
         // The only case needing a non-None SSM mask is resuming prefill after
         // partial generation, which is rare and can be added later.
 
-        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+        for (layer_idx, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
+            let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
             let mask = if layer.is_linear {
                 None
             } else {
@@ -1955,12 +1964,22 @@ impl Qwen35Model {
                     )
                 }
             };
+            let attention = crate::special::rank2_adapter::apply_active_rank2_site(
+                layer_idx,
+                crate::special::rank2_adapter::BranchSite::Attn,
+                attention,
+            );
             h = mlxcel_core::add(&h, &attention);
             let normed = layer.post_attention_layernorm.forward(&h);
             let mlp = match &layer.mlp {
                 Qwen35MLPVariant::Dense(mlp) => mlp.forward(&normed),
                 Qwen35MLPVariant::MoE(moe) => moe.forward(&normed),
             };
+            let mlp = crate::special::rank2_adapter::apply_active_rank2_site(
+                layer_idx,
+                crate::special::rank2_adapter::BranchSite::Mlp,
+                mlp,
+            );
             h = mlxcel_core::add(&h, &mlp);
         }
         let h = self.norm.forward(&h);
@@ -3731,7 +3750,8 @@ impl Qwen35Model {
         } else {
             None
         };
-        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+        for (layer_idx, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
+            let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
             let mask = if layer.is_linear {
                 None
             } else {

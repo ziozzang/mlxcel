@@ -590,6 +590,13 @@ impl BatchScheduler {
                  adapter configuration"
             );
         }
+        if !self.special_profile_compatible_with_active(seq.special_profile.as_ref()) {
+            self.release_sequence_caches(seq_id);
+            anyhow::bail!(
+                "handoff decode admission failed: the active batch runs a different special \
+                 adapter profile"
+            );
+        }
         if self.active_batch.add(seq).is_err() {
             // No room in the active batch: release the restored KV so the rejected
             // handoff does not leak a sequence or its pool blocks.

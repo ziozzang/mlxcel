@@ -126,7 +126,11 @@ impl BatchScheduler {
         let admission_open = self
             .prefill_queue
             .peek_lora_scales()
-            .is_none_or(|lora| self.lora_compatible_with_active(lora.as_ref()));
+            .is_none_or(|lora| self.lora_compatible_with_active(lora.as_ref()))
+            && self
+                .prefill_queue
+                .peek_special_profile()
+                .is_none_or(|prof| self.special_profile_compatible_with_active(prof.as_ref()));
         Some(BudgetState {
             budget,
             decode_rows: self.active_batch.len(),
@@ -305,6 +309,11 @@ impl BatchScheduler {
             }
             if let Some(lora) = self.prefill_queue.peek_lora_scales()
                 && !self.lora_compatible_with_active(lora.as_ref())
+            {
+                break;
+            }
+            if let Some(prof) = self.prefill_queue.peek_special_profile()
+                && !self.special_profile_compatible_with_active(prof.as_ref())
             {
                 break;
             }

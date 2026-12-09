@@ -3282,6 +3282,15 @@ impl DecoderLayer {
         verify_block: bool,
     ) -> UniquePtr<MlxArray> {
         let h_attn = self.post_attention_layernorm.forward(h_attn);
+        let h_attn = if layer_idx != usize::MAX {
+            crate::special::rank2_adapter::apply_active_rank2_site(
+                layer_idx,
+                crate::special::rank2_adapter::BranchSite::Attn,
+                h_attn,
+            )
+        } else {
+            h_attn
+        };
         timer.tick("post_attention_layernorm", &h_attn);
         let after_attn = mlxcel_core::add(x, &h_attn);
         timer.tick("attn_residual_add", &after_attn);
@@ -3297,6 +3306,15 @@ impl DecoderLayer {
         }
 
         let ffn_out = self.post_feedforward_layernorm.forward(&ffn_out);
+        let ffn_out = if layer_idx != usize::MAX {
+            crate::special::rank2_adapter::apply_active_rank2_site(
+                layer_idx,
+                crate::special::rank2_adapter::BranchSite::Mlp,
+                ffn_out,
+            )
+        } else {
+            ffn_out
+        };
         timer.tick("post_ffn_ln", &ffn_out);
         let after_ffn = mlxcel_core::add(&after_attn, &ffn_out);
         timer.tick("ffn_residual_add", &after_ffn);
