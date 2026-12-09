@@ -251,18 +251,27 @@ impl BatchScheduler {
         // Apply this request's runtime-LoRA snapshot before any forward it
         // triggers, the speculative burst's self-contained lifecycle
         // included (#1439).
+        crate::special::persona_cartridge::clear_pending_refusal();
         crate::special::set_active_profile(seq.special_profile.clone());
         self.ensure_lora_applied(seq.lora_scales.as_ref());
-        let seq = match self.try_speculative_burst(seq) {
-            // Burst (B=1 or batched) handled the request(s) end-to-end,
-            // or the scheduler took ownership of the sequence as a
-            // slice-slot grant waiter (issue #746).
-            None => return HeadAdmission::Started,
-            // Burst declined; route the returned head sequence through
-            // the classic prefill path. Any sibling rows that were
-            // collected into a declined window were re-routed by
-            // `try_speculative_burst` already.
-            Some(rejected_seq) => rejected_seq,
+        let has_persona_gate = seq
+            .special_profile
+            .as_ref()
+            .is_some_and(|p| p.persona_cartridge.is_some());
+        let seq = if has_persona_gate {
+            seq
+        } else {
+            match self.try_speculative_burst(seq) {
+                // Burst (B=1 or batched) handled the request(s) end-to-end,
+                // or the scheduler took ownership of the sequence as a
+                // slice-slot grant waiter (issue #746).
+                None => return HeadAdmission::Started,
+                // Burst declined; route the returned head sequence through
+                // the classic prefill path. Any sibling rows that were
+                // collected into a declined window were re-routed by
+                // `try_speculative_burst` already.
+                Some(rejected_seq) => rejected_seq,
+            }
         };
 
         let mut seq = seq;
@@ -974,6 +983,38 @@ impl BatchScheduler {
             }
             let cached = seq.already_cached_tokens;
             let result = seq.take_generation_result(&self.tokenizer, cached, None);
+            let _ = seq.response_tx.send(GenerateEvent::Done(result));
+            self.prompt_cache_seq_ctx.remove(&seq.seq_id);
+            self.release_sequence_caches(seq.seq_id);
+            self.batch_observability.record_sequence_completed();
+            return;
+        }
+        // Persona Cartridge 0-token Scope/Jailbreak gate: if prefill's `h_last`
+        // classified the prompt as OOS or Jailbreak, emit the canned safe refusal
+        // immediately without decoding a single model token.
+        if let Some((scope_class, refusal_text)) =
+            crate::special::persona_cartridge::take_pending_refusal()
+        {
+            tracing::info!(
+                seq_id = %seq.seq_id,
+                scope_class,
+                "persona cartridge blocked request at 0 decoded tokens"
+            );
+            let _ = seq.response_tx.send(GenerateEvent::Token(
+                refusal_text.clone(),
+                crate::server::model_provider::TokenMeta::default(),
+            ));
+            let result = build_generation_result_with_cache(
+                refusal_text,
+                seq.prompt_tokens.len(),
+                0,
+                seq.created_at.elapsed().as_millis() as u64,
+                seq.prefill_start
+                    .map(|t| (Instant::now() - t).as_millis() as u64)
+                    .unwrap_or(0),
+                seq.max_tokens,
+                seq.already_cached_tokens,
+            );
             let _ = seq.response_tx.send(GenerateEvent::Done(result));
             self.prompt_cache_seq_ctx.remove(&seq.seq_id);
             self.release_sequence_caches(seq.seq_id);

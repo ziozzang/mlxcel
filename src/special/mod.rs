@@ -10,6 +10,7 @@
 //! each feature to be submitted as an independent PR.
 
 pub mod decoding_policy;
+pub mod persona_cartridge;
 pub mod ple_overlay;
 pub mod rank2_adapter;
 pub mod registry;

@@ -136,6 +136,8 @@ pub struct ResolvedProfile {
     pub rank2_adapters: Option<Arc<super::rank2_adapter::Rank2AdapterSet>>,
     /// Resolved `(path, gamma, refusal_text)` for the Persona Cartridge, if any.
     pub resolved_persona: Option<(PathBuf, f32, String)>,
+    /// Pre-loaded Persona Cartridge (`W_scope/b_scope` + `L16..L32` CAA).
+    pub persona_cartridge: Option<Arc<super::persona_cartridge::PersonaCartridge>>,
 }
 
 struct RegistryState {
@@ -483,6 +485,24 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             }
         };
 
+        let persona_cartridge = persona.as_ref().and_then(|(path, gamma, refusal)| {
+            match super::persona_cartridge::PersonaCartridge::load(path, *gamma, refusal.clone()) {
+                Ok(cart) => {
+                    tracing::info!(
+                        profile = %name,
+                        caa_layers = cart.caa_by_layer.len(),
+                        gamma = cart.gamma,
+                        "loaded Persona Cartridge"
+                    );
+                    Some(cart)
+                }
+                Err(err) => {
+                    tracing::warn!(profile = %name, "failed to load Persona Cartridge: {err}");
+                    None
+                }
+            }
+        });
+
         let adapter_cache_salt = compute_adapter_cache_salt(&ple_paths, &rank2, persona.as_ref());
         out.insert(
             name.clone(),
@@ -497,6 +517,7 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
                 resolved_rank2: rank2,
                 rank2_adapters,
                 resolved_persona: persona,
+                persona_cartridge,
             }),
         );
     }

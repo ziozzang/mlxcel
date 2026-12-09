@@ -510,6 +510,11 @@ impl DecoderLayer {
         };
         trace::record("mlp branch", &branch);
         let out = self.mlp_hyper_connection.inject(&branch, &hidden, &inject);
+        let out = if self.is_trunk {
+            crate::special::persona_cartridge::apply_active_persona_caa(self.layer_idx, out)
+        } else {
+            out
+        };
         trace::record("after mlp", &out);
         out
     }
@@ -930,8 +935,11 @@ impl Qwen4ExpModel {
         streams: &MlxArray,
         decode_equivalent: bool,
     ) -> UniquePtr<MlxArray> {
-        self.hyper_connection_mixer
-            .collapse(streams, decode_equivalent)
+        let collapsed = self
+            .hyper_connection_mixer
+            .collapse(streams, decode_equivalent);
+        crate::special::persona_cartridge::evaluate_active_persona_gate(&collapsed);
+        collapsed
     }
 
     pub(crate) fn logits(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
