@@ -840,7 +840,7 @@ curl -X POST http://127.0.0.1:8000/v1/special/scan/loop_optimize \
 | **디코딩 정책 (`dual_temp`, `script_mask`, `default_reasoning_effort`)** | **모든 모델 100% 범용** |
 | **L2 NVMe 디스크 프롬프트 캐시 (`MLXCEL_DISK_CACHE_DIR`)** | **모든 모델 100% 범용** (Dense KV + Hybrid/SSM 스냅샷) |
 | **Rank-2 / Heretic · `ParamId` (`param_patches`) · 3모드 `/v1/special/scan` · 실시간 `monitors`** | `Qwen4Exp`(+VLM), `Llama3`, `Llama4`, `Qwen3`, `Qwen3Moe`, `Qwen3.5`, `Gemma3`(+VLM), `Gemma4`, 정적 Looped 3종(`Nanbeige`, `Inkling2`, `IQuestLoopCoder`) |
-| **동적 Looped Layer (`layer_loops`) & 자동 루프 최적화 (`/scan/loop_optimize`)** | `Qwen4Exp`(+VLM), `Qwen3.5`(+VLM), `Llama3`, `Qwen3`, `Qwen3Moe`, `Gemma3`(+VLM) |
+| **동적 Looped Layer (`layer_loops`) · 어댑티브 TTC (`adaptive_loops`) & 자동 루프 최적화 (`/scan/loop_optimize`)** | `Qwen4Exp`(+VLM), `Qwen3.5`(+VLM), `Llama3`, `Qwen3`, `Qwen3Moe`, `Gemma3`(+VLM) |
 | **N-gram PLE 오버레이 & 인서버 PLE 학습/언러닝/삭제** | `Qwen4Exp` (+VLM) 전용 (메모리 상주 PLE 및 **SSD 오프로딩 `ExternalPleTable`** 모두 동일 지원) |
 | **Persona Cartridge (0-토큰 OOS 게이트 + L16..L32 CAA)** | `Qwen4Exp` (+VLM) |
 
@@ -873,6 +873,43 @@ mlxcel-server \
 |---|---|---|
 | `MLXCEL_PLE_IO` | `mmap` | `direct` (언버퍼드 NVMe Direct I/O, 페이지 캐시 절약 권장), `mmap` (OS 페이지 캐시 활용), `ram` (전체 상주) |
 | `MLXCEL_PLE_CACHE_BYTES` | `536870912` (512 MiB) | 핫 N-gram 행을 메모리에 보관하는 LRU 캐시 예산 (예: `2147483648` = 2 GiB) |
+
+---
+
+## 14. 어댑티브 Test-Time Compute (`adaptive_loops`)
+
+단일 가상 모델 엔드포인트에서 **프리필 활성화 모니터 점수에 따라 요청별로 동적 루프 + Pseudo-mHC 깊이를 자동 분기**할 수 있습니다.
+- 단순 잡담/단답 (`score < min_score`): 기본 물리 깊이(예: 40L) 직진 — **디코드 오버헤드 0%**
+- 복합 추론/증명 (`score >= min_score`): 가장 높은 임계치를 만족하는 `adaptive_loops` 티어로 자동 승격(예: `40L → 44L` 또는 `48L`, Pseudo-mHC `mhc_beta: 0.25`) 후 KV/SSM 일관성을 유지한 채 디코드 실행
+- 응답 JSON의 `special_adaptive_loop` 필드에 `triggered`, `monitor`, `score`, `physical_layers`, `virtual_layers`, `layer_loops`가 자동 기록됩니다.
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/special/profiles \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "adaptive-ttc",
+    "monitors": [
+      {
+        "name": "hard_ttc",
+        "adapter": "hard_reasoning_router",
+        "threshold": 0.40,
+        "action": "flag"
+      }
+    ],
+    "adaptive_loops": [
+      {
+        "monitor": "hard_ttc",
+        "min_score": 0.40,
+        "layer_loops": [{ "start": 22, "end": 26, "repeats": 2, "mhc_beta": 0.25 }]
+      },
+      {
+        "monitor": "hard_ttc",
+        "min_score": 0.65,
+        "layer_loops": [{ "start": 22, "end": 26, "repeats": 3, "mhc_beta": 0.25 }]
+      }
+    ]
+  }'
+```
 
 ---
 
