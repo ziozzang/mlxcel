@@ -631,6 +631,9 @@ pub struct GenerationResult {
     /// batched burst, whose round loops return per-row tokens without per-row
     /// acceptance counters.
     pub speculative: Option<SpeculativeStats>,
+    /// Real-time activation monitor telemetry (`flag` / `block` / `steer`) when
+    /// the request's virtual profile attaches `monitors`.
+    pub special_monitors: Option<Vec<crate::special::monitor::MonitorResult>>,
 }
 
 // `pub` (not `pub(crate)`) so the offline interactive chat REPL

@@ -327,7 +327,11 @@ impl BatchScheduler {
             .iter_sequences()
             .next()
             .and_then(|seq| seq.special_profile.clone());
-        crate::special::set_active_profile(batch_special);
+        let has_monitors = batch_special.as_deref().is_some_and(|p| p.has_monitors());
+        if has_monitors {
+            crate::special::monitor::reset_decode_trace();
+        }
+        crate::special::set_active_profile(batch_special.clone());
         self.ensure_lora_applied(batch_lora.as_ref());
         self.batch_observability.record_decode_step(seq_ids.len());
 
@@ -338,6 +342,28 @@ impl BatchScheduler {
         // machine and always leaves the caches in the synchronous-decode
         // invariant on any teardown, so the fallback is bit-exact.
         self.run_decode_tick(seq_ids);
+        if has_monitors
+            && let Some(&first_seq) = seq_ids.first()
+        {
+            if let Some((monitor_name, _block_text)) = crate::special::monitor::finalize_pass(
+                first_seq,
+                batch_special.as_deref(),
+                "decode",
+            ) {
+                tracing::info!(
+                    seq_id = %first_seq,
+                    monitor = %monitor_name,
+                    "activation monitor triggered during decode; finishing sequence early"
+                );
+                if let Some(mut rows) = self.active_batch.get_rows_mut(&[first_seq])
+                    && let Some(seq) = rows.first_mut()
+                {
+                    let _ = seq
+                        .state
+                        .transition_to(SequenceState::Finished(FinishReason::Stop));
+                }
+            }
+        }
     }
 
     /// Raw synchronous decode dispatch for `seq_ids` (no observability

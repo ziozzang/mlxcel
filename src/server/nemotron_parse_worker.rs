@@ -144,6 +144,7 @@ pub(crate) fn nemotron_parse_generation_result(
         cached_tokens: 0,
         structured_output: None,
         speculative: None,
+        special_monitors: None,
     }
 }
 

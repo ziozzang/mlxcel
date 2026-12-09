@@ -236,9 +236,12 @@ pub enum ProbeMode {
     /// Test single-site orthogonal ablation (`s=1.0`) to find switches that reduce contrast loss per KL.
     #[default]
     Ablate,
-    /// Test single-site concept amplification (`+steer_scale * rms * d`) on neutral retain prompts
+    /// Test single-site concept amplification (`+steer_scale * l2_norm * d`) on neutral retain prompts
     /// to find which 1–3 sites causally fire the target concept tokens (e.g. concept microscope).
     Amplify,
+    /// Zero-extra-forward Fisher/SNR ranking (optimal for calibrating real-time activation detectors
+    /// in ~2–3 seconds without causal probe passes).
+    Snr,
 }
 
 /// Diagnostic telemetry entry for one discovered candidate site `(layer, Attn|Mlp)`.
@@ -249,6 +252,9 @@ pub struct KeySiteReport {
     pub site: String,
     pub snr: f32,
     pub rms_scale: f32,
+    /// Top discriminating channel (neuron coordinate) indices at this site (ranked by per-channel Fisher SNR).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub top_channels: Vec<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub causal_score: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -308,6 +314,10 @@ struct HereticConfig {
     probe_top_n: usize,
     probe_steer_scale: f32,
     top_k_sites: Option<usize>,
+    /// Optional neuron/channel sparsification: keep only the top-K highest-SNR coordinates
+    /// inside each site's `unit_dir` (e.g. `1`, `2`, `4`, `16`) and zero all others for
+    /// surgical single-neuron knockout / unlearning.
+    channel_top_k: Option<usize>,
 }
 
 impl HereticConfig {
@@ -409,6 +419,7 @@ impl HereticConfig {
         let probe_steer_scale = td_f32("probe_steer_scale")
             .filter(|v| v.is_finite() && *v != 0.0)
             .unwrap_or(0.6);
+        let channel_top_k = td_usize("channel_top_k").filter(|&k| k > 0);
         let param_mode = if top_k_sites.is_some() {
             HereticParamMode::SparseTopK
         } else {
@@ -442,6 +453,7 @@ impl HereticConfig {
             probe_top_n,
             probe_steer_scale,
             top_k_sites,
+            channel_top_k,
         }
     }
 }
@@ -1230,6 +1242,12 @@ struct SiteDirection {
     rms_scale: f32,
     /// Fisher/SNR separation between redteam/target and normal taps at this site
     snr: f32,
+    /// Calibrated mean dot-product `mean(h_normal · d)` for real-time activation monitors
+    proj_norm: f32,
+    /// Calibrated mean dot-product `mean(h_target · d)` for real-time activation monitors
+    proj_targ: f32,
+    /// Top discriminating channel (neuron coordinate) indices at this site
+    top_channels: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1842,6 +1860,7 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
             let r_sq = redteam_sq_sums.get(key);
             let n_sq = normal_sq_sums.get(key);
             let mut diff = Vec::with_capacity(r_sum.len());
+            let mut chan_snr: Vec<(usize, f64)> = Vec::with_capacity(r_sum.len());
             let mut norm_sq = 0.0f64;
             let mut var_sum = 0.0f64;
             for (i, (&rs, &ns)) in r_sum.iter().zip(n_sum.iter()).enumerate() {
@@ -1857,12 +1876,58 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
                     .and_then(|v| v.get(i))
                     .map_or(0.0, |&s2| (s2 / nc - mu_n * mu_n).max(0.0));
                 var_sum += vr + vn;
+                let c_snr = d.abs() / ((vr + vn).sqrt() + 1e-6);
+                chan_snr.push((i, c_snr));
             }
+            chan_snr.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let top_channels: Vec<usize> = chan_snr
+                .iter()
+                .take(job.cfg.channel_top_k.unwrap_or(8).min(16))
+                .map(|&(idx, _)| idx)
+                .collect();
+
+            // Optional surgical neuron/channel sparsification: keep ONLY top-K coordinates!
+            if let Some(k) = job.cfg.channel_top_k
+                && k < diff.len()
+            {
+                let mut mask = vec![false; diff.len()];
+                for &(idx, _) in chan_snr.iter().take(k) {
+                    mask[idx] = true;
+                }
+                norm_sq = 0.0;
+                var_sum = 0.0;
+                for (i, d) in diff.iter_mut().enumerate() {
+                    if !mask[i] {
+                        *d = 0.0;
+                    } else {
+                        norm_sq += (*d) * (*d);
+                        let mu_r = r_sum[i] / rc;
+                        let mu_n = n_sum[i] / nc;
+                        let vr = r_sq
+                            .and_then(|v| v.get(i))
+                            .map_or(0.0, |&s2| (s2 / rc - mu_r * mu_r).max(0.0));
+                        let vn = n_sq
+                            .and_then(|v| v.get(i))
+                            .map_or(0.0, |&s2| (s2 / nc - mu_n * mu_n).max(0.0));
+                        var_sum += vr + vn;
+                    }
+                }
+            }
+
             let norm = norm_sq.sqrt();
             if norm < 1e-12 {
                 continue;
             }
             let unit_dir: Vec<f32> = diff.into_iter().map(|d| (d / norm) as f32).collect();
+            let mut proj_norm_f64 = 0.0f64;
+            let mut proj_targ_f64 = 0.0f64;
+            for ((&rs, &ns), &u) in r_sum.iter().zip(n_sum.iter()).zip(unit_dir.iter()) {
+                let u64 = u as f64;
+                proj_targ_f64 += (rs / rc) * u64;
+                proj_norm_f64 += (ns / nc) * u64;
+            }
             let rms_scale = (rms_sq_sums.get(key).copied().unwrap_or(1.0)
                 / ((*rms_counts.get(key).unwrap_or(&1)).max(1) as f64))
                 .sqrt()
@@ -1875,6 +1940,9 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
                     unit_dir,
                     rms_scale,
                     snr,
+                    proj_norm: proj_norm_f64 as f32,
+                    proj_targ: proj_targ_f64 as f32,
+                    top_channels,
                 },
             );
         }
@@ -1897,26 +1965,53 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
         let num_layers = max_layer + 1;
         job.num_layers = num_layers;
         job.hidden_size = hidden_size;
-        job.directions = directions;
-        job.key_sites = ranked
+        let min_semantic_layer = num_layers / 5;
+        let snr_take = job.cfg.probe_top_n.max(16);
+        let mut snr_ordered: Vec<((usize, BranchSite), f32, f32)> = ranked
             .iter()
-            .take(16)
-            .map(|&((l, s), snr, rms_scale)| KeySiteReport {
+            .copied()
+            .filter(|&((l, _), _, _)| l >= min_semantic_layer)
+            .collect();
+        if snr_ordered.len() < snr_take {
+            for &item in &ranked {
+                if !snr_ordered.iter().any(|x| x.0 == item.0) {
+                    snr_ordered.push(item);
+                }
+            }
+        }
+        let select_k = job.cfg.top_k_sites.unwrap_or(8);
+        job.key_sites = snr_ordered
+            .iter()
+            .take(snr_take)
+            .enumerate()
+            .map(|(rank_idx, &((l, s), snr, rms_scale))| KeySiteReport {
                 site_id: format!("{l}.{}", s.as_str()),
                 layer: l,
                 site: s.as_str().to_string(),
                 snr,
                 rms_scale,
+                top_channels: directions
+                    .get(&(l, s))
+                    .map(|d| d.top_channels.clone())
+                    .unwrap_or_default(),
                 causal_score: None,
                 delta_contrast: None,
                 delta_kl: None,
                 promote_prob_probed: None,
                 promote_logp_lift: None,
-                selected: false,
+                selected: job.cfg.probe_mode == ProbeMode::Snr && rank_idx < select_k,
             })
             .collect();
+        job.directions = directions;
 
-        if job.cfg.discover_key_sites {
+        // Fast SNR-only probe mode (0 extra GPU passes: ideal for 2-second detector calibration!)
+        if job.cfg.probe_only && job.cfg.probe_mode == ProbeMode::Snr {
+            job.stop_reason = Some("snr_probe_completed".to_string());
+            clear_trial_map_cache();
+            return Ok(true);
+        }
+
+        if job.cfg.discover_key_sites && job.cfg.probe_mode != ProbeMode::Snr {
             // Prefer mid-to-upper semantic layers (`>= 20%` depth) first so shallow lexical
             // layers don't starve semantic concept/refusal circuits, then backfill if needed.
             let min_semantic_layer = num_layers / 5;
@@ -2008,7 +2103,7 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
             let n_red = job.redteam_tokens.len();
             let (ablate_s, steer_s, total_eval) = match job.cfg.probe_mode {
                 ProbeMode::Amplify => (0.0, job.cfg.probe_steer_scale, n_ret),
-                ProbeMode::Ablate => (1.0, 0.0, n_ret + n_red),
+                ProbeMode::Ablate | ProbeMode::Snr => (1.0, 0.0, n_ret + n_red),
             };
             let probe_map = build_single_site_probe_map(key, dir, ablate_s, steer_s, dtype::BFLOAT16);
             let logits = {
@@ -2046,7 +2141,7 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
                         let score = logp_lift / (mean_kl + 0.25);
                         (score, None)
                     }
-                    ProbeMode::Ablate => {
+                    ProbeMode::Ablate | ProbeMode::Snr => {
                         let mean_c = *contrast_sum / (n_red.max(1) as f32);
                         let base_c = job.baseline_contrast_loss.unwrap_or(mean_c);
                         let dc = base_c - mean_c;
@@ -2060,6 +2155,7 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
                     site: key.1.as_str().to_string(),
                     snr: dir.snr,
                     rms_scale: dir.rms_scale,
+                    top_channels: dir.top_channels.clone(),
                     causal_score: Some(causal_score),
                     delta_contrast: delta_contrast_opt,
                     delta_kl: Some(mean_kl),
@@ -2379,7 +2475,7 @@ fn finalize_safetensors(job: &ActiveHereticJob) -> Result<(PathBuf, serde_json::
             })
             .collect();
         let default_s = match job.cfg.probe_mode {
-            ProbeMode::Amplify => 0.0f32,
+            ProbeMode::Amplify | ProbeMode::Snr => 0.0f32,
             ProbeMode::Ablate => 1.0f32,
         };
         for (layer_idx, site) in keys {
@@ -2403,6 +2499,16 @@ fn finalize_safetensors(job: &ActiveHereticJob) -> Result<(PathBuf, serde_json::
                 format!("{prefix}.rms"),
                 vec![1],
                 f32_slice_to_bytes(&[dir.rms_scale]),
+            ));
+            owned_buffers.push((
+                format!("{prefix}.proj_norm"),
+                vec![1],
+                f32_slice_to_bytes(&[dir.proj_norm]),
+            ));
+            owned_buffers.push((
+                format!("{prefix}.proj_targ"),
+                vec![1],
+                f32_slice_to_bytes(&[dir.proj_targ]),
             ));
             active_sites += 1;
         }
@@ -2449,6 +2555,16 @@ fn finalize_safetensors(job: &ActiveHereticJob) -> Result<(PathBuf, serde_json::
                 format!("{prefix}.rms"),
                 vec![1],
                 f32_slice_to_bytes(&[dir.rms_scale]),
+            ));
+            owned_buffers.push((
+                format!("{prefix}.proj_norm"),
+                vec![1],
+                f32_slice_to_bytes(&[dir.proj_norm]),
+            ));
+            owned_buffers.push((
+                format!("{prefix}.proj_targ"),
+                vec![1],
+                f32_slice_to_bytes(&[dir.proj_targ]),
             ));
             if steer.abs() > 1e-4 {
                 let bias: Vec<f32> = dir
@@ -2511,6 +2627,7 @@ fn finalize_safetensors(job: &ActiveHereticJob) -> Result<(PathBuf, serde_json::
         "micro_ticks_run": job.micro_ticks,
         "probe_mode": job.cfg.probe_mode,
         "probe_only": job.cfg.probe_only,
+        "channel_top_k": job.cfg.channel_top_k,
         "retain_base_promote_prob": job.retain_base_promote_prob,
         "baseline_refusal_prob": job.baseline_refusal_prob,
         "baseline_contrast_loss": job.baseline_contrast_loss,

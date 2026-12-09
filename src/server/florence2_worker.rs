@@ -277,6 +277,7 @@ pub(crate) fn florence2_generation_result(
         // Florence-2 decodes inside one model-owned call with no drafter
         // (#1314).
         speculative: None,
+        special_monitors: None,
     }
 }
 

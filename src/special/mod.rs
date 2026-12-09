@@ -13,6 +13,7 @@ pub mod decoding_policy;
 pub mod disk_cache;
 pub mod finetune;
 pub mod heretic_trainer;
+pub mod monitor;
 pub mod persona_cartridge;
 pub mod ple_overlay;
 pub mod ple_trainer;
@@ -24,6 +25,7 @@ use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
 pub use decoding_policy::{DecodingPolicySpec, DualTempSpec, ScriptMaskSpec};
+pub use monitor::{MonitorAction, MonitorBinding, MonitorResult};
 pub use registry::{
     AdapterEntry, AdapterKind, LayerLoopSpec, ProfileSpec, Rank2Binding, ResolvedProfile,
     SpecialConfigFile, SpecialRegistry, expand_layer_loops,

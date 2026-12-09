@@ -625,6 +625,16 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         Method::POST,
         post(crate::special::routes::post_disk_cache_clear),
     ));
+    inventory.push(reg(
+        "/v1/special/monitors",
+        Method::GET,
+        get(crate::special::routes::get_monitors_telemetry),
+    ));
+    inventory.push(reg(
+        "/v1/special/monitors/clear",
+        Method::POST,
+        post(crate::special::routes::post_monitors_clear),
+    ));
 
     // Health check
     inventory.push(reg("/health", Method::GET, get(routes::health_check)));

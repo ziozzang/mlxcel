@@ -281,12 +281,12 @@ impl BatchScheduler {
         // triggers, the speculative burst's self-contained lifecycle
         // included (#1439).
         crate::special::persona_cartridge::clear_pending_refusal();
+        crate::special::monitor::reset_trace();
         crate::special::set_active_profile(seq.special_profile.clone());
         self.ensure_lora_applied(seq.lora_scales.as_ref());
-        let bypass_speculative = seq
-            .special_profile
-            .as_ref()
-            .is_some_and(|p| p.persona_cartridge.is_some() || p.has_layer_loops());
+        let bypass_speculative = seq.special_profile.as_ref().is_some_and(|p| {
+            p.persona_cartridge.is_some() || p.has_layer_loops() || p.has_monitors()
+        });
         let seq = if bypass_speculative {
             seq
         } else {
@@ -1026,6 +1026,41 @@ impl BatchScheduler {
             }
             let cached = seq.already_cached_tokens;
             let result = seq.take_generation_result(&self.tokenizer, cached, None);
+            let _ = seq.response_tx.send(GenerateEvent::Done(result));
+            self.prompt_cache_seq_ctx.remove(&seq.seq_id);
+            self.release_sequence_caches(seq.seq_id);
+            self.batch_observability.record_sequence_completed();
+            return;
+        }
+        // Real-time Activation Monitor check (flag / block / steer): finalizes
+        // prefill activation scores for this sequence, logs triggered alerts, and
+        // blocks immediately at 0 decoded tokens if any `action == block` monitor fired.
+        if let Some((monitor_name, block_text)) = crate::special::monitor::finalize_pass(
+            seq.seq_id,
+            seq.special_profile.as_deref(),
+            "prefill",
+        ) {
+            tracing::info!(
+                seq_id = %seq.seq_id,
+                monitor = %monitor_name,
+                "activation monitor blocked request at 0 decoded tokens"
+            );
+            let _ = seq.response_tx.send(GenerateEvent::Token(
+                block_text.clone(),
+                crate::server::model_provider::TokenMeta::default(),
+            ));
+            let mut result = build_generation_result_with_cache(
+                block_text,
+                seq.prompt_tokens.len(),
+                0,
+                seq.created_at.elapsed().as_millis() as u64,
+                seq.prefill_start
+                    .map(|t| (Instant::now() - t).as_millis() as u64)
+                    .unwrap_or(0),
+                seq.max_tokens,
+                seq.already_cached_tokens,
+            );
+            result.special_monitors = crate::special::monitor::take_sequence_report(seq.seq_id);
             let _ = seq.response_tx.send(GenerateEvent::Done(result));
             self.prompt_cache_seq_ctx.remove(&seq.seq_id);
             self.release_sequence_caches(seq.seq_id);

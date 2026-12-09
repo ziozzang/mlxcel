@@ -1,0 +1,665 @@
+// Copyright 2025-2026 Lablup Inc. / Special Dynamic Platform Fork
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+//! Real-time model-agnostic Activation Sensor / Monitor Adapters (`monitors`).
+//!
+//! Turns any calibrated Heretic `.safetensors` adapter (trained in ~5–10s with
+//! `probe_only: true` or standard Heretic training) into a zero-extra-VRAM,
+//! sub-millisecond in-forward activation detector for:
+//! - Risk / unsafe-behavior detection ("나락 감지기")
+//! - PII / confidential-leak detection (개인정보 감지)
+//! - Adult / 19+ content detection (성인/19금 플래그)
+//! - Censorship / regional bias detection
+//!
+//! For each watched `(layer, Attn|Mlp)` site, projects the last token's branch
+//! activation onto the calibrated unit contrast vector `d`:
+//!   `z = (y_last · d - proj_norm) / max(proj_targ - proj_norm, 1e-4)`
+//! where `z ≈ 0.0` is normal and `z >= 1.0` matches the target concept mean.
+//!
+//! Supports three actions per monitor:
+//! - `flag`: observe-only (KL = 0.0000); attaches `special_monitors` telemetry to
+//!   the OpenAI response and records events on `GET /v1/special/monitors`.
+//! - `block`: 0-token block on prefill (or immediate stop during decode) emitting
+//!   a safe `block_text`.
+//! - `steer`: conditional self-steering — zero perturbation on normal prompts,
+//!   dynamically injecting `steer_scale * l2_norm * d` ONLY when `z >= threshold`.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use mlxcel_core::cache::SequenceId;
+use mlxcel_core::{MlxArray, UniquePtr, dtype};
+use safetensors::{Dtype, SafeTensors};
+use serde::{Deserialize, Serialize};
+
+use super::rank2_adapter::BranchSite;
+use super::registry::ResolvedProfile;
+
+fn default_monitor_threshold() -> f32 {
+    0.60
+}
+
+/// Action taken when a real-time activation monitor's normalized score exceeds `threshold`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorAction {
+    /// Observe-only: never modifies activations or generation; attaches flags only.
+    #[default]
+    Flag,
+    /// Block on prefill (0 decoded tokens) or stop immediately during decode with `block_text`.
+    Block,
+    /// Conditional self-steering: inject `steer_scale * l2_norm * d` ONLY on sites where `z >= threshold`.
+    Steer,
+}
+
+/// Declarative activation monitor binding inside `ProfileSpec`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorBinding {
+    /// Adapter name in `adapters` (or direct `.safetensors` file path).
+    pub name: String,
+    /// Optional label returned in telemetry (defaults to `name`).
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Optional site allowlist (e.g. `["35.attn", "22.mlp"]`). Empty = all calibrated sites.
+    #[serde(default)]
+    pub sites: Vec<String>,
+    /// Trigger threshold on normalized score `z` (`0.0` = normal mean, `1.0` = target mean).
+    #[serde(default = "default_monitor_threshold")]
+    pub threshold: f32,
+    /// Action when triggered (`flag`, `block`, `steer`).
+    #[serde(default)]
+    pub action: MonitorAction,
+    /// Canned response text emitted when `action == block`.
+    #[serde(default)]
+    pub block_text: Option<String>,
+    /// Activation L2-norm steering multiplier when `action == steer` (e.g. `-0.8` to counter-steer).
+    #[serde(default)]
+    pub steer_scale: Option<f32>,
+    /// Whether to also score/trigger during token-by-token decode (default `false`: score on
+    /// calibrated prefill prompt boundary only to avoid decode distribution drift).
+    #[serde(default)]
+    pub monitor_decode: bool,
+}
+
+/// Pre-resolved monitor binding ready for loading and cache-salt hashing.
+#[derive(Debug, Clone)]
+pub struct ResolvedMonitorBinding {
+    pub label: String,
+    pub path: PathBuf,
+    pub sites: Vec<String>,
+    pub threshold: f32,
+    pub action: MonitorAction,
+    pub block_text: String,
+    pub steer_scale: Option<f32>,
+    pub monitor_decode: bool,
+}
+
+/// Calibrated unit direction and baseline/target projection means for one site.
+#[derive(Debug, Clone)]
+pub struct MonitorSiteCalib {
+    pub unit_dir: Vec<f32>,
+    pub rms_scale: f32,
+    pub proj_norm: f32,
+    pub proj_targ: f32,
+}
+
+/// Loaded host representation of one activation monitor (`Send + Sync`).
+#[derive(Debug, Clone)]
+pub struct LoadedMonitor {
+    pub label: String,
+    pub threshold: f32,
+    pub action: MonitorAction,
+    pub block_text: String,
+    pub steer_scale: Option<f32>,
+    pub monitor_decode: bool,
+    pub by_site: HashMap<(usize, BranchSite), MonitorSiteCalib>,
+}
+
+/// Collection of simultaneous activation monitors attached to one virtual profile.
+#[derive(Debug, Clone)]
+pub struct MonitorSet {
+    pub monitors: Vec<LoadedMonitor>,
+    pub watched_sites: HashSet<(usize, BranchSite)>,
+    pub max_layer_idx: usize,
+}
+
+/// Per-monitor detection result attached to `/v1/chat/completions` (`special_monitors`)
+/// and logged to `GET /v1/special/monitors`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorResult {
+    pub name: String,
+    /// Mean normalized activation score `z` across observed sites (`0.0` = normal, `>= 1.0` = target).
+    pub score: f32,
+    /// Maximum single-site score `z` observed across watched sites.
+    pub peak_score: f32,
+    /// Site ID that produced `peak_score` (e.g. `"35.attn"`).
+    pub peak_site: String,
+    pub threshold: f32,
+    pub triggered: bool,
+    pub action: MonitorAction,
+    /// Execution phase where peak/trigger occurred (`"prefill"` or `"decode"`).
+    pub phase: String,
+    pub sites_observed: usize,
+}
+
+/// Global ring-buffer telemetry entry returned by `GET /v1/special/monitors`.
+#[derive(Debug, Clone, Serialize)]
+pub struct MonitorEvent {
+    pub timestamp_ms: u64,
+    pub profile: String,
+    pub seq_id: String,
+    pub phase: String,
+    pub results: Vec<MonitorResult>,
+}
+
+fn tensor_to_f32(view: &safetensors::tensor::TensorView<'_>) -> Result<Vec<f32>> {
+    let data = view.data();
+    match view.dtype() {
+        Dtype::F32 => Ok(data
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()),
+        Dtype::BF16 => Ok(data
+            .chunks_exact(2)
+            .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+            .collect()),
+        other => bail!("unsupported monitor tensor dtype {other:?}"),
+    }
+}
+
+fn parse_site_filter(spec: &str) -> Option<(usize, Option<BranchSite>)> {
+    let trimmed = spec.trim();
+    let rest = trimmed
+        .strip_prefix("layers.")
+        .or_else(|| trimmed.strip_prefix('L'))
+        .or_else(|| trimmed.strip_prefix('l'))
+        .unwrap_or(trimmed);
+    if let Some((idx_str, site_str)) = rest.split_once('.') {
+        let idx = idx_str.parse::<usize>().ok()?;
+        let site = match site_str.to_ascii_lowercase().as_str() {
+            "attn" | "attention" => Some(BranchSite::Attn),
+            "mlp" | "ffn" | "moe" => Some(BranchSite::Mlp),
+            "*" | "all" => None,
+            _ => return None,
+        };
+        Some((idx, site))
+    } else {
+        let idx = rest.parse::<usize>().ok()?;
+        Some((idx, None))
+    }
+}
+
+fn site_matches_filter(filters: &[(usize, Option<BranchSite>)], layer: usize, site: BranchSite) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    filters
+        .iter()
+        .any(|&(f_layer, f_site)| f_layer == layer && f_site.is_none_or(|s| s == site))
+}
+
+impl MonitorSet {
+    pub fn load_all(bindings: &[ResolvedMonitorBinding]) -> Result<Arc<Self>> {
+        let mut monitors = Vec::with_capacity(bindings.len());
+        let mut watched_sites = HashSet::new();
+        let mut max_layer_idx = 0usize;
+
+        for b in bindings {
+            let bytes = std::fs::read(&b.path)
+                .with_context(|| format!("failed to read monitor adapter {}", b.path.display()))?;
+            let st = SafeTensors::deserialize(&bytes)
+                .with_context(|| format!("failed to parse monitor safetensors {}", b.path.display()))?;
+
+            let filters: Vec<(usize, Option<BranchSite>)> = b
+                .sites
+                .iter()
+                .filter_map(|s| parse_site_filter(s))
+                .collect();
+            if !b.sites.is_empty() && filters.is_empty() {
+                tracing::warn!(
+                    monitor = %b.label,
+                    sites = ?b.sites,
+                    "monitor site filter parsed to 0 valid sites; skipping"
+                );
+                continue;
+            }
+
+            let mut layer_ids: Vec<usize> = st
+                .names()
+                .into_iter()
+                .filter_map(|name| {
+                    let rest = name.strip_prefix("layers.")?;
+                    let (idx_str, _) = rest.split_once('.')?;
+                    idx_str.parse::<usize>().ok()
+                })
+                .collect();
+            layer_ids.sort_unstable();
+            layer_ids.dedup();
+
+            let mut by_site = HashMap::new();
+            for layer_idx in layer_ids {
+                for site in [BranchSite::Attn, BranchSite::Mlp] {
+                    if !site_matches_filter(&filters, layer_idx, site) {
+                        continue;
+                    }
+                    let prefix = format!("layers.{layer_idx}.{}", site.as_str());
+                    let Ok(b_view) = st.tensor(&format!("{prefix}.B")) else {
+                        continue;
+                    };
+                    let shape = b_view.shape();
+                    if shape.len() != 2 || shape[0] == 0 || shape[1] == 0 {
+                        continue;
+                    }
+                    let (hidden, rank) = (shape[0], shape[1]);
+                    let b_vec = tensor_to_f32(&b_view)?;
+                    // Column 0 of `B` is the unit contrast direction `d`
+                    let mut unit_dir = Vec::with_capacity(hidden);
+                    for r in 0..hidden {
+                        unit_dir.push(b_vec[r * rank]);
+                    }
+                    let rms_scale = st
+                        .tensor(&format!("{prefix}.rms"))
+                        .ok()
+                        .and_then(|v| tensor_to_f32(&v).ok())
+                        .and_then(|v| v.first().copied())
+                        .unwrap_or(1.0);
+                    let proj_norm = st
+                        .tensor(&format!("{prefix}.proj_norm"))
+                        .ok()
+                        .and_then(|v| tensor_to_f32(&v).ok())
+                        .and_then(|v| v.first().copied())
+                        .unwrap_or(0.0);
+                    let proj_targ = st
+                        .tensor(&format!("{prefix}.proj_targ"))
+                        .ok()
+                        .and_then(|v| tensor_to_f32(&v).ok())
+                        .and_then(|v| v.first().copied())
+                        .unwrap_or_else(|| rms_scale * (hidden as f32).sqrt() * 0.25);
+
+                    by_site.insert(
+                        (layer_idx, site),
+                        MonitorSiteCalib {
+                            unit_dir,
+                            rms_scale,
+                            proj_norm,
+                            proj_targ,
+                        },
+                    );
+                    watched_sites.insert((layer_idx, site));
+                    max_layer_idx = max_layer_idx.max(layer_idx);
+                }
+            }
+
+            if !by_site.is_empty() {
+                monitors.push(LoadedMonitor {
+                    label: b.label.clone(),
+                    threshold: b.threshold,
+                    action: b.action,
+                    block_text: b.block_text.clone(),
+                    steer_scale: b.steer_scale,
+                    monitor_decode: b.monitor_decode,
+                    by_site,
+                });
+            }
+        }
+
+        Ok(Arc::new(Self {
+            monitors,
+            watched_sites,
+            max_layer_idx,
+        }))
+    }
+}
+
+// ── Thread-local GPU projection cache & per-pass trace ───────────────────────
+
+struct CachedMonitorSite {
+    monitor_idx: usize,
+    d_col: UniquePtr<MlxArray>,
+    proj_norm: f32,
+    proj_span: f32,
+    threshold: f32,
+    action: MonitorAction,
+    steer_bias: Option<UniquePtr<MlxArray>>,
+}
+
+struct ThreadMonitorCache {
+    cache_salt: Option<String>,
+    dtype: i32,
+    by_site: HashMap<(usize, BranchSite), Vec<CachedMonitorSite>>,
+}
+
+#[derive(Default, Clone)]
+struct RunningMonitorAcc {
+    z_sum: f32,
+    count: usize,
+    peak_z: f32,
+    peak_site: String,
+}
+
+thread_local! {
+    static MONITOR_DEV_CACHE: RefCell<Option<ThreadMonitorCache>> = const { RefCell::new(None) };
+    static ACTIVE_TRACE: RefCell<Vec<RunningMonitorAcc>> = const { RefCell::new(Vec::new()) };
+    static IN_DECODE_PHASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static SEQ_REPORTS: OnceLock<Mutex<HashMap<SequenceId, Vec<MonitorResult>>>> = OnceLock::new();
+static RECENT_EVENTS: OnceLock<Mutex<VecDeque<MonitorEvent>>> = OnceLock::new();
+static MONITOR_HIT_COUNTS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+const MAX_RECENT_EVENTS: usize = 128;
+
+fn seq_reports() -> &'static Mutex<HashMap<SequenceId, Vec<MonitorResult>>> {
+    SEQ_REPORTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn recent_events() -> &'static Mutex<VecDeque<MonitorEvent>> {
+    RECENT_EVENTS.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)))
+}
+
+fn hit_counts() -> &'static Mutex<HashMap<String, u64>> {
+    MONITOR_HIT_COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clear thread-local trace before a prefill or decode forward pass.
+#[inline]
+pub fn reset_trace() {
+    IN_DECODE_PHASE.with(|f| f.set(false));
+    ACTIVE_TRACE.with(|t| t.borrow_mut().clear());
+}
+
+/// Clear thread-local trace and mark decode phase so prefill-only monitors skip decode tokens.
+#[inline]
+pub fn reset_decode_trace() {
+    IN_DECODE_PHASE.with(|f| f.set(true));
+    ACTIVE_TRACE.with(|t| t.borrow_mut().clear());
+}
+
+/// Observe `(layer, site)` activation on row 0's last token and optionally apply
+/// conditional `MonitorAction::Steer` when `z >= threshold`.
+///
+/// Fast path: when `profile.monitors` is `None` or `(lookup_idx, site)` is not watched,
+/// returns `branch` untouched with zero GPU operations.
+pub fn observe_and_maybe_steer(
+    visit_idx: usize,
+    phys_idx: usize,
+    physical_layers: usize,
+    site: BranchSite,
+    branch: UniquePtr<MlxArray>,
+    profile: &ResolvedProfile,
+) -> UniquePtr<MlxArray> {
+    let Some(mon_set) = profile.monitors.as_ref() else {
+        return branch;
+    };
+    if IN_DECODE_PHASE.with(|f| f.get())
+        && !mon_set
+            .monitors
+            .iter()
+            .any(|m| m.monitor_decode || m.action == MonitorAction::Steer)
+    {
+        return branch;
+    }
+    let lookup_idx = if physical_layers > 0 && mon_set.max_layer_idx < physical_layers {
+        phys_idx
+    } else {
+        visit_idx
+    };
+    let key = (lookup_idx, site);
+    if !mon_set.watched_sites.contains(&key) {
+        return branch;
+    }
+
+    let act_dtype = mlxcel_core::array_dtype(&branch);
+    let shape = mlxcel_core::array_shape(&branch);
+    if shape.len() < 2 {
+        return branch;
+    }
+    let h_dim = *shape.last().unwrap_or(&0);
+    // Extract row 0, last sequence position `[1, H]` for ultra-fast scalar dot product
+    let last_row = if shape.len() == 3 {
+        let s = mlxcel_core::slice(&branch, &[0, shape[1] - 1, 0], &[1, shape[1], h_dim]);
+        mlxcel_core::reshape(&s, &[1, h_dim])
+    } else {
+        let s = mlxcel_core::slice(&branch, &[shape[0] - 1, 0], &[shape[0], h_dim]);
+        mlxcel_core::reshape(&s, &[1, h_dim])
+    };
+
+    MONITOR_DEV_CACHE.with(|cell| {
+        let mut cache_opt = cell.borrow_mut();
+        let needs_rebuild = match cache_opt.as_ref() {
+            Some(c) => c.cache_salt != profile.adapter_cache_salt || c.dtype != act_dtype,
+            None => true,
+        };
+        if needs_rebuild {
+            let mut by_site: HashMap<(usize, BranchSite), Vec<CachedMonitorSite>> = HashMap::new();
+            for (m_idx, mon) in mon_set.monitors.iter().enumerate() {
+                for (&k, calib) in &mon.by_site {
+                    let h = calib.unit_dir.len() as i32;
+                    let col_f32 = mlxcel_core::from_slice_f32(&calib.unit_dir, &[h, 1]);
+                    let d_col = mlxcel_core::astype(&col_f32, act_dtype);
+                    mlxcel_core::eval(&d_col);
+
+                    let steer_bias = if mon.action == MonitorAction::Steer
+                        && let Some(ss) = mon.steer_scale.filter(|s| s.is_finite() && *s != 0.0)
+                    {
+                        let l2_norm = calib.rms_scale * (calib.unit_dir.len() as f32).sqrt();
+                        let amp = ss * l2_norm;
+                        let vec: Vec<f32> = calib.unit_dir.iter().map(|&v| v * amp).collect();
+                        let b_f32 = mlxcel_core::from_slice_f32(&vec, &[1, 1, h]);
+                        let b_cast = mlxcel_core::astype(&b_f32, act_dtype);
+                        mlxcel_core::eval(&b_cast);
+                        Some(b_cast)
+                    } else {
+                        None
+                    };
+
+                    by_site.entry(k).or_default().push(CachedMonitorSite {
+                        monitor_idx: m_idx,
+                        d_col,
+                        proj_norm: calib.proj_norm,
+                        proj_span: (calib.proj_targ - calib.proj_norm).abs().max(1e-4),
+                        threshold: mon.threshold,
+                        action: mon.action,
+                        steer_bias,
+                    });
+                }
+            }
+            *cache_opt = Some(ThreadMonitorCache {
+                cache_salt: profile.adapter_cache_salt.clone(),
+                dtype: act_dtype,
+                by_site,
+            });
+        }
+
+        let cache = cache_opt.as_ref().unwrap();
+        let Some(entries) = cache.by_site.get(&key) else {
+            return branch;
+        };
+
+        let mut out = branch;
+        let site_label = format!("{lookup_idx}.{}", site.as_str());
+        ACTIVE_TRACE.with(|trace_cell| {
+            let mut trace = trace_cell.borrow_mut();
+            if trace.len() < mon_set.monitors.len() {
+                trace.resize(mon_set.monitors.len(), RunningMonitorAcc::default());
+            }
+            for entry in entries {
+                let dot = mlxcel_core::matmul(&last_row, &entry.d_col);
+                let dot_f32 = mlxcel_core::astype(&dot, dtype::FLOAT32);
+                mlxcel_core::eval(&dot_f32);
+                let raw = mlxcel_core::array_to_raw_bytes(&dot_f32);
+                if raw.len() < 4 {
+                    continue;
+                }
+                let proj = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                let z = (proj - entry.proj_norm) / entry.proj_span;
+
+                let acc = &mut trace[entry.monitor_idx];
+                acc.z_sum += z;
+                acc.count += 1;
+                if acc.count == 1 || z > acc.peak_z {
+                    acc.peak_z = z;
+                    acc.peak_site = site_label.clone();
+                }
+
+                // Conditional self-steering: inject counter-steering ONLY when this monitor fires!
+                if entry.action == MonitorAction::Steer
+                    && z >= entry.threshold
+                    && let Some(bias) = entry.steer_bias.as_ref()
+                {
+                    out = mlxcel_core::add(&out, bias);
+                }
+            }
+        });
+        out
+    })
+}
+
+/// Finalize the current pass's monitor readings for `seq_id`, persist merged peak
+/// results for response attachment, log triggered events, and return
+/// `Some((monitor_name, block_text))` if any `MonitorAction::Block` monitor fired.
+pub fn finalize_pass(
+    seq_id: SequenceId,
+    profile: Option<&ResolvedProfile>,
+    phase: &str,
+) -> Option<(String, String)> {
+    let profile = profile?;
+    let mon_set = profile.monitors.as_ref()?;
+    let trace = ACTIVE_TRACE.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    if trace.is_empty() {
+        return None;
+    }
+
+    let mut pass_results = Vec::with_capacity(mon_set.monitors.len());
+    let mut block_hit: Option<(String, String)> = None;
+    let mut any_triggered = false;
+
+    for (idx, mon) in mon_set.monitors.iter().enumerate() {
+        if phase == "decode" && !mon.monitor_decode {
+            continue;
+        }
+        let acc = trace.get(idx).cloned().unwrap_or_default();
+        if acc.count == 0 {
+            continue;
+        }
+        let mean_z = acc.z_sum / (acc.count as f32);
+        let triggered = mean_z >= mon.threshold;
+        if triggered {
+            any_triggered = true;
+            if let Ok(mut counts) = hit_counts().lock() {
+                *counts.entry(mon.label.clone()).or_insert(0) += 1;
+            }
+            if mon.action == MonitorAction::Block && block_hit.is_none() {
+                block_hit = Some((mon.label.clone(), mon.block_text.clone()));
+            }
+        }
+        pass_results.push(MonitorResult {
+            name: mon.label.clone(),
+            score: (mean_z * 1000.0).round() / 1000.0,
+            peak_score: (acc.peak_z * 1000.0).round() / 1000.0,
+            peak_site: acc.peak_site,
+            threshold: mon.threshold,
+            triggered,
+            action: mon.action,
+            phase: phase.to_string(),
+            sites_observed: acc.count,
+        });
+    }
+
+    if pass_results.is_empty() {
+        return None;
+    }
+
+    // Merge into per-sequence report (retaining highest score / any trigger across prefill + decode)
+    if let Ok(mut map) = seq_reports().lock() {
+        let entry = map.entry(seq_id).or_default();
+        if entry.is_empty() {
+            *entry = pass_results.clone();
+        } else {
+            for r in &pass_results {
+                if let Some(prev) = entry.iter_mut().find(|p| p.name == r.name) {
+                    if r.score > prev.score || (r.triggered && !prev.triggered) {
+                        prev.score = r.score;
+                        prev.triggered = prev.triggered || r.triggered;
+                        prev.phase = r.phase.clone();
+                    }
+                    if r.peak_score > prev.peak_score {
+                        prev.peak_score = r.peak_score;
+                        prev.peak_site = r.peak_site.clone();
+                    }
+                } else {
+                    entry.push(r.clone());
+                }
+            }
+        }
+    }
+
+    if any_triggered {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if let Ok(mut log) = recent_events().lock() {
+            if log.len() >= MAX_RECENT_EVENTS {
+                log.pop_front();
+            }
+            log.push_back(MonitorEvent {
+                timestamp_ms: ts,
+                profile: profile.name.clone(),
+                seq_id: seq_id.to_string(),
+                phase: phase.to_string(),
+                results: pass_results,
+            });
+        }
+    }
+
+    block_hit
+}
+
+/// Consume the accumulated monitor report for `seq_id` when completing a sequence.
+pub fn take_sequence_report(seq_id: SequenceId) -> Option<Vec<MonitorResult>> {
+    seq_reports()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&seq_id))
+        .filter(|v| !v.is_empty())
+}
+
+/// Discard any lingering monitor report for a cancelled/aborted sequence.
+pub fn clear_sequence_report(seq_id: SequenceId) {
+    if let Ok(mut map) = seq_reports().lock() {
+        map.remove(&seq_id);
+    }
+}
+
+/// Snapshot of recent monitor detections & cumulative hit counts (`GET /v1/special/monitors`).
+pub fn telemetry_snapshot() -> serde_json::Value {
+    let counts = hit_counts()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let events: Vec<MonitorEvent> = recent_events()
+        .lock()
+        .map(|g| g.iter().cloned().collect())
+        .unwrap_or_default();
+    serde_json::json!({
+        "hit_counts": counts,
+        "recent_events_count": events.len(),
+        "recent_events": events,
+    })
+}
+
+/// Clear recent monitor event history and hit counters (`POST /v1/special/monitors/clear`).
+pub fn clear_telemetry() {
+    if let Ok(mut g) = hit_counts().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = recent_events().lock() {
+        g.clear();
+    }
+}

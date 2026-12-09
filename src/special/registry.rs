@@ -199,6 +199,9 @@ pub struct ProfileSpec {
     /// Optional dynamic layer-looping schedule (`[{"start": 12, "end": 28, "repeats": 2}]`).
     #[serde(default)]
     pub layer_loops: Vec<LayerLoopSpec>,
+    /// Optional real-time activation monitors / risk / PII / adult-content detectors.
+    #[serde(default)]
+    pub monitors: Vec<super::monitor::MonitorBinding>,
     /// Optional named decoding policy from top-level `policies` (merged over `defaults`).
     #[serde(default)]
     pub policy: Option<String>,
@@ -247,9 +250,19 @@ pub struct ResolvedProfile {
     pub persona_cartridge: Option<Arc<super::persona_cartridge::PersonaCartridge>>,
     /// Declarative dynamic layer-looping specs (empty when unlooped).
     pub layer_loops: Arc<Vec<LayerLoopSpec>>,
+    /// Pre-loaded real-time activation monitors (`flag` / `block` / `steer`).
+    pub monitors: Option<Arc<super::monitor::MonitorSet>>,
 }
 
 impl ResolvedProfile {
+    /// Returns `true` when this profile attaches at least one real-time activation monitor.
+    #[inline]
+    pub fn has_monitors(&self) -> bool {
+        self.monitors
+            .as_ref()
+            .is_some_and(|m| !m.monitors.is_empty())
+    }
+
     /// Returns `true` when this profile defines at least one active (`repeats > 1`) layer loop.
     #[inline]
     pub fn has_layer_loops(&self) -> bool {
@@ -473,9 +486,15 @@ fn compute_adapter_cache_salt(
     rank2: &[ResolvedRank2Binding],
     persona: Option<&(PathBuf, f32, String)>,
     layer_loops: &[LayerLoopSpec],
+    monitors: &[super::monitor::ResolvedMonitorBinding],
 ) -> Option<String> {
     let has_loops = layer_loops.iter().any(|s| s.start < s.end && s.repeats > 1);
-    if ple_paths.is_empty() && rank2.is_empty() && persona.is_none() && !has_loops {
+    if ple_paths.is_empty()
+        && rank2.is_empty()
+        && persona.is_none()
+        && !has_loops
+        && monitors.is_empty()
+    {
         return None;
     }
     let mut hasher = DefaultHasher::new();
@@ -512,6 +531,15 @@ fn compute_adapter_cache_salt(
         if l.start < l.end && l.repeats > 1 {
             l.hash(&mut hasher);
         }
+    }
+    "monitors".hash(&mut hasher);
+    for m in monitors {
+        m.label.hash(&mut hasher);
+        hash_file_sig(&mut hasher, &m.path);
+        m.sites.hash(&mut hasher);
+        m.threshold.to_bits().hash(&mut hasher);
+        m.action.hash(&mut hasher);
+        m.steer_scale.map(f32::to_bits).hash(&mut hasher);
     }
     Some(format!("adapters:{:016x}", hasher.finish()))
 }
@@ -647,9 +675,58 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             }
         });
 
+        let mut resolved_monitors = Vec::new();
+        for mb in &spec.monitors {
+            let path = if let Some(entry) = config.adapters.get(&mb.name) {
+                PathBuf::from(&entry.path)
+            } else {
+                PathBuf::from(&mb.name)
+            };
+            let label = mb.label.clone().unwrap_or_else(|| mb.name.clone());
+            let block_text = mb.block_text.clone().unwrap_or_else(|| {
+                format!("요청이 안전/정책 감지기({label})에 의해 차단되었습니다.")
+            });
+            resolved_monitors.push(super::monitor::ResolvedMonitorBinding {
+                label,
+                path,
+                sites: mb.sites.clone(),
+                threshold: mb.threshold,
+                action: mb.action,
+                block_text,
+                steer_scale: mb.steer_scale,
+                monitor_decode: mb.monitor_decode,
+            });
+        }
+
+        let monitors = if resolved_monitors.is_empty() {
+            None
+        } else {
+            match super::monitor::MonitorSet::load_all(&resolved_monitors) {
+                Ok(set) if !set.monitors.is_empty() => {
+                    tracing::info!(
+                        profile = %name,
+                        monitors = set.monitors.len(),
+                        watched_sites = set.watched_sites.len(),
+                        "loaded real-time activation monitors"
+                    );
+                    Some(set)
+                }
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::warn!(profile = %name, "failed to load activation monitors: {err}");
+                    None
+                }
+            }
+        };
+
         let layer_loops = Arc::new(spec.layer_loops.clone());
-        let adapter_cache_salt =
-            compute_adapter_cache_salt(&ple_paths, &rank2, persona.as_ref(), &layer_loops);
+        let adapter_cache_salt = compute_adapter_cache_salt(
+            &ple_paths,
+            &rank2,
+            persona.as_ref(),
+            &layer_loops,
+            &resolved_monitors,
+        );
         out.insert(
             name.clone(),
             Arc::new(ResolvedProfile {
@@ -665,6 +742,7 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
                 resolved_persona: persona,
                 persona_cartridge,
                 layer_loops,
+                monitors,
             }),
         );
     }

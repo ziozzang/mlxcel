@@ -486,6 +486,22 @@ fn apply_active_rank2_visit(
     let Some(profile) = super::current_profile() else {
         return branch;
     };
+
+    // Real-time activation monitor observation (and conditional self-steering if configured).
+    // Runs on the pre-Rank2 branch output so detectors measure clean model activations!
+    let branch = if profile.monitors.is_some() {
+        super::monitor::observe_and_maybe_steer(
+            visit_idx,
+            phys_idx,
+            physical_layers,
+            site,
+            branch,
+            &profile,
+        )
+    } else {
+        branch
+    };
+
     let Some(set) = profile.rank2_adapters.as_ref() else {
         return branch;
     };

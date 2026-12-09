@@ -4945,6 +4945,7 @@ pub(crate) fn build_generation_result_with_cache(
         // speculative paths (#1314); every other producer decodes classically
         // and has no drafter to report.
         speculative: None,
+        special_monitors: None,
     }
 }
 

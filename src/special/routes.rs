@@ -243,3 +243,14 @@ pub async fn post_disk_cache_clear() -> Response {
         .into_response(),
     }
 }
+
+/// GET /v1/special/monitors
+pub async fn get_monitors_telemetry() -> Json<serde_json::Value> {
+    Json(super::monitor::telemetry_snapshot())
+}
+
+/// POST /v1/special/monitors/clear
+pub async fn post_monitors_clear() -> Json<serde_json::Value> {
+    super::monitor::clear_telemetry();
+    Json(serde_json::json!({ "status": "cleared" }))
+}

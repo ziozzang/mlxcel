@@ -44,6 +44,7 @@ impl GenerationResult {
             generated_token_ids: Vec::new(),
             structured_output: None,
             speculative: None,
+            special_monitors: None,
         }
     }
 }

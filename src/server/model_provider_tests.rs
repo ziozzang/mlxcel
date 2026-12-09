@@ -52,6 +52,7 @@ fn sample_result() -> GenerationResult {
         cached_tokens: 0,
         structured_output: None,
         speculative: None,
+        special_monitors: None,
     }
 }
 
@@ -687,6 +688,7 @@ fn drain_generation_events_impl_survives_long_prefill_before_first_token() {
             cached_tokens: 0,
             structured_output: None,
             speculative: None,
+            special_monitors: None,
         }))
         .expect("send done");
     });

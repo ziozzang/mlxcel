@@ -753,7 +753,8 @@ pub(crate) async fn non_stream_chat_completion(
             )
             .with_cached_tokens(cached_tokens, prompt_cache_enabled)
             .with_florence2_result(florence2_result)
-            .with_timings(timings.clone()),
+            .with_timings(timings.clone())
+            .with_special_monitors(result.special_monitors.clone()),
         ));
     }
 
@@ -796,7 +797,8 @@ pub(crate) async fn non_stream_chat_completion(
             )
             .with_cached_tokens(cached_tokens, prompt_cache_enabled)
             .with_reasoning_content_alias_field(shaped.reasoning_content, reasoning_alias_field)
-            .with_timings(timings.clone());
+            .with_timings(timings.clone())
+            .with_special_monitors(result.special_monitors.clone());
             if result.finish_reason == "length" {
                 response.choices[0].finish_reason = Some(result.finish_reason);
             }
@@ -840,7 +842,8 @@ pub(crate) async fn non_stream_chat_completion(
             .with_reasoning_content_alias_field(shaped.reasoning_content, reasoning_alias_field)
             .with_florence2_result(florence2_result)
             .with_reasoning_only(reasoning_only)
-            .with_timings(timings.clone()),
+            .with_timings(timings.clone())
+            .with_special_monitors(result.special_monitors.clone()),
         ));
     }
 
@@ -902,7 +905,8 @@ pub(crate) async fn non_stream_chat_completion(
         .with_reasoning_content_alias_field(shaped.reasoning_content, reasoning_alias_field)
         .with_florence2_result(florence2_result)
         .with_reasoning_only(reasoning_only)
-        .with_timings(timings.clone()),
+        .with_timings(timings.clone())
+        .with_special_monitors(result.special_monitors),
     ))
 }
 

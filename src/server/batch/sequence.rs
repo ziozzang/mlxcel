@@ -662,6 +662,7 @@ impl SequenceInfo {
             bound: self.bounds.fired(),
             generated_token_ids: self.generated_tokens.clone(),
             speculative,
+            special_monitors: crate::special::monitor::take_sequence_report(self.seq_id),
         }
     }
 }
@@ -683,6 +684,7 @@ pub(crate) struct ResultTemplate {
     bound: Option<BoundStop>,
     generated_token_ids: Vec<i32>,
     speculative: Option<SpeculativeStats>,
+    special_monitors: Option<Vec<crate::special::monitor::MonitorResult>>,
 }
 
 impl ResultTemplate {
@@ -751,6 +753,7 @@ impl ResultTemplate {
         // excluded from `content` (measured against the pinned binary, #1477).
         // `generated_tokens` is exactly that sequence.
         result.generated_token_ids = self.generated_token_ids;
+        result.special_monitors = self.special_monitors;
         // The drafter acceptance summary the caller's round loop produced
         // (#1314), or `None` on every classic-decode path.
         result.speculative = self.speculative;

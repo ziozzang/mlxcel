@@ -199,6 +199,10 @@ pub struct ChatCompletionResponse {
     /// that rule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timings: Option<super::native_completion::NativeTimings>,
+    /// Real-time activation monitor telemetry (`flag` / `block` / `steer`) when
+    /// the request's virtual profile attaches `monitors`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub special_monitors: Option<Vec<crate::special::monitor::MonitorResult>>,
 }
 
 impl ChatCompletionResponse {
@@ -257,6 +261,7 @@ impl ChatCompletionResponse {
                 prompt_tokens_details: None,
             },
             timings: None,
+            special_monitors: None,
         }
     }
 
@@ -308,6 +313,7 @@ impl ChatCompletionResponse {
                 prompt_tokens_details: None,
             },
             timings: None,
+            special_monitors: None,
         }
     }
 
@@ -341,6 +347,16 @@ impl ChatCompletionResponse {
         timings: Option<super::native_completion::NativeTimings>,
     ) -> Self {
         self.timings = timings;
+        self
+    }
+
+    /// Attach real-time activation monitor telemetry when the profile bound monitors.
+    #[must_use]
+    pub fn with_special_monitors(
+        mut self,
+        monitors: Option<Vec<crate::special::monitor::MonitorResult>>,
+    ) -> Self {
+        self.special_monitors = monitors;
         self
     }
 
