@@ -876,36 +876,34 @@ mlxcel-server \
 
 ---
 
-## 14. 어댑티브 Test-Time Compute (`adaptive_loops`)
+## 14. 어댑티브 Test-Time Compute & 어댑티브 온도 냉각 (`adaptive_loops`)
 
-단일 가상 모델 엔드포인트에서 **프리필 활성화 모니터 점수에 따라 요청별로 동적 루프 + Pseudo-mHC 깊이를 자동 분기**할 수 있습니다.
-- 단순 잡담/단답 (`score < min_score`): 기본 물리 깊이(예: 40L) 직진 — **디코드 오버헤드 0%**
-- 복합 추론/증명 (`score >= min_score`): 가장 높은 임계치를 만족하는 `adaptive_loops` 티어로 자동 승격(예: `40L → 44L` 또는 `48L`, Pseudo-mHC `mhc_beta: 0.25`) 후 KV/SSM 일관성을 유지한 채 디코드 실행
-- 응답 JSON의 `special_adaptive_loop` 필드에 `triggered`, `monitor`, `score`, `physical_layers`, `virtual_layers`, `layer_loops`가 자동 기록됩니다.
+단일 가상 모델 엔드포인트에서 **프리필 활성화 모니터 점수에 따라 요청별로 동적 루프(+Pseudo-mHC) 깊이와 샘플링 온도(`temperature` / `dual_temp`)를 자동 분기**할 수 있습니다.
+- 단순 잡담/창작 (`score < min_score`): 기본 물리 깊이(예: 40L) + 호출자 온도 그대로 직진 — **오버헤드 0%**
+- **온도 전용 규칙 (예: 환각 냉각 `hallucination >= 0.45 → temperature: 0.05`):** 재프리필 없이 **0ms 지연**으로 토큰 #0 샘플링 직전 즉시 냉각 (모든 모델 아키텍처 범용 지원!)
+- **루프+온도 복합 규칙 (예: `hard_ttc >= 0.40 → 44L Pseudo-mHC + temperature: 0.20`):** 다중 규칙 동시 발동 시 루프는 최고 `min_score` 티어, 온도는 **가장 낮은 안전 온도(`min`)** 가 자동 우선 적용됩니다.
+- 응답 JSON의 `special_adaptive_loop` 필드에 `triggered`, `monitor`, `score`, `physical_layers`, `virtual_layers`, `original_temperature`, `applied_temperature`, `fired_monitors`가 자동 기록됩니다.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/v1/special/profiles \
   -H 'Content-Type: application/json' \
   -d '{
-    "name": "adaptive-ttc",
+    "name": "smart-adaptive",
     "monitors": [
-      {
-        "name": "hard_ttc",
-        "adapter": "hard_reasoning_router",
-        "threshold": 0.40,
-        "action": "flag"
-      }
+      { "name": "hallucination", "adapter": "hallucination_detector", "threshold": 0.45, "action": "flag" },
+      { "name": "hard_ttc", "adapter": "hard_reasoning_router", "threshold": 0.40, "action": "flag" }
     ],
     "adaptive_loops": [
       {
-        "monitor": "hard_ttc",
-        "min_score": 0.40,
-        "layer_loops": [{ "start": 22, "end": 26, "repeats": 2, "mhc_beta": 0.25 }]
+        "monitor": "hallucination",
+        "min_score": 0.45,
+        "temperature": 0.05
       },
       {
         "monitor": "hard_ttc",
-        "min_score": 0.65,
-        "layer_loops": [{ "start": 22, "end": 26, "repeats": 3, "mhc_beta": 0.25 }]
+        "min_score": 0.40,
+        "layer_loops": [{ "start": 22, "end": 26, "repeats": 2, "mhc_beta": 0.25 }],
+        "temperature": 0.20
       }
     ]
   }'
