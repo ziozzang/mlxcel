@@ -742,14 +742,17 @@ pub fn finalize_pass(
     block_hit
 }
 
-/// Adaptive Test-Time Compute & Adaptive Temperature routing decision attached to
+/// Adaptive Test-Time Compute, Auto-Think & Adaptive Temperature routing decision attached to
 /// `/v1/chat/completions` (`special_adaptive_loop`) when a profile defines `adaptive_loops`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdaptiveLoopTelemetry {
     pub triggered: bool,
     pub monitor: String,
     pub score: f32,
-    pub min_score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_score: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_score: Option<f32>,
     pub physical_layers: usize,
     pub virtual_layers: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -760,6 +763,8 @@ pub struct AdaptiveLoopTelemetry {
     pub applied_temperature: Option<f32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fired_monitors: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub applied_adapters: Vec<String>,
 }
 
 /// Action returned by [`evaluate_adaptive_loops`] when one or more rules fired.
@@ -771,6 +776,10 @@ pub struct AdaptiveRouteAction {
     pub temperature: Option<f32>,
     /// Highest-priority triggered `dual_temp` override, if any.
     pub dual_temp: Option<super::decoding_policy::DualTempSpec>,
+    /// Pre-loaded merged Rank-2 steering set (e.g. Auto-Think depth slider), if any.
+    pub merged_rank2: Option<Arc<super::rank2_adapter::Rank2AdapterSet>>,
+    /// Pre-compiled merged surgical Parameter-ID patches, if any.
+    pub merged_param_patches: Option<Arc<super::param_id::ParamPatchSet>>,
     pub telemetry: AdaptiveLoopTelemetry,
 }
 
@@ -784,7 +793,7 @@ fn adaptive_loop_reports() -> &'static Mutex<HashMap<SequenceId, AdaptiveLoopTel
 /// Evaluate `profile.adaptive_loops` against the prefill monitor scores already recorded
 /// for `seq_id`. Always stores an `AdaptiveLoopTelemetry` entry on `seq_id` (even when
 /// `triggered == false`), and returns `Some(AdaptiveRouteAction)` whenever any loop
-/// promotion or temperature/dual_temp override fired.
+/// promotion, Auto-Think steering adapter, param patch, or temperature override fired.
 pub fn evaluate_adaptive_loops(
     seq_id: SequenceId,
     profile: &ResolvedProfile,
@@ -803,37 +812,42 @@ pub fn evaluate_adaptive_loops(
         .map(|r| (r.name, r.score))
         .collect();
 
-    let mut best_loop_match: Option<(&super::registry::AdaptiveLoopRule, f32)> = None;
-    let mut best_any_match: Option<(&super::registry::AdaptiveLoopRule, f32)> = None;
-    let mut best_probe: Option<(&super::registry::AdaptiveLoopRule, f32)> = None;
+    let mut best_loop_match: Option<(&super::registry::ResolvedAdaptiveLoopRule, f32)> = None;
+    let mut best_any_match: Option<(&super::registry::ResolvedAdaptiveLoopRule, f32)> = None;
+    let mut best_probe: Option<(&super::registry::ResolvedAdaptiveLoopRule, f32)> = None;
     let mut coolest_temp: Option<f32> = None;
     let mut chosen_dual_temp: Option<super::decoding_policy::DualTempSpec> = None;
+    let mut chosen_rank2: Option<Arc<super::rank2_adapter::Rank2AdapterSet>> = None;
+    let mut chosen_patches: Option<Arc<super::param_id::ParamPatchSet>> = None;
     let mut fired_monitors: Vec<String> = Vec::new();
+    let mut applied_adapters: Vec<String> = Vec::new();
 
-    for rule in profile.adaptive_loops.iter() {
+    for resolved in profile.adaptive_loops.iter() {
+        let rule = &resolved.rule;
         let score = scores
             .iter()
             .find(|(name, _)| name == &rule.monitor)
             .map(|(_, s)| *s)
             .unwrap_or(0.0);
         if best_probe.is_none() || score > best_probe.unwrap().1 {
-            best_probe = Some((rule, score));
+            best_probe = Some((resolved, score));
         }
-        if score >= rule.min_score {
+        if rule.matches(score) {
             if !fired_monitors.contains(&rule.monitor) {
                 fired_monitors.push(rule.monitor.clone());
             }
-            if best_any_match.is_none_or(|(_, prev_s)| score > prev_s) {
-                best_any_match = Some((rule, score));
+            if best_any_match.is_none_or(|(prev, _)| rule.effective_min() >= prev.rule.effective_min()) {
+                best_any_match = Some((resolved, score));
             }
             let has_loops = rule
                 .layer_loops
                 .iter()
                 .any(|s| s.start < s.end && s.repeats > 1);
             if has_loops
-                && best_loop_match.is_none_or(|(prev, _)| rule.min_score > prev.min_score)
+                && best_loop_match
+                    .is_none_or(|(prev, _)| rule.effective_min() > prev.rule.effective_min())
             {
-                best_loop_match = Some((rule, score));
+                best_loop_match = Some((resolved, score));
             }
             if let Some(t) = rule.temperature {
                 coolest_temp = Some(match coolest_temp {
@@ -844,12 +858,24 @@ pub fn evaluate_adaptive_loops(
             if let Some(dt) = rule.dual_temp.as_ref() {
                 chosen_dual_temp = Some(dt.clone());
             }
+            if let Some(r2) = resolved.merged_rank2.as_ref() {
+                chosen_rank2 = Some(Arc::clone(r2));
+                for lbl in &resolved.adapter_labels {
+                    if !applied_adapters.contains(lbl) {
+                        applied_adapters.push(lbl.clone());
+                    }
+                }
+            }
+            if let Some(pp) = resolved.merged_param_patches.as_ref() {
+                chosen_patches = Some(Arc::clone(pp));
+            }
         }
     }
 
-    if let Some((primary_rule, primary_score)) = best_loop_match.or(best_any_match) {
+    if let Some((primary_resolved, primary_score)) = best_loop_match.or(best_any_match) {
+        let primary_rule = &primary_resolved.rule;
         let loops = best_loop_match
-            .map(|(r, _)| r.layer_loops.clone())
+            .map(|(r, _)| r.rule.layer_loops.clone())
             .unwrap_or_default();
         let virtual_layers = if loops.is_empty() {
             physical_layers
@@ -859,18 +885,25 @@ pub fn evaluate_adaptive_loops(
                 .unwrap_or(physical_layers)
         };
         let has_temp_change = coolest_temp.is_some() || chosen_dual_temp.is_some();
-        let triggered = virtual_layers > physical_layers || has_temp_change;
+        let has_steer_change = chosen_rank2.is_some() || chosen_patches.is_some();
+        let triggered = virtual_layers > physical_layers || has_temp_change || has_steer_change;
         let telemetry = AdaptiveLoopTelemetry {
             triggered,
             monitor: primary_rule.monitor.clone(),
             score: primary_score,
             min_score: primary_rule.min_score,
+            max_score: primary_rule.max_score,
             physical_layers,
             virtual_layers,
             layer_loops: loops.clone(),
-            original_temperature: has_temp_change.then_some(current_temperature),
-            applied_temperature: coolest_temp.or_else(|| chosen_dual_temp.as_ref().map(|d| d.answer_temp)),
+            original_temperature: Some(current_temperature),
+            applied_temperature: Some(
+                coolest_temp
+                    .or_else(|| chosen_dual_temp.as_ref().map(|d| d.answer_temp))
+                    .unwrap_or(current_temperature),
+            ),
             fired_monitors,
+            applied_adapters,
         };
         if let Ok(mut map) = adaptive_loop_reports().lock() {
             map.insert(seq_id, telemetry.clone());
@@ -880,24 +913,29 @@ pub fn evaluate_adaptive_loops(
                 layer_loops: loops,
                 temperature: coolest_temp,
                 dual_temp: chosen_dual_temp,
+                merged_rank2: chosen_rank2,
+                merged_param_patches: chosen_patches,
                 telemetry,
             });
         }
         return None;
     }
 
-    if let Some((rule, score)) = best_probe {
+    if let Some((resolved, score)) = best_probe {
+        let rule = &resolved.rule;
         let telemetry = AdaptiveLoopTelemetry {
             triggered: false,
             monitor: rule.monitor.clone(),
             score,
             min_score: rule.min_score,
+            max_score: rule.max_score,
             physical_layers,
             virtual_layers: physical_layers,
             layer_loops: Vec::new(),
             original_temperature: Some(current_temperature),
             applied_temperature: Some(current_temperature),
             fired_monitors: Vec::new(),
+            applied_adapters: Vec::new(),
         };
         if let Ok(mut map) = adaptive_loop_reports().lock() {
             map.insert(seq_id, telemetry);

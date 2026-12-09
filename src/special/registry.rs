@@ -202,24 +202,27 @@ pub fn expand_layer_loops(
     }
 }
 
-fn default_adaptive_min_score() -> f32 {
-    0.50
-}
-
-/// Declarative monitor-driven Adaptive Test-Time Compute & Adaptive Temperature rule
-/// inside `ProfileSpec`: when the named prefill activation `monitor` reaches
-/// `score >= min_score`, dynamically engages `layer_loops` (with optional Pseudo-mHC)
-/// and/or overrides decoding `temperature` / `dual_temp` (e.g. hallucination cooling
-/// `temperature: 0.05` when `hallucination` fires) with 0% overhead on normal prompts.
+/// Declarative monitor-driven Auto-Mode / Adaptive Test-Time Compute / Adaptive
+/// Temperature / Dynamic Thinking-Depth rule inside `ProfileSpec`:
+/// when the named prefill activation `monitor` falls within `[min_score, max_score]`,
+/// dynamically engages `layer_loops` (with optional Pseudo-mHC), overrides decoding
+/// `temperature` / `dual_temp`, and/or attaches dynamic `rank2_adapters` / `param_patches`
+/// (e.g. Auto-Think depth steering `-0.10` on easy prompts, `+0.12` + 44L Pseudo-mHC on hard prompts)
+/// with 0ms re-prefill overhead when only temperature/steering changes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdaptiveLoopRule {
     /// Name (or label) of a monitor declared in `profile.monitors`.
     pub monitor: String,
-    /// Minimum normalized monitor score `z` required to fire this rule (default `0.50`).
-    #[serde(default = "default_adaptive_min_score")]
-    pub min_score: f32,
+    /// Optional minimum normalized monitor score `z` (inclusive). When both `min_score`
+    /// and `max_score` are omitted, defaults to `0.50`.
+    #[serde(default)]
+    pub min_score: Option<f32>,
+    /// Optional maximum normalized monitor score `z` (inclusive) for low-score rules
+    /// such as Auto-Short Thinking on easy prompts (e.g. `max_score: 0.30`).
+    #[serde(default)]
+    pub max_score: Option<f32>,
     /// Optional dynamic `layer_loops` schedule engaged when triggered (may be empty for
-    /// temperature-only rules such as hallucination cooling).
+    /// temperature-only or steering-only rules).
     #[serde(default)]
     pub layer_loops: Vec<LayerLoopSpec>,
     /// Optional temperature ceiling/override applied to this sequence when triggered
@@ -230,6 +233,62 @@ pub struct AdaptiveLoopRule {
     /// Optional dual-phase thinking temperature schedule applied when triggered.
     #[serde(default)]
     pub dual_temp: Option<DecodingPolicySpecDualTempAlias>,
+    /// Optional dynamic Rank-2 / steering adapters attached to the sequence's decode pass
+    /// when this rule fires (e.g. `cog_think_budget_pure` with `steer_scale: -0.10` or `+0.12`).
+    #[serde(default)]
+    pub rank2_adapters: Vec<Rank2Binding>,
+    /// Optional dynamic surgical `ParamId` patches activated when this rule fires.
+    #[serde(default)]
+    pub param_patches: Vec<super::param_id::ParamPatchSpec>,
+}
+
+impl AdaptiveLoopRule {
+    /// Effective lower threshold (`0.50` when both `min_score` and `max_score` are omitted).
+    #[inline]
+    pub fn effective_min(&self) -> f32 {
+        match (self.min_score, self.max_score) {
+            (Some(lo), _) => lo,
+            (None, None) => 0.50,
+            (None, Some(_)) => f32::NEG_INFINITY,
+        }
+    }
+
+    /// Returns `true` if `score` satisfies `[min_score, max_score]`.
+    #[inline]
+    pub fn matches(&self, score: f32) -> bool {
+        let min_ok = match (self.min_score, self.max_score) {
+            (Some(lo), _) => score >= lo,
+            (None, None) => score >= 0.50,
+            (None, Some(_)) => true,
+        };
+        let max_ok = self.max_score.is_none_or(|hi| score <= hi);
+        min_ok && max_ok
+    }
+
+    /// Returns `true` if this rule configures any loop, temperature, or dynamic steering action.
+    #[inline]
+    pub fn has_action(&self) -> bool {
+        self.layer_loops
+            .iter()
+            .any(|s| s.start < s.end && s.repeats > 1)
+            || self.temperature.is_some()
+            || self.dual_temp.is_some()
+            || !self.rank2_adapters.is_empty()
+            || !self.param_patches.is_empty()
+    }
+}
+
+/// Pre-loaded runtime form of [`AdaptiveLoopRule`] so dynamic Auto-Think / steering
+/// promotion requires zero disk I/O during inference (pure `Arc::clone`).
+#[derive(Debug, Clone)]
+pub struct ResolvedAdaptiveLoopRule {
+    pub rule: AdaptiveLoopRule,
+    /// Merged `profile.rank2_adapters + rule.rank2_adapters`, pre-loaded once at registration.
+    pub merged_rank2: Option<Arc<super::rank2_adapter::Rank2AdapterSet>>,
+    /// Merged `profile.param_patches + rule.param_patches`, pre-compiled once at registration.
+    pub merged_param_patches: Option<Arc<super::param_id::ParamPatchSet>>,
+    /// Human-readable adapter labels for telemetry (e.g. `"cog_think_budget_pure(-0.10)"`).
+    pub adapter_labels: Vec<String>,
 }
 
 pub type DecodingPolicySpecDualTempAlias = super::decoding_policy::DualTempSpec;
@@ -322,8 +381,8 @@ pub struct ResolvedProfile {
     pub persona_cartridge: Option<Arc<super::persona_cartridge::PersonaCartridge>>,
     /// Declarative dynamic layer-looping specs (empty when unlooped).
     pub layer_loops: Arc<Vec<LayerLoopSpec>>,
-    /// Declarative monitor-driven Adaptive Test-Time Compute loop rules.
-    pub adaptive_loops: Arc<Vec<AdaptiveLoopRule>>,
+    /// Pre-resolved monitor-driven Adaptive Test-Time Compute / Auto-Think rules.
+    pub adaptive_loops: Arc<Vec<ResolvedAdaptiveLoopRule>>,
     /// Pre-loaded real-time activation monitors (`flag` / `block` / `steer`).
     pub monitors: Option<Arc<super::monitor::MonitorSet>>,
     /// Pre-compiled direct surgical Parameter-ID patches (`zero` / `scale` / `add` / `clamp`).
@@ -347,32 +406,42 @@ impl ResolvedProfile {
             .any(|s| s.start < s.end && s.repeats > 1)
     }
 
-    /// Returns `true` when this profile defines monitor-driven Adaptive Test-Time Compute
-    /// or Adaptive Temperature rules.
+    /// Returns `true` when this profile defines monitor-driven Adaptive Test-Time Compute,
+    /// Auto-Think steering, or Adaptive Temperature rules.
     #[inline]
     pub fn has_adaptive_loops(&self) -> bool {
-        self.adaptive_loops.iter().any(|r| {
-            r.layer_loops
-                .iter()
-                .any(|s| s.start < s.end && s.repeats > 1)
-                || r.temperature.is_some()
-                || r.dual_temp.is_some()
-        })
+        self.adaptive_loops.iter().any(|r| r.rule.has_action())
     }
 
-    /// Build a per-request promoted profile with `layer_loops` engaged, `adaptive_loops`
-    /// cleared (preventing re-triggering), and a distinct `adapter_cache_salt` so looped
-    /// decode steps never batch with unlooped sequences.
-    pub fn with_promoted_layer_loops(&self, loops: Vec<LayerLoopSpec>) -> Arc<Self> {
+    /// Build a per-request promoted profile with optional dynamic `layer_loops`,
+    /// merged `rank2_adapters` (e.g. Auto-Think depth steering), and/or merged `param_patches`,
+    /// clearing `adaptive_loops` (preventing re-triggering) and assigning a distinct
+    /// `adapter_cache_salt` so differently steered decode steps never mix in one batch.
+    pub fn with_adaptive_promotion(
+        &self,
+        loops: Option<Vec<LayerLoopSpec>>,
+        merged_rank2: Option<Arc<super::rank2_adapter::Rank2AdapterSet>>,
+        merged_patches: Option<Arc<super::param_id::ParamPatchSet>>,
+        salt_tag: &str,
+    ) -> Arc<Self> {
         let mut promoted = self.clone();
         let mut hasher = DefaultHasher::new();
         promoted.adapter_cache_salt.hash(&mut hasher);
-        "adaptive_promoted_loops".hash(&mut hasher);
-        for l in &loops {
-            l.hash(&mut hasher);
+        "adaptive_promoted".hash(&mut hasher);
+        salt_tag.hash(&mut hasher);
+        if let Some(ref ls) = loops {
+            for l in ls {
+                l.hash(&mut hasher);
+            }
+            promoted.layer_loops = Arc::new(ls.clone());
+        }
+        if let Some(r2) = merged_rank2 {
+            promoted.rank2_adapters = Some(r2);
+        }
+        if let Some(pp) = merged_patches {
+            promoted.param_patches = Some(pp);
         }
         promoted.adapter_cache_salt = Some(format!("adapters:{:016x}", hasher.finish()));
-        promoted.layer_loops = Arc::new(loops);
         promoted.adaptive_loops = Arc::new(Vec::new());
         Arc::new(promoted)
     }
@@ -868,7 +937,71 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
         };
 
         let layer_loops = Arc::new(spec.layer_loops.clone());
-        let adaptive_loops = Arc::new(spec.adaptive_loops.clone());
+        let mut resolved_adaptive: Vec<ResolvedAdaptiveLoopRule> =
+            Vec::with_capacity(spec.adaptive_loops.len());
+        for rule in &spec.adaptive_loops {
+            let mut merged_r2_bindings = rank2.clone();
+            let mut adapter_labels = Vec::new();
+            for rb in &rule.rank2_adapters {
+                let path = if let Some(entry) = config.adapters.get(&rb.name) {
+                    PathBuf::from(&entry.path)
+                } else {
+                    PathBuf::from(&rb.name)
+                };
+                if let Some(s) = rb.steer_scale {
+                    adapter_labels.push(format!("{}({:+.2})", rb.name, s));
+                } else {
+                    adapter_labels.push(format!("{}(a={:.2})", rb.name, rb.alpha));
+                }
+                merged_r2_bindings.push(ResolvedRank2Binding {
+                    path,
+                    alpha: rb.alpha,
+                    sites: rb.sites.clone(),
+                    steer_scale: rb.steer_scale,
+                });
+            }
+            let merged_rank2 = if rule.rank2_adapters.is_empty() {
+                None
+            } else {
+                match super::rank2_adapter::Rank2AdapterSet::load_mingled(&merged_r2_bindings) {
+                    Ok(set) if !set.by_site.is_empty() => Some(set),
+                    Ok(_) => None,
+                    Err(err) => {
+                        tracing::warn!(
+                            profile = %name,
+                            monitor = %rule.monitor,
+                            "failed to pre-load adaptive_loops rank2_adapters: {err}"
+                        );
+                        None
+                    }
+                }
+            };
+            let merged_param_patches = if rule.param_patches.is_empty() {
+                None
+            } else {
+                let mut combined = spec.param_patches.clone();
+                combined.extend(rule.param_patches.clone());
+                match super::param_id::ParamPatchSet::compile(&combined) {
+                    Ok(set) if !set.by_site.is_empty() => Some(set),
+                    Ok(_) => None,
+                    Err(err) => {
+                        tracing::warn!(
+                            profile = %name,
+                            monitor = %rule.monitor,
+                            "failed to pre-compile adaptive_loops param_patches: {err}"
+                        );
+                        None
+                    }
+                }
+            };
+            resolved_adaptive.push(ResolvedAdaptiveLoopRule {
+                rule: rule.clone(),
+                merged_rank2,
+                merged_param_patches,
+                adapter_labels,
+            });
+        }
+        let adaptive_loops = Arc::new(resolved_adaptive);
         let adapter_cache_salt = compute_adapter_cache_salt(
             &ple_paths,
             &rank2,
