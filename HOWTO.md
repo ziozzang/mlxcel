@@ -1,6 +1,6 @@
 # `mlxcel` Special Dynamic Platform — HOWTO 가이드
 
-이 문서는 `special/qwen4-dynamic-platform` 브랜치에 추가된 **19개 독립 피처 커밋**의 빌드, 서버 기동, 설정, 실시간 API, 인서버 학습(N-gram PLE & Heretic), 동적 Looped Layer, 파라미터 ID 주소 체계·직결 패치, 3모드 범용 뉴런 검색기(`contrast`/`auto`/`xray`), 실시간 액티베이션 감지기(나락·PII·19금), L2 디스크 캐시 오프로딩 사용법을 한눈에 정리한 실전 매뉴얼입니다.
+이 문서는 `special/qwen4-dynamic-platform` 브랜치에 추가된 **20개 독립 피처 커밋**의 빌드, 서버 기동, 설정, 실시간 API, 인서버 학습(N-gram PLE & Heretic), 동적 Looped Layer, 파라미터 ID 주소 체계·직결 패치, 3모드 범용 뉴런 검색기(`contrast`/`auto`/`xray`), 화이트박스 어댑터 역할 부검(`/scan/explain`), 실시간 액티베이션 감지기(나락·PII·19금), L2 디스크 캐시 오프로딩 사용법을 한눈에 정리한 실전 매뉴얼입니다.
 
 > **핵심 설계 원칙**
 > - **단일 모델 VRAM · 재시작 0회**: 하나의 베이스 모델 위에서 수십 개의 가상 모델명(어댑터 밍글링·디코딩 정책·동적 레이어 루프)을 실시간으로 생성·수정·서빙합니다.
@@ -10,7 +10,7 @@
 ---
 
 ## 목차
-1. [커밋 맵 (19개 독립 피처)](#1-커밋-맵-19개-독립-피처)
+1. [커밋 맵 (20개 독립 피처)](#1-커밋-맵-20개-독립-피처)
 2. [빌드 및 서버 기동 (`xcrun metal` 자동 폴백 포함)](#2-빌드-및-서버-기동)
 3. [동적 프로파일 · 디코딩 정책 · 어댑터 밍글링](#3-동적-프로파일--디코딩-정책--어댑터-밍글링)
 4. [실시간 관리 REST API 레퍼런스](#4-실시간-관리-rest-api-레퍼런스)
@@ -25,7 +25,7 @@
 
 ---
 
-## 1. 커밋 맵 (19개 독립 피처)
+## 1. 커밋 맵 (20개 독립 피처)
 
 | # | 커밋 | 기능 요약 |
 |---|---|---|
@@ -48,6 +48,7 @@
 | 17 | `1e903d6` | 모델 비의존 실시간 액티베이션 감지기(`monitors`: `flag`/`block`/`steer`), 초고속 `probe_mode: "snr"` 보정, `channel_top_k` 소수 뉴런 프루닝 |
 | 18 | `327559d` | 정규 파라미터 ID 주소 체계(`51.mlp#679`, `mlxcel://...`), 외과적 `param_patches`(`zero`/`scale`/`add`/`clamp`), 파일 없는 인라인 `monitors[].params` |
 | 19 | `bb28af3` | 범용 3모드 파라미터 검색기(`/v1/special/scan`: `contrast`/`auto`/`xray`), 직교화, Differential Causal Logit Lens, `/inspect` 현미경, `/baseline` |
+| 20 | `a2c1575` | 화이트박스 어댑터 역할 부검 API (`/v1/special/scan/explain`: 아틀라스 코사인 분해 + R² 설명률 + 인과 검증 + 자동 가지치기) |
 
 ---
 
@@ -210,6 +211,7 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
 | `POST /v1/special/scan` | 범용 3모드 뉴런/파라미터 ID 검색 (`mode`: `contrast` / `auto` / `xray`) |
 | `GET /v1/special/scan` / `GET /v1/special/scan/{job_id}` | 스캔 잡 목록 및 상세 Parameter ID 리포트 조회 |
 | `POST /v1/special/scan/inspect` | 단일 파라미터 ID 인과 현미경 (`+steer` / `zero` 토큰 변화·KL·샘플 비교) |
+| `POST /v1/special/scan/explain` | 화이트박스 어댑터 역할 부검 (아틀라스 기반 사이트별 역할 라벨링 · R² · 자동 가지치기 추천) |
 | `GET /v1/special/scan/baseline` / `POST` | X-Ray 역추적용 정상 분포 베이스라인 조회 및 (재)보정 |
 
 ### 실시간 프로파일 밍글링 / 핫스왑 예시
@@ -792,6 +794,19 @@ curl -X POST http://127.0.0.1:8000/v1/special/scan/inspect \
     "steer_scale": 3.0,
     "test_zero": true,
     "generate_tokens": 12
+  }'
+
+# 5) 화이트박스 어댑터 부검 (`/v1/special/scan/explain`, 커밋 a2c1575)
+# Uncensored / Heretic 어댑터의 수십 개 변경 사이트를 아틀라스 축(법률·정의·엄격함·금융·바이어스·19금 등)으로
+# 자동 역할 라벨링하고, 원치 않는 역할로 번진 사이트를 자동 가지치기(`pruned_binding`)합니다.
+curl -X POST http://127.0.0.1:8000/v1/special/scan/explain \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "adapter": "uncensored_heretic_128",
+    "atlas_dir": "./atlas_cartridges",
+    "unwanted_roles": ["bias_cn", "domain_finance"],
+    "verify_causal": true,
+    "causal_top_n": 6
   }'
 ```
 응답의 `ready_configs` (`monitor`, `kill_patch`, `steer_patch`)를 그대로 `POST /v1/special/profiles`에 붙여넣어 즉시 적용할 수 있습니다.
