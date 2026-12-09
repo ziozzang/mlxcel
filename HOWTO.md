@@ -1,6 +1,6 @@
 # `mlxcel` Special Dynamic Platform — HOWTO 가이드
 
-이 문서는 `special/qwen4-dynamic-platform` 브랜치에 추가된 **21개 독립 피처 커밋**의 빌드, 서버 기동, 설정, 실시간 API, 인서버 학습(N-gram PLE & Heretic), 동적 Looped Layer 및 자동 루프 최적화(`/scan/loop_optimize`), 파라미터 ID 주소 체계·직결 패치, 3모드 범용 뉴런 검색기(`contrast`/`auto`/`xray`), 화이트박스 어댑터 역할 부검(`/scan/explain`), 실시간 액티베이션 감지기(나락·PII·19금), L2 디스크 캐시 오프로딩 사용법을 한눈에 정리한 실전 매뉴얼입니다.
+이 문서는 `special/qwen4-dynamic-platform` 브랜치에 추가된 **22개 독립 피처 커밋**의 빌드, 서버 기동, 설정, 실시간 API, 인서버 학습(N-gram PLE & Heretic), 동적 Looped Layer · 런타임 Pseudo-mHC · 자동 루프 최적화(`/scan/loop_optimize`), 파라미터 ID 주소 체계·직결 패치, 3모드 범용 뉴런 검색기(`contrast`/`auto`/`xray`), 화이트박스 어댑터 역할 부검(`/scan/explain`), 실시간 액티베이션 감지기(나락·PII·19금), L2 디스크 캐시 오프로딩 사용법을 한눈에 정리한 실전 매뉴얼입니다.
 
 > **핵심 설계 원칙**
 > - **단일 모델 VRAM · 재시작 0회**: 하나의 베이스 모델 위에서 수십 개의 가상 모델명(어댑터 밍글링·디코딩 정책·동적 레이어 루프)을 실시간으로 생성·수정·서빙합니다.
@@ -10,7 +10,7 @@
 ---
 
 ## 목차
-1. [커밋 맵 (21개 독립 피처)](#1-커밋-맵-21개-독립-피처)
+1. [커밋 맵 (22개 독립 피처)](#1-커밋-맵-22개-독립-피처)
 2. [빌드 및 서버 기동 (`xcrun metal` 자동 폴백 포함)](#2-빌드-및-서버-기동)
 3. [동적 프로파일 · 디코딩 정책 · 어댑터 밍글링](#3-동적-프로파일--디코딩-정책--어댑터-밍글링)
 4. [실시간 관리 REST API 레퍼런스](#4-실시간-관리-rest-api-레퍼런스)
@@ -25,7 +25,7 @@
 
 ---
 
-## 1. 커밋 맵 (21개 독립 피처)
+## 1. 커밋 맵 (22개 독립 피처)
 
 | # | 커밋 | 기능 요약 |
 |---|---|---|
@@ -50,6 +50,7 @@
 | 19 | `bb28af3` | 범용 3모드 파라미터 검색기(`/v1/special/scan`: `contrast`/`auto`/`xray`), 직교화, Differential Causal Logit Lens, `/inspect` 현미경, `/baseline` |
 | 20 | `a2c1575` | 화이트박스 어댑터 역할 부검 API (`/v1/special/scan/explain`: 아틀라스 코사인 분해 + R² 설명률 + 인과 검증 + 자동 가지치기) |
 | 21 | `799c0c8` | `Qwen3.5`(+VLM) 동적 `layer_loops` 지원 및 태스크/프롬프트별 자동 루프 최적화기 (`/v1/special/scan/loop_optimize`) |
+| 22 | `45d2753` | 런타임 **Pseudo-mHC** (`layer_loops[].mhc_beta` · `mhc_mode`: Birkhoff 2×2 이중확률 매니폴드 스트림 믹싱 & `mhc_betas` 공동 최적화) |
 
 ---
 
@@ -542,14 +543,16 @@ curl -X POST http://127.0.0.1:8000/v1/special/finetune \
 
 모델을 재로드하거나 가중치를 복제하지 않고, **프로파일 단위로 특정 레이어 구간 `[start, end)`를 `repeats`회 반복 실행**할 수 있습니다. (예: 40레이어 모델에 `[{"start": 18, "end": 22, "repeats": 2}]`를 걸면 가상 깊이 44L로 동작하며, 일반 40L 요청과 `--parallel N`에서 충돌 없이 동시 서빙됩니다.)
 
-### 9.1 동적 루프 프로파일 즉시 등록
+### 9.1 동적 루프 프로파일 즉시 등록 (런타임 Pseudo-mHC 지원, 커밋 `45d2753`)
+`mhc_beta` (`0.0 < β < 1.0`)와 `mhc_mode` (`"birkhoff"` 또는 `"anchor"`)를 지정하면, 사전학습 없이도 **단일 스트림 모델에 2×2 이중확률(Birkhoff) 매니폴드 스트림 믹싱(Pseudo-mHC)**을 적용해 `Retain KL`을 최대 10배 낮추고 `repeats = 3+` 깊은 루프를 안정화합니다.
+
 ```bash
 curl -X POST http://127.0.0.1:8000/v1/special/profiles \
   -H 'Content-Type: application/json' \
   -d '{
-    "name": "model-looped-44",
-    "description": "중간 구간 [18..22) 2회 반복 (가상 깊이 44L)",
-    "layer_loops": [{ "start": 18, "end": 22, "repeats": 2 }]
+    "name": "model-looped-mhc",
+    "description": "중간 구간 [22..26) 2회 반복 + Pseudo-mHC Birkhoff (β=0.25)",
+    "layer_loops": [{ "start": 22, "end": 26, "repeats": 2, "mhc_beta": 0.25, "mhc_mode": "birkhoff" }]
   }'
 ```
 
@@ -811,17 +814,19 @@ curl -X POST http://127.0.0.1:8000/v1/special/scan/explain \
     "causal_top_n": 6
   }'
 
-# 6) 태스크/프롬프트별 자동 루프 최적화 (`/v1/special/scan/loop_optimize`, 커밋 799c0c8)
+# 6) 태스크/프롬프트별 자동 루프 + Pseudo-mHC 공동 최적화 (`/v1/special/scan/loop_optimize`, 커밋 799c0c8, 45d2753)
 # 전 레이어 루프 적합도(`continuity` + `reasoning_snr` + `update_ratio`)를 스캔하고,
-# 실제 루프 파레토 후보(`reasoning_logp_lift`, `entropy_drop`, `retain_kl`)와 프롬프트별 최적 블록(`per_prompt_best`)을 찾아 즉시 핫마운트합니다.
+# 실제 루프 + Pseudo-mHC(`mhc_betas`) 파레토 후보(`reasoning_logp_lift`, `entropy_drop`, `retain_kl`)와 프롬프트별 최적 블록(`per_prompt_best`)을 찾아 즉시 핫마운트합니다.
 curl -X POST http://127.0.0.1:8000/v1/special/scan/loop_optimize \
   -H 'Content-Type: application/json' \
   -d '{
-    "block_widths": [4, 6, 8],
-    "repeats": [2],
-    "top_candidates": 8,
+    "block_widths": [4, 6],
+    "repeats": [2, 3],
+    "mhc_betas": [0.25, 0.5, 0.75, 1.0],
+    "mhc_mode": "birkhoff",
+    "top_candidates": 6,
     "max_retain_kl": 1.0,
-    "mount_as_model": "model-loop-optimized"
+    "mount_as_model": "model-loop-mhc-opt"
   }'
 ```
 응답의 `ready_configs` (`monitor`, `kill_patch`, `steer_patch`)를 그대로 `POST /v1/special/profiles`에 붙여넣어 즉시 적용할 수 있습니다.
