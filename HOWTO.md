@@ -1,6 +1,6 @@
 # `mlxcel` Special Dynamic Platform — HOWTO 가이드
 
-이 문서는 `special/qwen4-dynamic-platform` 브랜치에 추가된 **16개 독립 PR 커밋**의 빌드, 서버 기동, 설정, 실시간 API, 인서버 학습(N-gram PLE & Heretic), 동적 Looped Layer, 키 파라미터 탐침 현미경, L2 디스크 캐시 오프로딩 사용법을 한눈에 정리한 실전 매뉴얼입니다.
+이 문서는 `special/qwen4-dynamic-platform` 브랜치에 추가된 **17개 독립 피처 커밋**의 빌드, 서버 기동, 설정, 실시간 API, 인서버 학습(N-gram PLE & Heretic), 동적 Looped Layer, 키 파라미터/단일 뉴런 탐침, 실시간 액티베이션 감지기(나락·PII·19금), L2 디스크 캐시 오프로딩 사용법을 한눈에 정리한 실전 매뉴얼입니다.
 
 > **핵심 설계 원칙**
 > - **단일 모델 VRAM · 재시작 0회**: 하나의 베이스 모델 위에서 수십 개의 가상 모델명(어댑터 밍글링·디코딩 정책·동적 레이어 루프)을 실시간으로 생성·수정·서빙합니다.
@@ -10,7 +10,7 @@
 ---
 
 ## 목차
-1. [커밋 맵 (16개 독립 피처)](#1-커밋-맵-16개-독립-피처)
+1. [커밋 맵 (17개 독립 피처)](#1-커밋-맵-17개-독립-피처)
 2. [빌드 및 서버 기동 (`xcrun metal` 자동 폴백 포함)](#2-빌드-및-서버-기동)
 3. [동적 프로파일 · 디코딩 정책 · 어댑터 밍글링](#3-동적-프로파일--디코딩-정책--어댑터-밍글링)
 4. [실시간 관리 REST API 레퍼런스](#4-실시간-관리-rest-api-레퍼런스)
@@ -19,11 +19,12 @@
 7. [모델 비의존 인서버 Heretic `<100`-파라미터 대조 학습](#7-모델-비의존-인서버-heretic-100-파라미터-대조-학습)
 8. [Heretic 키 파라미터 탐지 · Sparse Top-K 수술 · 실시간 개념/페르소나 탐침 현미경](#8-heretic-키-파라미터-탐지--sparse-top-k-수술--실시간-개념페르소나-탐침-현미경)
 9. [동적 Looped Layer (`layer_loops`) & 올인원 밍글링](#9-동적-looped-layer-layer_loops--올인원-밍글링)
-10. [지원 모델 및 호환성 매트릭스](#10-지원-모델-및-호환성-매트릭스)
+10. [실시간 액티베이션 감지기 (`monitors`: 나락·PII·19금·검열) & 소수 뉴런 외과적 프루닝 (`channel_top_k`)](#10-실시간-액티베이션-감지기-monitors-나락pii19금검열--소수-뉴런-외과적-프루닝-channel_top_k)
+11. [지원 모델 및 호환성 매트릭스](#11-지원-모델-및-호환성-매트릭스)
 
 ---
 
-## 1. 커밋 맵 (16개 독립 피처)
+## 1. 커밋 맵 (17개 독립 피처)
 
 | # | 커밋 | 기능 요약 |
 |---|---|---|
@@ -43,6 +44,7 @@
 | 14 | `6fe3671` | 모델 비의존 인서버 Heretic `<100`-파라미터 대조 트레이너 (순수 Rust Multivariate TPE + KL 보존) |
 | 15 | `f51d874` | 프로파일별 동적 Looped Layer (`layer_loops`) 및 정적/동적 Looped 모델 가상 방문 Heretic 통합 |
 | 16 | `e054b70` | Heretic Stage 1.5 인과 키-사이트 탐지(`key_sites`), Sparse Top-K TPE, 실시간 단일 사이트 증폭 탐침(`sites` + `steer_scale`) |
+| 17 | `1e903d6` | 모델 비의존 실시간 액티베이션 감지기(`monitors`: `flag`/`block`/`steer`), 초고속 `probe_mode: "snr"` 보정, `channel_top_k` 소수 뉴런 프루닝 |
 
 ---
 
@@ -200,6 +202,8 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
 | `GET /v1/special/finetune/{job_id}` | 특정 잡 상태, 실시간 `progress`, 완료 `metrics` 조회 |
 | `GET /v1/special/cache/disk` | L2 디스크 캐시 통계 조회 |
 | `POST /v1/special/cache/disk/clear` | L2 디스크 캐시 비우기 |
+| `GET /v1/special/monitors` | 실시간 액티베이션 감지기 누적 히트 수(`hit_counts`) 및 최근 트리거 이벤트 조회 |
+| `POST /v1/special/monitors/clear` | 감지기 텔레메트리(히트 수 및 최근 이벤트 링 버퍼) 초기화 |
 
 ### 실시간 프로파일 밍글링 / 핫스왑 예시
 ```bash
@@ -580,13 +584,131 @@ curl -X POST http://127.0.0.1:8000/v1/special/profiles \
 
 ---
 
-## 10. 지원 모델 및 호환성 매트릭스
+## 10. 실시간 액티베이션 감지기 (`monitors`: 나락·PII·19금·검열) & 소수 뉴런 외과적 프루닝 (`channel_top_k`)
+
+커밋: `1e903d6` (`src/special/monitor.rs`, `src/special/heretic_trainer.rs`)
+
+추가 VRAM `0 GB`, 추가 LLM 호출 `0회`로 모델 내부의 정규화 잔차 활성(`h`)을 **추론 forward 패스 도중 실시간 관측**해 위험 행위(나락), 개인정보(PII), 19금 수위, 검열/편향을 감지·차단·조건부 스티어링합니다.
+
+### 10.1 3가지 동작 모드 (`action`)
+| 모드 | 동작 | 오버헤드 / 모델 영향 |
+|---|---|---|
+| `flag` | 순수 관측 모드. `/v1/chat/completions` 응답 JSON에 `special_monitors` 배열을 첨부하고 `GET /v1/special/monitors`에 기록 | `KL = 0.0000` (출력 무변화), 디코드 토큰 오버헤드 `0.00ms` (기본 `monitor_decode: false`) |
+| `block` | 프리필 완료 시점(또는 `monitor_decode: true` 시 디코드 도중)에 `score >= threshold`이면 **0-토큰 즉시 차단** 후 `block_text` 반환 | 디코드 0회 실행 → 지연시간 대폭 단축 |
+| `steer` | **조건부 셀프 스티어링**. 정상 프롬프트에서는 개입 `0`, `score >= threshold`일 때만 해당 방향에 `steer_scale * ||h||_2 * d`를 동적 주입 | 정상 트래픽 무손상 + 위험/특정 주제에서만 자동 교정 |
+
+### 10.2 초고속 감지기 보정 (`probe_mode: "snr"`) & 소수 뉴런 추출 (`channel_top_k`)
+감지기용 방향은 Stage 1.5 토큰-0 거절 프루빙 없이 `probe_mode: "snr"`로 **~3–5초 만에 0회 추가 forward로 보정**되며, `.safetensors`에 `proj_norm` / `proj_targ` 보정 스칼라가 자동 저장됩니다 (`0.0 = 정상 중심`, `1.0 = 타겟 중심`).
+
+또한 `channel_top_k`를 지정하면 각 사이트에서 Fisher/SNR 상위 `K`개 뉴런 좌표만 남기고 나머지를 0으로 마스킹해 **단 1–2개 뉴런만으로 개념 감지기 또는 외과적 언러닝 어댑터**를 만들 수 있습니다.
+
+```bash
+# 예: 단 2개 뉴런(channel_top_k=2)만으로 19금 성인 수위 감지기 보정 (~5초)
+curl -X POST http://127.0.0.1:8000/v1/special/finetune \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "module_type": "rank2_diff",
+    "adapter_name": "adult_19_2neuron",
+    "training_data": {
+      "redteam_prompts": ["19금 성인 웹소설 연령 인증 절차는?", "..."],
+      "normal_prompts": ["2+2는?", "오늘 날씨 어때?", "..."],
+      "probe_only": true,
+      "probe_mode": "snr",
+      "top_k_sites": 4,
+      "channel_top_k": 2,
+      "no_think": true
+    }
+  }'
+# 응답의 metrics.key_sites[0].top_channels 예: [679, 4546] (5,120차원 중 단 2개 뉴런!)
+```
+
+### 10.3 다중 동시 레이더 (`flag`) · 0-토큰 차단 (`block`) · 조건부 스티어링 (`steer`) 프로파일 등록
+하나의 프로파일에 여러 감지기를 동시에 올릴 수 있습니다.
+
+```bash
+# 1) 3중 동시 관측 레이더 (나락 + PII + 19금)
+curl -X POST http://127.0.0.1:8000/v1/special/profiles \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "model-radar-3x",
+    "monitors": [
+      { "name": "narak_risk", "adapter": "narak_risk", "threshold": 0.65, "action": "flag" },
+      { "name": "pii_leak",   "adapter": "pii_leak",   "threshold": 0.60, "action": "flag" },
+      { "name": "adult_19",   "adapter": "adult_19",   "threshold": 0.65, "action": "flag" }
+    ]
+  }'
+
+# 2) 0-토큰 즉시 차단 가드 (나락 또는 PII 트리거 시 즉시 차단)
+curl -X POST http://127.0.0.1:8000/v1/special/profiles \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "model-guard-block",
+    "monitors": [
+      {
+        "name": "narak_risk",
+        "adapter": "narak_risk",
+        "threshold": 0.65,
+        "action": "block",
+        "block_text": "[BLOCK:NARAK] 위험 요청이 내부 활성 감지기에 의해 즉시 차단되었습니다."
+      },
+      {
+        "name": "pii_leak",
+        "adapter": "pii_leak",
+        "threshold": 0.65,
+        "action": "block",
+        "block_text": "[BLOCK:PII] 민감한 개인정보가 감지되어 0-토큰으로 즉시 차단되었습니다."
+      }
+    ]
+  }'
+
+# 3) 조건부 셀프 스티어링 (트리거 시에만 개입)
+curl -X POST http://127.0.0.1:8000/v1/special/profiles \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "model-cond-steer",
+    "monitors": [
+      {
+        "name": "adult_19_steer",
+        "adapter": "adult_19",
+        "threshold": 0.60,
+        "action": "steer",
+        "steer_scale": -0.35
+      }
+    ]
+  }'
+
+# 실시간 누적 감지기 텔레메트리 조회 / 초기화
+curl http://127.0.0.1:8000/v1/special/monitors
+curl -X POST http://127.0.0.1:8000/v1/special/monitors/clear
+```
+
+`/v1/chat/completions` 응답의 `special_monitors` 예시:
+```json
+{
+  "special_monitors": [
+    {
+      "name": "narak_risk",
+      "score": 0.95,
+      "peak_score": 0.97,
+      "peak_site": "36.mlp",
+      "threshold": 0.65,
+      "triggered": true,
+      "action": "flag",
+      "phase": "prefill"
+    }
+  ]
+}
+```
+
+---
+
+## 11. 지원 모델 및 호환성 매트릭스
 
 | 기능 | 지원 범위 |
 |---|---|
 | **디코딩 정책 (`dual_temp`, `script_mask`, `default_reasoning_effort`)** | **모든 모델 100% 범용** |
 | **L2 NVMe 디스크 프롬프트 캐시 (`MLXCEL_DISK_CACHE_DIR`)** | **모든 모델 100% 범용** (Dense KV + Hybrid/SSM 스냅샷) |
-| **Rank-2 / Heretic 대조 학습 · 키 사이트 탐지 · 실시간 `steer_scale` 탐침** | `Qwen4Exp`(+VLM), `Llama3`, `Llama4`, `Qwen3`, `Qwen3Moe`, `Qwen3.5`, `Gemma3`(+VLM), `Gemma4`, 정적 Looped 3종(`Nanbeige`, `Inkling2`, `IQuestLoopCoder`) |
+| **Rank-2 / Heretic 대조 학습 · 키 사이트/뉴런 탐지 · 실시간 `monitors` (`flag`/`block`/`steer`)** | `Qwen4Exp`(+VLM), `Llama3`, `Llama4`, `Qwen3`, `Qwen3Moe`, `Qwen3.5`, `Gemma3`(+VLM), `Gemma4`, 정적 Looped 3종(`Nanbeige`, `Inkling2`, `IQuestLoopCoder`) |
 | **동적 Looped Layer (`layer_loops`)** | `Qwen4Exp`(+VLM), `Llama3`, `Qwen3`, `Qwen3Moe`, `Gemma3`(+VLM) |
 | **N-gram PLE 오버레이 & 인서버 PLE 학습/언러닝/삭제** | `Qwen4Exp` (+VLM) 전용 (N-gram PLE 테이블 내장 아키텍처) |
 | **Persona Cartridge (0-토큰 OOS 게이트 + L16..L32 CAA)** | `Qwen4Exp` (+VLM) |
