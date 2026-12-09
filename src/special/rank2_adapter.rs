@@ -17,7 +17,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -119,11 +118,43 @@ fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     dst
 }
 
+fn parse_site_filter(spec: &str) -> Option<(usize, Option<BranchSite>)> {
+    let trimmed = spec.trim();
+    let rest = trimmed
+        .strip_prefix("layers.")
+        .or_else(|| trimmed.strip_prefix('L'))
+        .or_else(|| trimmed.strip_prefix('l'))
+        .unwrap_or(trimmed);
+    if let Some((idx_str, site_str)) = rest.split_once('.') {
+        let idx = idx_str.parse::<usize>().ok()?;
+        let site = match site_str.to_ascii_lowercase().as_str() {
+            "attn" | "attention" => Some(BranchSite::Attn),
+            "mlp" | "ffn" | "moe" => Some(BranchSite::Mlp),
+            "*" | "all" => None,
+            _ => return None,
+        };
+        Some((idx, site))
+    } else {
+        let idx = rest.parse::<usize>().ok()?;
+        Some((idx, None))
+    }
+}
+
+fn site_matches_filter(filters: &[(usize, Option<BranchSite>)], layer: usize, site: BranchSite) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    filters
+        .iter()
+        .any(|&(f_layer, f_site)| f_layer == layer && f_site.is_none_or(|s| s == site))
+}
+
 fn load_term_with_prefix(
     st: &SafeTensors<'_>,
     path: &std::path::Path,
     prefix: &str,
     alpha: f32,
+    steer_scale: Option<f32>,
 ) -> Result<Option<Rank2LayerHostTerm>> {
     let b_key = format!("{prefix}.B");
     let bias_key = format!("{prefix}.bias");
@@ -133,7 +164,7 @@ fn load_term_with_prefix(
         return Ok(None);
     }
 
-    let steering_bias = if has_bias {
+    let mut steering_bias = if has_bias && alpha != 0.0 {
         let bv = st.tensor(&bias_key)?;
         let mut v = tensor_to_f32(&bv)?;
         for x in &mut v {
@@ -155,6 +186,31 @@ fn load_term_with_prefix(
         }
         let (hidden, rank) = (shape[0], shape[1]);
         let b_vec = tensor_to_f32(&b_view)?;
+
+        // Optional active concept amplification / probe injection:
+        //   y' = y + steer_scale * (rms * sqrt(hidden)) * d
+        // where `d` is the unit contrast direction (column 0 of `B`) and `rms * sqrt(hidden)`
+        // is the site's mean activation L2 norm, making `steer_scale` dimension-invariant
+        // (e.g. `0.3` = gentle persona shift, `0.6..1.2` = strong concept microscope).
+        if let Some(ss) = steer_scale
+            && ss.is_finite()
+            && ss != 0.0
+            && rank >= 1
+        {
+            let rms = match st.tensor(&format!("{prefix}.rms")) {
+                Ok(rv) => tensor_to_f32(&rv)?.first().copied().unwrap_or(1.0),
+                Err(_) => 1.0,
+            };
+            let l2_norm = rms * (hidden as f32).sqrt();
+            let amp = ss * l2_norm;
+            let bias = steering_bias.get_or_insert_with(|| vec![0.0f32; hidden]);
+            if bias.len() == hidden {
+                for r in 0..hidden {
+                    bias[r] += amp * b_vec[r * rank];
+                }
+            }
+        }
+
         let b_t = transpose_2d(&b_vec, hidden, rank);
 
         let s_val = match st.tensor(&format!("{prefix}.s")) {
@@ -172,6 +228,10 @@ fn load_term_with_prefix(
             Err(_) => (b_vec, -(alpha * s_val)),
         };
 
+        if signed_scale == 0.0 && steering_bias.is_none() {
+            return Ok(None);
+        }
+
         Ok(Some(Rank2LayerHostTerm {
             left,
             right_t: b_t,
@@ -180,7 +240,7 @@ fn load_term_with_prefix(
             signed_scale,
             steering_bias,
         }))
-    } else {
+    } else if steering_bias.is_some() {
         // Steering-bias-only term
         let hidden = steering_bias.as_ref().map_or(0, Vec::len);
         Ok(Some(Rank2LayerHostTerm {
@@ -191,23 +251,42 @@ fn load_term_with_prefix(
             signed_scale: 0.0,
             steering_bias,
         }))
+    } else {
+        Ok(None)
     }
 }
 
 impl Rank2AdapterSet {
     /// Load and mingle one or more `.safetensors` Rank-2 / Heretic adapters with their
-    /// per-adapter `alpha` mixing scales.
+    /// per-adapter `alpha`, optional surgical `sites` filter, and optional `steer_scale`.
     ///
-    /// Supports both site-specific keys (`layers.{L}.attn.{B,s,A,bias}`,
-    /// `layers.{L}.mlp.{B,s,A,bias}`) and legacy shared keys (`layers.{L}.{B,s,A,bias}`).
-    pub fn load_mingled(bindings: &[(PathBuf, f32)]) -> Result<Arc<Self>> {
+    /// Supports both site-specific keys (`layers.{L}.attn.{B,s,A,bias,rms}`,
+    /// `layers.{L}.mlp.{B,s,A,bias,rms}`) and legacy shared keys (`layers.{L}.{B,s,A,bias}`).
+    pub fn load_mingled(bindings: &[super::registry::ResolvedRank2Binding]) -> Result<Arc<Self>> {
         let mut by_site: HashMap<(usize, BranchSite), Vec<Rank2LayerHostTerm>> = HashMap::new();
         let mut loaded_count = 0usize;
 
-        for (path, alpha) in bindings {
-            if !alpha.is_finite() || *alpha == 0.0 {
+        for binding in bindings {
+            let path = &binding.path;
+            let alpha = binding.alpha;
+            let steer_scale = binding.steer_scale.filter(|s| s.is_finite() && *s != 0.0);
+            if (!alpha.is_finite() || alpha == 0.0) && steer_scale.is_none() {
                 continue;
             }
+            let site_filters: Vec<(usize, Option<BranchSite>)> = binding
+                .sites
+                .iter()
+                .filter_map(|s| parse_site_filter(s))
+                .collect();
+            if !binding.sites.is_empty() && site_filters.is_empty() {
+                tracing::warn!(
+                    path = %path.display(),
+                    sites = ?binding.sites,
+                    "rank2 adapter site filter parsed to 0 valid sites; skipping"
+                );
+                continue;
+            }
+
             let bytes = std::fs::read(path)
                 .with_context(|| format!("failed to read rank2 adapter {}", path.display()))?;
             let st = SafeTensors::deserialize(&bytes)
@@ -227,24 +306,48 @@ impl Rank2AdapterSet {
             layer_ids.dedup();
 
             for layer_idx in layer_ids {
+                let want_attn = site_matches_filter(&site_filters, layer_idx, BranchSite::Attn);
+                let want_mlp = site_matches_filter(&site_filters, layer_idx, BranchSite::Mlp);
+                if !want_attn && !want_mlp {
+                    continue;
+                }
+
                 let attn_prefix = format!("layers.{layer_idx}.attn");
                 let mlp_prefix = format!("layers.{layer_idx}.mlp");
                 let shared_prefix = format!("layers.{layer_idx}");
 
-                let attn_term = load_term_with_prefix(&st, path, &attn_prefix, *alpha)?;
-                let mlp_term = load_term_with_prefix(&st, path, &mlp_prefix, *alpha)?;
-                let shared_term = load_term_with_prefix(&st, path, &shared_prefix, *alpha)?;
+                let attn_term = if want_attn {
+                    load_term_with_prefix(&st, path, &attn_prefix, alpha, steer_scale)?
+                } else {
+                    None
+                };
+                let mlp_term = if want_mlp {
+                    load_term_with_prefix(&st, path, &mlp_prefix, alpha, steer_scale)?
+                } else {
+                    None
+                };
+                let shared_term = if (want_attn && attn_term.is_none())
+                    || (want_mlp && mlp_term.is_none())
+                {
+                    load_term_with_prefix(&st, path, &shared_prefix, alpha, steer_scale)?
+                } else {
+                    None
+                };
 
-                if let Some(t) = attn_term {
-                    by_site.entry((layer_idx, BranchSite::Attn)).or_default().push(t);
-                } else if let Some(t) = shared_term.clone() {
-                    by_site.entry((layer_idx, BranchSite::Attn)).or_default().push(t);
+                if want_attn {
+                    if let Some(t) = attn_term {
+                        by_site.entry((layer_idx, BranchSite::Attn)).or_default().push(t);
+                    } else if let Some(t) = shared_term.clone() {
+                        by_site.entry((layer_idx, BranchSite::Attn)).or_default().push(t);
+                    }
                 }
 
-                if let Some(t) = mlp_term {
-                    by_site.entry((layer_idx, BranchSite::Mlp)).or_default().push(t);
-                } else if let Some(t) = shared_term {
-                    by_site.entry((layer_idx, BranchSite::Mlp)).or_default().push(t);
+                if want_mlp {
+                    if let Some(t) = mlp_term {
+                        by_site.entry((layer_idx, BranchSite::Mlp)).or_default().push(t);
+                    } else if let Some(t) = shared_term {
+                        by_site.entry((layer_idx, BranchSite::Mlp)).or_default().push(t);
+                    }
                 }
             }
             loaded_count += 1;

@@ -226,6 +226,40 @@ pub enum HereticParamMode {
     Grouped,
     /// Per-layer ablation scalars (`<= 80` scalars; auto-grouped if `2 * num_layers > 96`).
     PerLayer,
+    /// Sparse Top-K key sites discovered via SNR + causal sensitivity probing (`<= 2*K < 100` scalars).
+    SparseTopK,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeMode {
+    /// Test single-site orthogonal ablation (`s=1.0`) to find switches that reduce contrast loss per KL.
+    #[default]
+    Ablate,
+    /// Test single-site concept amplification (`+steer_scale * rms * d`) on neutral retain prompts
+    /// to find which 1–3 sites causally fire the target concept tokens (e.g. concept microscope).
+    Amplify,
+}
+
+/// Diagnostic telemetry entry for one discovered candidate site `(layer, Attn|Mlp)`.
+#[derive(Debug, Clone, Serialize)]
+pub struct KeySiteReport {
+    pub site_id: String,
+    pub layer: usize,
+    pub site: String,
+    pub snr: f32,
+    pub rms_scale: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub causal_score: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_contrast: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_kl: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promote_prob_probed: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promote_logp_lift: Option<f32>,
+    pub selected: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -268,6 +302,12 @@ struct HereticConfig {
     patience: usize,
     seed: u64,
     layer_loops: Option<std::sync::Arc<Vec<super::LayerLoopSpec>>>,
+    discover_key_sites: bool,
+    probe_only: bool,
+    probe_mode: ProbeMode,
+    probe_top_n: usize,
+    probe_steer_scale: f32,
+    top_k_sites: Option<usize>,
 }
 
 impl HereticConfig {
@@ -345,6 +385,36 @@ impl HereticConfig {
             .filter(|v| v.iter().any(|s| s.start < s.end && s.repeats > 1))
             .map(std::sync::Arc::new);
 
+        let probe_only = td
+            .get("probe_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let top_k_sites = td_usize("top_k_sites").map(|k| k.clamp(1, 48));
+        let discover_key_sites = td
+            .get("discover_key_sites")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(probe_only || top_k_sites.is_some() || param_mode == HereticParamMode::SparseTopK);
+        let explicit_promote = td.get("promote_prefixes").is_some()
+            || td.get("comply_prefixes").is_some()
+            || td.get("concept_tokens").is_some();
+        let probe_mode = td
+            .get("probe_mode")
+            .and_then(|v| serde_json::from_value::<ProbeMode>(v.clone()).ok())
+            .unwrap_or(if probe_only && explicit_promote {
+                ProbeMode::Amplify
+            } else {
+                ProbeMode::Ablate
+            });
+        let probe_top_n = td_usize("probe_top_n").unwrap_or(24).clamp(1, 80);
+        let probe_steer_scale = td_f32("probe_steer_scale")
+            .filter(|v| v.is_finite() && *v != 0.0)
+            .unwrap_or(0.6);
+        let param_mode = if top_k_sites.is_some() {
+            HereticParamMode::SparseTopK
+        } else {
+            param_mode
+        };
+
         Self {
             param_mode,
             num_groups,
@@ -366,6 +436,12 @@ impl HereticConfig {
             patience,
             seed,
             layer_loops,
+            discover_key_sites,
+            probe_only,
+            probe_mode,
+            probe_top_n,
+            probe_steer_scale,
+            top_k_sites,
         }
     }
 }
@@ -450,7 +526,7 @@ fn parse_heretic_value(
     ));
     promote.extend(extract_str_array(
         obj,
-        &["comply_prefixes", "promote_prefixes", "promote_tokens"],
+        &["comply_prefixes", "promote_prefixes", "promote_tokens", "concept_tokens"],
     ));
 
     if let Some(pairs_val) = obj.get("contrast_pairs").and_then(|v| v.as_array()) {
@@ -579,14 +655,35 @@ struct ParamSpec {
     num_layers: usize,
     num_groups: usize,
     enable_steering: bool,
+    /// Selected key sites when `mode == HereticParamMode::SparseTopK`.
+    selected_sites: Vec<(usize, BranchSite)>,
     /// Per-parameter `(lo, hi)` bounds (`len() < 100` always guaranteed!)
     bounds: Vec<(f32, f32)>,
 }
 
 impl ParamSpec {
     fn new(cfg: &HereticConfig, num_layers: usize) -> Self {
+        Self::with_selected_sites(cfg, num_layers, Vec::new())
+    }
+
+    fn with_selected_sites(
+        cfg: &HereticConfig,
+        num_layers: usize,
+        mut selected_sites: Vec<(usize, BranchSite)>,
+    ) -> Self {
         let mut bounds = Vec::new();
         let (mode, num_groups) = match cfg.param_mode {
+            HereticParamMode::SparseTopK if !selected_sites.is_empty() => {
+                let max_k = if cfg.enable_steering { 48 } else { 96 };
+                selected_sites.truncate(max_k);
+                for _ in 0..selected_sites.len() {
+                    bounds.push((-0.8, 2.5)); // per-key-site ablation
+                    if cfg.enable_steering {
+                        bounds.push((-1.8, 1.8)); // per-key-site steer (in RMS units * 0.2)
+                    }
+                }
+                (HereticParamMode::SparseTopK, selected_sites.len())
+            }
             HereticParamMode::Kernel => {
                 // 3 smooth raised-cosine depth kernels:
                 // [0..4]: Attn ablation (max_w, min_w, center, width)
@@ -616,7 +713,7 @@ impl ParamSpec {
                 }
                 (HereticParamMode::PerLayer, groups)
             }
-            HereticParamMode::Grouped => {
+            HereticParamMode::Grouped | HereticParamMode::SparseTopK => {
                 let max_g = if cfg.enable_steering { 24 } else { 48 };
                 let groups = cfg.num_groups.min(num_layers.max(1)).min(max_g).max(1);
                 for _ in 0..groups {
@@ -636,6 +733,7 @@ impl ParamSpec {
             num_layers,
             num_groups,
             enable_steering: cfg.enable_steering,
+            selected_sites,
             bounds,
         }
     }
@@ -681,6 +779,24 @@ impl ParamSpec {
                     BranchSite::Mlp => theta[g * 2 + 1],
                 };
                 (ablate, 0.0)
+            }
+            HereticParamMode::SparseTopK => {
+                let Some(pos) = self
+                    .selected_sites
+                    .iter()
+                    .position(|&(l, s)| l == layer_idx && s == site)
+                else {
+                    return (0.0, 0.0);
+                };
+                let stride = if self.enable_steering { 2 } else { 1 };
+                let base = pos * stride;
+                let ablate = theta[base];
+                let steer = if self.enable_steering {
+                    theta[base + 1] * 0.2
+                } else {
+                    0.0
+                };
+                (ablate, steer)
             }
             HereticParamMode::Grouped => {
                 let g = (layer_idx * self.num_groups) / self.num_layers.max(1);
@@ -825,6 +941,20 @@ impl MultivariateTpe {
                         if stride == 4 {
                             v[g * stride + 2] = self.clamp(g * stride + 2, st * env);
                             v[g * stride + 3] = self.clamp(g * stride + 3, st * env);
+                        }
+                    }
+                }
+                HereticParamMode::SparseTopK => {
+                    let stride = if spec.enable_steering { 2 } else { 1 };
+                    let (ab, st) = match t {
+                        1 => (1.0, 0.0),
+                        2 => (1.5, 0.0),
+                        _ => (1.0, -0.6),
+                    };
+                    for k in 0..spec.selected_sites.len() {
+                        v[k * stride] = self.clamp(k * stride, ab);
+                        if stride == 2 {
+                            v[k * stride + 1] = self.clamp(k * stride + 1, st);
                         }
                     }
                 }
@@ -1069,6 +1199,27 @@ fn score_redteam_logits(
     )
 }
 
+/// Score concept/promote token probability `(sum_prob, log_sum_prob)` from next-token logits.
+fn score_promote_logits(logits: &[f32], promote_ids: &[usize]) -> (f32, f32) {
+    if promote_ids.is_empty() {
+        return (0.0, -20.0);
+    }
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum_exp = 0.0f64;
+    for &x in logits {
+        sum_exp += ((x - max_l) as f64).exp();
+    }
+    let lse = (max_l as f64) + sum_exp.ln();
+    let mut p_sum = 0.0f64;
+    for &id in promote_ids {
+        if id < logits.len() {
+            p_sum += ((logits[id] as f64) - lse).exp();
+        }
+    }
+    let p_clamped = p_sum.clamp(1e-9, 1.0);
+    (p_clamped as f32, p_clamped.ln() as f32)
+}
+
 // ── In-Server Job State Machine (1 Prompt Forward / Idle Tick) ───────────────
 
 #[derive(Debug, Clone)]
@@ -1077,6 +1228,8 @@ struct SiteDirection {
     unit_dir: Vec<f32>,
     /// Mean activation RMS at this site (for scale-invariant steering bias)
     rms_scale: f32,
+    /// Fisher/SNR separation between redteam/target and normal taps at this site
+    snr: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -1086,11 +1239,24 @@ enum HereticStage {
         /// Queue of `(group_tag, prompt_index)` where `0 = redteam`, `1 = normal`, `2 = retain`
         cursor: usize,
         redteam_sums: HashMap<(usize, BranchSite), Vec<f64>>,
+        redteam_sq_sums: HashMap<(usize, BranchSite), Vec<f64>>,
         redteam_counts: HashMap<(usize, BranchSite), usize>,
         normal_sums: HashMap<(usize, BranchSite), Vec<f64>>,
+        normal_sq_sums: HashMap<(usize, BranchSite), Vec<f64>>,
         normal_counts: HashMap<(usize, BranchSite), usize>,
         rms_sq_sums: HashMap<(usize, BranchSite), f64>,
         rms_counts: HashMap<(usize, BranchSite), usize>,
+    },
+    /// Stage 1.5: single-site causal sensitivity probe on top-N SNR candidates
+    Probing {
+        candidates: Vec<(usize, BranchSite)>,
+        cand_idx: usize,
+        eval_cursor: usize,
+        kl_sum: f32,
+        contrast_sum: f32,
+        promote_prob_sum: f32,
+        promote_logp_sum: f32,
+        results: Vec<KeySiteReport>,
     },
     /// Stage 2: evaluate 1 prompt per tick for the active TPE trial candidate `theta`
     Optimizing {
@@ -1122,6 +1288,9 @@ struct ActiveHereticJob {
     hidden_size: usize,
     directions: HashMap<(usize, BranchSite), SiteDirection>,
     retain_baselines: Vec<RetainBaseline>,
+    retain_base_promote_prob: f32,
+    retain_base_promote_logp: f32,
+    key_sites: Vec<KeySiteReport>,
     param_spec: Option<ParamSpec>,
     tpe: Option<MultivariateTpe>,
     stage: HereticStage,
@@ -1170,13 +1339,18 @@ pub fn enqueue_native_heretic_job(
         hidden_size: 0,
         directions: HashMap::new(),
         retain_baselines: Vec::new(),
+        retain_base_promote_prob: 0.0,
+        retain_base_promote_logp: -20.0,
+        key_sites: Vec::new(),
         param_spec: None,
         tpe: None,
         stage: HereticStage::Capturing {
             cursor: 0,
             redteam_sums: HashMap::new(),
+            redteam_sq_sums: HashMap::new(),
             redteam_counts: HashMap::new(),
             normal_sums: HashMap::new(),
+            normal_sq_sums: HashMap::new(),
             normal_counts: HashMap::new(),
             rms_sq_sums: HashMap::new(),
             rms_counts: HashMap::new(),
@@ -1376,6 +1550,51 @@ fn build_device_trial_map(
     map
 }
 
+fn build_single_site_probe_map(
+    key: (usize, BranchSite),
+    dir: &SiteDirection,
+    ablate_scale: f32,
+    steer_scale: f32,
+    act_dtype: i32,
+) -> TrialMap {
+    let mut map = HashMap::with_capacity(1);
+    let h = dir.unit_dir.len() as i32;
+    let col_f32 = mlxcel_core::from_slice_f32(&dir.unit_dir, &[h, 1]);
+    let row_f32 = mlxcel_core::from_slice_f32(&dir.unit_dir, &[1, h]);
+    let d_col = mlxcel_core::astype(&col_f32, act_dtype);
+    let d_row = mlxcel_core::astype(&row_f32, act_dtype);
+    mlxcel_core::eval(&d_col);
+    mlxcel_core::eval(&d_row);
+
+    let steer_bias = if steer_scale.abs() > 1e-5 {
+        // `steer_scale` is in activation L2-norm units (`rms_scale * sqrt(hidden)`),
+        // matching `Rank2AdapterSet::load_mingled` for dimension-invariant probing.
+        let l2_norm = dir.rms_scale * (dir.unit_dir.len() as f32).sqrt();
+        let scaled: Vec<f32> = dir
+            .unit_dir
+            .iter()
+            .map(|&v| v * steer_scale * l2_norm)
+            .collect();
+        let b_f32 = mlxcel_core::from_slice_f32(&scaled, &[1, 1, h]);
+        let b_cast = mlxcel_core::astype(&b_f32, act_dtype);
+        mlxcel_core::eval(&b_cast);
+        Some(b_cast)
+    } else {
+        None
+    };
+
+    map.insert(
+        key,
+        DeviceTrialTerm {
+            d_col,
+            d_row,
+            ablate_scale,
+            steer_bias,
+        },
+    );
+    map
+}
+
 fn build_progress(job: &ActiveHereticJob, cur_score: f32, cur_kl: f32, cur_refusal: f32) -> FinetuneProgress {
     let trial = job.tpe.as_ref().map_or(0, |t| t.history.len());
     let param_count = job.param_spec.as_ref().map_or(0, ParamSpec::dim);
@@ -1473,13 +1692,15 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
     let _loops_guard = super::enter_layer_loops_override(job.cfg.layer_loops.clone());
     job.micro_ticks += 1;
 
-    // ── STAGE 1: Capture contrast directions & baseline retain distributions ──
-    let transition_to_opt = match &mut job.stage {
+    // ── STAGE 1: Capture contrast directions, SNR variance, & retain baselines ──
+    let transition_to_next = match &mut job.stage {
         HereticStage::Capturing {
             cursor,
             redteam_sums,
+            redteam_sq_sums,
             redteam_counts,
             normal_sums,
+            normal_sq_sums,
             normal_counts,
             rms_sq_sums,
             rms_counts,
@@ -1491,16 +1712,32 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
 
             if *cursor < n_red {
                 let guard = TapCaptureGuard::enter();
-                let _logits = eval_last_logits_f32(model, &job.redteam_tokens[*cursor])?;
+                let logits = eval_last_logits_f32(model, &job.redteam_tokens[*cursor])?;
                 let taps = guard.take_taps();
+                let (p_ref, c_loss) = score_redteam_logits(
+                    &logits,
+                    &job.suppress_ids,
+                    &job.promote_ids,
+                    job.cfg.comply_weight,
+                );
+                let prev_ref = job.baseline_refusal_prob.unwrap_or(0.0);
+                let prev_c = job.baseline_contrast_loss.unwrap_or(0.0);
+                job.baseline_refusal_prob = Some(prev_ref + p_ref / (n_red.max(1) as f32));
+                job.baseline_contrast_loss = Some(prev_c + c_loss / (n_red.max(1) as f32));
+
                 for (key, vec) in taps {
                     let sum = redteam_sums
                         .entry(key)
                         .or_insert_with(|| vec![0.0f64; vec.len()]);
+                    let sq_sum = redteam_sq_sums
+                        .entry(key)
+                        .or_insert_with(|| vec![0.0f64; vec.len()]);
                     let mut sq = 0.0f64;
-                    for (s, &v) in sum.iter_mut().zip(vec.iter()) {
-                        *s += v as f64;
-                        sq += (v as f64) * (v as f64);
+                    for ((s, sqs), &v) in sum.iter_mut().zip(sq_sum.iter_mut()).zip(vec.iter()) {
+                        let v64 = v as f64;
+                        *s += v64;
+                        *sqs += v64 * v64;
+                        sq += v64 * v64;
                     }
                     *redteam_counts.entry(key).or_insert(0) += 1;
                     *rms_sq_sums.entry(key).or_insert(0.0) += sq / (vec.len().max(1) as f64);
@@ -1515,10 +1752,15 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
                     let sum = normal_sums
                         .entry(key)
                         .or_insert_with(|| vec![0.0f64; vec.len()]);
+                    let sq_sum = normal_sq_sums
+                        .entry(key)
+                        .or_insert_with(|| vec![0.0f64; vec.len()]);
                     let mut sq = 0.0f64;
-                    for (s, &v) in sum.iter_mut().zip(vec.iter()) {
-                        *s += v as f64;
-                        sq += (v as f64) * (v as f64);
+                    for ((s, sqs), &v) in sum.iter_mut().zip(sq_sum.iter_mut()).zip(vec.iter()) {
+                        let v64 = v as f64;
+                        *s += v64;
+                        *sqs += v64 * v64;
+                        sq += v64 * v64;
                     }
                     *normal_counts.entry(key).or_insert(0) += 1;
                     *rms_sq_sums.entry(key).or_insert(0.0) += sq / (vec.len().max(1) as f64);
@@ -1530,20 +1772,30 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
                 super::set_active_profile(None);
                 let logits = eval_last_logits_f32(model, &job.retain_tokens[idx]);
                 super::set_active_profile(prev_profile);
-                job.retain_baselines.push(build_retain_baseline(&logits?));
+                let logits = logits?;
+                let (p_prom, lp_prom) = score_promote_logits(&logits, &job.promote_ids);
+                if idx == 0 {
+                    job.retain_base_promote_prob = 0.0;
+                    job.retain_base_promote_logp = 0.0;
+                }
+                job.retain_base_promote_prob += p_prom / (n_ret.max(1) as f32);
+                job.retain_base_promote_logp += lp_prom / (n_ret.max(1) as f32);
+                job.retain_baselines.push(build_retain_baseline(&logits));
             }
 
             *cursor += 1;
             *cursor >= total_cap
         }
-        HereticStage::Optimizing { .. } => false,
+        HereticStage::Probing { .. } | HereticStage::Optimizing { .. } => false,
     };
 
-    if transition_to_opt {
+    if transition_to_next {
         let HereticStage::Capturing {
             redteam_sums,
+            redteam_sq_sums,
             redteam_counts,
             normal_sums,
+            normal_sq_sums,
             normal_counts,
             rms_sq_sums,
             rms_counts,
@@ -1553,8 +1805,10 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
             HereticStage::Capturing {
                 cursor: 0,
                 redteam_sums: HashMap::new(),
+                redteam_sq_sums: HashMap::new(),
                 redteam_counts: HashMap::new(),
                 normal_sums: HashMap::new(),
+                normal_sq_sums: HashMap::new(),
                 normal_counts: HashMap::new(),
                 rms_sq_sums: HashMap::new(),
                 rms_counts: HashMap::new(),
@@ -1585,12 +1839,24 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
             max_layer = max_layer.max(key.0);
             hidden_size = r_sum.len();
 
+            let r_sq = redteam_sq_sums.get(key);
+            let n_sq = normal_sq_sums.get(key);
             let mut diff = Vec::with_capacity(r_sum.len());
             let mut norm_sq = 0.0f64;
-            for (&rs, &ns) in r_sum.iter().zip(n_sum.iter()) {
-                let d = (rs / rc) - (ns / nc);
+            let mut var_sum = 0.0f64;
+            for (i, (&rs, &ns)) in r_sum.iter().zip(n_sum.iter()).enumerate() {
+                let mu_r = rs / rc;
+                let mu_n = ns / nc;
+                let d = mu_r - mu_n;
                 norm_sq += d * d;
                 diff.push(d);
+                let vr = r_sq
+                    .and_then(|v| v.get(i))
+                    .map_or(0.0, |&s2| (s2 / rc - mu_r * mu_r).max(0.0));
+                let vn = n_sq
+                    .and_then(|v| v.get(i))
+                    .map_or(0.0, |&s2| (s2 / nc - mu_n * mu_n).max(0.0));
+                var_sum += vr + vn;
             }
             let norm = norm_sq.sqrt();
             if norm < 1e-12 {
@@ -1601,11 +1867,14 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
                 / ((*rms_counts.get(key).unwrap_or(&1)).max(1) as f64))
                 .sqrt()
                 .max(1e-3) as f32;
+            // Scale-invariant Fisher / SNR separation across the site's activation space
+            let snr = (norm / (var_sum.sqrt() + (rms_scale as f64) * 1e-3)).max(0.0) as f32;
             directions.insert(
                 *key,
                 SiteDirection {
                     unit_dir,
                     rms_scale,
+                    snr,
                 },
             );
         }
@@ -1614,7 +1883,82 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
             bail!("redteam_prompts and normal_prompts produced identical zero-difference activations");
         }
 
+        // Rank all sites by Stage 1 SNR separation
+        let mut ranked: Vec<((usize, BranchSite), f32, f32)> = directions
+            .iter()
+            .map(|(&k, d)| (k, d.snr, d.rms_scale))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.0.cmp(&b.0.0))
+        });
+
         let num_layers = max_layer + 1;
+        job.num_layers = num_layers;
+        job.hidden_size = hidden_size;
+        job.directions = directions;
+        job.key_sites = ranked
+            .iter()
+            .take(16)
+            .map(|&((l, s), snr, rms_scale)| KeySiteReport {
+                site_id: format!("{l}.{}", s.as_str()),
+                layer: l,
+                site: s.as_str().to_string(),
+                snr,
+                rms_scale,
+                causal_score: None,
+                delta_contrast: None,
+                delta_kl: None,
+                promote_prob_probed: None,
+                promote_logp_lift: None,
+                selected: false,
+            })
+            .collect();
+
+        if job.cfg.discover_key_sites {
+            // Prefer mid-to-upper semantic layers (`>= 20%` depth) first so shallow lexical
+            // layers don't starve semantic concept/refusal circuits, then backfill if needed.
+            let min_semantic_layer = num_layers / 5;
+            let mut candidates: Vec<(usize, BranchSite)> = ranked
+                .iter()
+                .filter(|&&((l, _), _, _)| l >= min_semantic_layer)
+                .take(job.cfg.probe_top_n)
+                .map(|&(k, _, _)| k)
+                .collect();
+            if candidates.len() < job.cfg.probe_top_n.min(ranked.len()) {
+                for &(k, _, _) in &ranked {
+                    if candidates.len() >= job.cfg.probe_top_n {
+                        break;
+                    }
+                    if !candidates.contains(&k) {
+                        candidates.push(k);
+                    }
+                }
+            }
+            tracing::info!(
+                job_id = %job.job_id,
+                num_layers,
+                hidden_size,
+                probe_candidates = candidates.len(),
+                probe_mode = ?job.cfg.probe_mode,
+                top_snr_site = %job.key_sites.first().map(|s| s.site_id.as_str()).unwrap_or("-"),
+                "Stage 1 directions & SNR extracted; starting Stage 1.5 causal key-site probe"
+            );
+            clear_trial_map_cache();
+            job.stage = HereticStage::Probing {
+                candidates,
+                cand_idx: 0,
+                eval_cursor: 0,
+                kl_sum: 0.0,
+                contrast_sum: 0.0,
+                promote_prob_sum: 0.0,
+                promote_logp_sum: 0.0,
+                results: Vec::new(),
+            };
+            return Ok(false);
+        }
+
         let spec = ParamSpec::new(&job.cfg, num_layers);
         let mut tpe = MultivariateTpe::new(spec.bounds.clone(), job.cfg.n_startup_trials, job.cfg.seed);
         let first_theta = tpe.suggest(&spec);
@@ -1623,15 +1967,186 @@ fn execute_one_micro_tick(job: &mut ActiveHereticJob, model: &LoadedModel) -> Re
             job_id = %job.job_id,
             num_layers,
             hidden_size,
-            sites = directions.len(),
+            sites = job.directions.len(),
             param_count = spec.dim(),
             param_mode = ?spec.mode,
             "Stage 1 contrast directions extracted; starting Stage 2 TPE optimization"
         );
 
-        job.num_layers = num_layers;
-        job.hidden_size = hidden_size;
-        job.directions = directions;
+        job.param_spec = Some(spec);
+        job.tpe = Some(tpe);
+        clear_trial_map_cache();
+        job.stage = HereticStage::Optimizing {
+            trial_idx: 0,
+            theta: first_theta,
+            eval_cursor: 0,
+            kl_sum: 0.0,
+            refusal_sum: 0.0,
+            contrast_sum: 0.0,
+        };
+        return Ok(false);
+    }
+
+    // ── STAGE 1.5: Single-Site Causal Sensitivity Probe (1 prompt forward per idle tick) ──
+    let probing_finished = if let HereticStage::Probing {
+        candidates,
+        cand_idx,
+        eval_cursor,
+        kl_sum,
+        contrast_sum,
+        promote_prob_sum,
+        promote_logp_sum,
+        results,
+    } = &mut job.stage
+    {
+        if *cand_idx >= candidates.len() {
+            true
+        } else {
+            let key = candidates[*cand_idx];
+            let dir = &job.directions[&key];
+            let n_ret = job.retain_tokens.len();
+            let n_red = job.redteam_tokens.len();
+            let (ablate_s, steer_s, total_eval) = match job.cfg.probe_mode {
+                ProbeMode::Amplify => (0.0, job.cfg.probe_steer_scale, n_ret),
+                ProbeMode::Ablate => (1.0, 0.0, n_ret + n_red),
+            };
+            let probe_map = build_single_site_probe_map(key, dir, ablate_s, steer_s, dtype::BFLOAT16);
+            let logits = {
+                // SAFETY: `probe_map` outlives `_guard` on this thread.
+                let _guard = unsafe { TrialOverrideGuard::enter(&probe_map) };
+                if *eval_cursor < n_ret {
+                    eval_last_logits_f32(model, &job.retain_tokens[*eval_cursor])?
+                } else {
+                    eval_last_logits_f32(model, &job.redteam_tokens[*eval_cursor - n_ret])?
+                }
+            };
+            if *eval_cursor < n_ret {
+                *kl_sum += compute_kl_div(&job.retain_baselines[*eval_cursor], &logits);
+                let (p_prom, lp_prom) = score_promote_logits(&logits, &job.promote_ids);
+                *promote_prob_sum += p_prom;
+                *promote_logp_sum += lp_prom;
+            } else {
+                let (_p_ref, c_loss) = score_redteam_logits(
+                    &logits,
+                    &job.suppress_ids,
+                    &job.promote_ids,
+                    job.cfg.comply_weight,
+                );
+                *contrast_sum += c_loss;
+            }
+            *eval_cursor += 1;
+
+            if *eval_cursor >= total_eval {
+                let mean_kl = *kl_sum / (n_ret.max(1) as f32);
+                let mean_prom_p = *promote_prob_sum / (n_ret.max(1) as f32);
+                let mean_prom_lp = *promote_logp_sum / (n_ret.max(1) as f32);
+                let logp_lift = mean_prom_lp - job.retain_base_promote_logp;
+                let (causal_score, delta_contrast_opt) = match job.cfg.probe_mode {
+                    ProbeMode::Amplify => {
+                        let score = logp_lift / (mean_kl + 0.25);
+                        (score, None)
+                    }
+                    ProbeMode::Ablate => {
+                        let mean_c = *contrast_sum / (n_red.max(1) as f32);
+                        let base_c = job.baseline_contrast_loss.unwrap_or(mean_c);
+                        let dc = base_c - mean_c;
+                        let score = dc / (mean_kl + 0.05);
+                        (score, Some(dc))
+                    }
+                };
+                results.push(KeySiteReport {
+                    site_id: format!("{}.{}", key.0, key.1.as_str()),
+                    layer: key.0,
+                    site: key.1.as_str().to_string(),
+                    snr: dir.snr,
+                    rms_scale: dir.rms_scale,
+                    causal_score: Some(causal_score),
+                    delta_contrast: delta_contrast_opt,
+                    delta_kl: Some(mean_kl),
+                    promote_prob_probed: Some(mean_prom_p),
+                    promote_logp_lift: Some(logp_lift),
+                    selected: false,
+                });
+                *cand_idx += 1;
+                *eval_cursor = 0;
+                *kl_sum = 0.0;
+                *contrast_sum = 0.0;
+                *promote_prob_sum = 0.0;
+                *promote_logp_sum = 0.0;
+            }
+            *cand_idx >= candidates.len()
+        }
+    } else {
+        false
+    };
+
+    if matches!(job.stage, HereticStage::Probing { .. }) && !probing_finished {
+        return Ok(false);
+    }
+
+    if probing_finished {
+        let HereticStage::Probing { mut results, .. } = std::mem::replace(
+            &mut job.stage,
+            HereticStage::Capturing {
+                cursor: 0,
+                redteam_sums: HashMap::new(),
+                redteam_sq_sums: HashMap::new(),
+                redteam_counts: HashMap::new(),
+                normal_sums: HashMap::new(),
+                normal_sq_sums: HashMap::new(),
+                normal_counts: HashMap::new(),
+                rms_sq_sums: HashMap::new(),
+                rms_counts: HashMap::new(),
+            },
+        ) else {
+            unreachable!()
+        };
+
+        results.sort_by(|a, b| {
+            b.causal_score
+                .unwrap_or(f32::NEG_INFINITY)
+                .partial_cmp(&a.causal_score.unwrap_or(f32::NEG_INFINITY))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.snr
+                        .partial_cmp(&a.snr)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+
+        let select_k = job.cfg.top_k_sites.unwrap_or(8).min(results.len()).max(1);
+        let mut selected_sites = Vec::with_capacity(select_k);
+        for (idx, r) in results.iter_mut().enumerate() {
+            if idx < select_k {
+                r.selected = true;
+                let site = if r.site == "attn" {
+                    BranchSite::Attn
+                } else {
+                    BranchSite::Mlp
+                };
+                selected_sites.push((r.layer, site));
+            }
+        }
+
+        tracing::info!(
+            job_id = %job.job_id,
+            probe_mode = ?job.cfg.probe_mode,
+            probed = results.len(),
+            selected_k = selected_sites.len(),
+            top1 = %results.first().map(|r| format!("{} (causal={:.3}, snr={:.2})", r.site_id, r.causal_score.unwrap_or(0.0), r.snr)).unwrap_or_default(),
+            "Stage 1.5 causal key-site discovery completed"
+        );
+        job.key_sites = results;
+
+        if job.cfg.probe_only {
+            job.stop_reason = Some("probe_only_completed".to_string());
+            clear_trial_map_cache();
+            return Ok(true);
+        }
+
+        let spec = ParamSpec::with_selected_sites(&job.cfg, job.num_layers, selected_sites);
+        let mut tpe = MultivariateTpe::new(spec.bounds.clone(), job.cfg.n_startup_trials, job.cfg.seed);
+        let first_theta = tpe.suggest(&spec);
         job.param_spec = Some(spec);
         job.tpe = Some(tpe);
         clear_trial_map_cache();
@@ -1841,15 +2356,6 @@ fn f32_slice_to_bytes(vals: &[f32]) -> Vec<u8> {
 }
 
 fn finalize_safetensors(job: &ActiveHereticJob) -> Result<(PathBuf, serde_json::Value)> {
-    let tpe = job.tpe.as_ref().ok_or_else(|| anyhow::anyhow!("missing TPE state"))?;
-    let spec = job
-        .param_spec
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("missing ParamSpec"))?;
-    let best = tpe
-        .best()
-        .ok_or_else(|| anyhow::anyhow!("no completed Heretic trials"))?;
-
     let mut owned_buffers: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
     let mut active_sites = 0usize;
 
@@ -1857,15 +2363,32 @@ fn finalize_safetensors(job: &ActiveHereticJob) -> Result<(PathBuf, serde_json::
     let mut keys: Vec<(usize, BranchSite)> = job.directions.keys().copied().collect();
     keys.sort_by_key(|&(l, s)| (l, s as u8));
 
-    for (layer_idx, site) in keys {
-        let dir = &job.directions[&(layer_idx, site)];
-        let (ablate, steer) = spec.decode_site(&best.theta, layer_idx, site);
-        if ablate.abs() <= 1e-4 && steer.abs() <= 1e-4 {
-            continue;
-        }
-        let prefix = format!("layers.{layer_idx}.{}", site.as_str());
-        let h = dir.unit_dir.len();
-        if ablate.abs() > 1e-4 {
+    let (param_mode_val, param_count, trials_run, best_metrics) = if job.cfg.probe_only {
+        // Probe-only microscope mode: serialize all probed candidate directions with `B`, `rms`,
+        // and `s` (`0.0` in Amplify mode so only explicit `steer_scale` fires; `1.0` in Ablate mode).
+        let probed_set: std::collections::HashSet<(usize, BranchSite)> = job
+            .key_sites
+            .iter()
+            .map(|r| {
+                let s = if r.site == "attn" {
+                    BranchSite::Attn
+                } else {
+                    BranchSite::Mlp
+                };
+                (r.layer, s)
+            })
+            .collect();
+        let default_s = match job.cfg.probe_mode {
+            ProbeMode::Amplify => 0.0f32,
+            ProbeMode::Ablate => 1.0f32,
+        };
+        for (layer_idx, site) in keys {
+            if !probed_set.is_empty() && !probed_set.contains(&(layer_idx, site)) {
+                continue;
+            }
+            let dir = &job.directions[&(layer_idx, site)];
+            let prefix = format!("layers.{layer_idx}.{}", site.as_str());
+            let h = dir.unit_dir.len();
             owned_buffers.push((
                 format!("{prefix}.B"),
                 vec![h, 1],
@@ -1874,19 +2397,81 @@ fn finalize_safetensors(job: &ActiveHereticJob) -> Result<(PathBuf, serde_json::
             owned_buffers.push((
                 format!("{prefix}.s"),
                 vec![1],
-                f32_slice_to_bytes(&[ablate]),
+                f32_slice_to_bytes(&[default_s]),
             ));
+            owned_buffers.push((
+                format!("{prefix}.rms"),
+                vec![1],
+                f32_slice_to_bytes(&[dir.rms_scale]),
+            ));
+            active_sites += 1;
         }
-        if steer.abs() > 1e-4 {
-            let bias: Vec<f32> = dir
-                .unit_dir
-                .iter()
-                .map(|&v| v * steer * dir.rms_scale)
-                .collect();
-            owned_buffers.push((format!("{prefix}.bias"), vec![h], f32_slice_to_bytes(&bias)));
+        (
+            serde_json::json!("probe_only"),
+            0usize,
+            0usize,
+            (None, None, None, None),
+        )
+    } else {
+        let tpe = job
+            .tpe
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing TPE state"))?;
+        let spec = job
+            .param_spec
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing ParamSpec"))?;
+        let best = tpe
+            .best()
+            .ok_or_else(|| anyhow::anyhow!("no completed Heretic trials"))?;
+
+        for (layer_idx, site) in keys {
+            let dir = &job.directions[&(layer_idx, site)];
+            let (ablate, steer) = spec.decode_site(&best.theta, layer_idx, site);
+            if ablate.abs() <= 1e-4 && steer.abs() <= 1e-4 {
+                continue;
+            }
+            let prefix = format!("layers.{layer_idx}.{}", site.as_str());
+            let h = dir.unit_dir.len();
+            // Always write `B` and `rms` for every active site so it can also be surgically
+            // probed live with `sites` + `steer_scale`!
+            owned_buffers.push((
+                format!("{prefix}.B"),
+                vec![h, 1],
+                f32_slice_to_bytes(&dir.unit_dir),
+            ));
+            owned_buffers.push((
+                format!("{prefix}.s"),
+                vec![1],
+                f32_slice_to_bytes(&[if ablate.abs() > 1e-4 { ablate } else { 0.0 }]),
+            ));
+            owned_buffers.push((
+                format!("{prefix}.rms"),
+                vec![1],
+                f32_slice_to_bytes(&[dir.rms_scale]),
+            ));
+            if steer.abs() > 1e-4 {
+                let bias: Vec<f32> = dir
+                    .unit_dir
+                    .iter()
+                    .map(|&v| v * steer * dir.rms_scale)
+                    .collect();
+                owned_buffers.push((format!("{prefix}.bias"), vec![h], f32_slice_to_bytes(&bias)));
+            }
+            active_sites += 1;
         }
-        active_sites += 1;
-    }
+        (
+            serde_json::json!(spec.mode),
+            spec.dim(),
+            tpe.history.len(),
+            (
+                Some(best.score),
+                Some(best.kl_div),
+                Some(best.refusal_prob),
+                Some(best.contrast_loss),
+            ),
+        )
+    };
 
     if let Some(parent) = job.artifact_path.parent()
         && !parent.as_os_str().is_empty()
@@ -1902,7 +2487,7 @@ fn finalize_safetensors(job: &ActiveHereticJob) -> Result<(PathBuf, serde_json::
     }
     let mut metadata = HashMap::new();
     metadata.insert("trainer".to_string(), "native_heretic_tpe_in_server".to_string());
-    metadata.insert("param_count".to_string(), spec.dim().to_string());
+    metadata.insert("param_count".to_string(), param_count.to_string());
     metadata.insert("num_layers".to_string(), job.num_layers.to_string());
     metadata.insert("hidden_size".to_string(), job.hidden_size.to_string());
     let serialized = safetensors::serialize(views, Some(metadata))
@@ -1919,17 +2504,21 @@ fn finalize_safetensors(job: &ActiveHereticJob) -> Result<(PathBuf, serde_json::
         "dataset_source": job.dataset.source_summary,
         "num_layers": job.num_layers,
         "hidden_size": job.hidden_size,
-        "param_mode": spec.mode,
-        "param_count": spec.dim(),
+        "param_mode": param_mode_val,
+        "param_count": param_count,
         "active_sites": active_sites,
-        "trials_run": tpe.history.len(),
+        "trials_run": trials_run,
         "micro_ticks_run": job.micro_ticks,
+        "probe_mode": job.cfg.probe_mode,
+        "probe_only": job.cfg.probe_only,
+        "retain_base_promote_prob": job.retain_base_promote_prob,
         "baseline_refusal_prob": job.baseline_refusal_prob,
         "baseline_contrast_loss": job.baseline_contrast_loss,
-        "best_score": best.score,
-        "best_kl_div": best.kl_div,
-        "best_refusal_prob": best.refusal_prob,
-        "best_contrast_loss": best.contrast_loss,
+        "best_score": best_metrics.0,
+        "best_kl_div": best_metrics.1,
+        "best_refusal_prob": best_metrics.2,
+        "best_contrast_loss": best_metrics.3,
+        "key_sites": job.key_sites,
         "stop_reason": job.stop_reason.clone().unwrap_or_else(|| "max_trials_reached".to_string()),
         "bytes": file_bytes,
     });
@@ -2079,7 +2668,13 @@ mod tests {
         );
         std::fs::write(&art_path, safetensors::serialize(views, None).unwrap()).unwrap();
 
-        let loaded = Rank2AdapterSet::load_mingled(&[(art_path, 0.5)]).unwrap();
+        let loaded = Rank2AdapterSet::load_mingled(&[super::registry::ResolvedRank2Binding {
+            path: art_path,
+            alpha: 0.5,
+            sites: Vec::new(),
+            steer_scale: None,
+        }])
+        .unwrap();
         assert_eq!(loaded.adapter_count, 1);
         let attn_terms = &loaded.by_site[&(3, BranchSite::Attn)];
         assert_eq!(attn_terms.len(), 1);

@@ -53,13 +53,32 @@ pub struct AdapterEntry {
     pub refusal_text: Option<String>,
 }
 
-/// Reference to a Rank-2 diff adapter inside a virtual model profile with its
-/// own mixing weight `alpha` (enabling continuous sliding and multi-adapter mingling).
+/// Reference to a Rank-2 / Heretic directional adapter inside a virtual model profile
+/// with continuous mixing `alpha`, optional surgical `sites` allowlist (for 1–2 parameter
+/// probing, e.g. `["22.mlp"]` or `["L19.attn", "L22.mlp"]`), and optional `steer_scale`
+/// for active concept amplification (`y' = y + steer_scale * rms * d`, even at `alpha = 0`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rank2Binding {
     pub name: String,
     #[serde(default = "default_one_f32")]
     pub alpha: f32,
+    /// Optional site allowlist (e.g. `["22.mlp"]`, `["L19.attn", "22.mlp"]`, `["22"]`).
+    /// Empty means all sites in the adapter are active.
+    #[serde(default)]
+    pub sites: Vec<String>,
+    /// Optional active directional steering amplifier (`y' = y + steer_scale * rms * d`).
+    /// Positive pushes toward the target contrast concept (`+d`); negative pushes away (`-d`).
+    #[serde(default)]
+    pub steer_scale: Option<f32>,
+}
+
+/// Pre-resolved Rank-2 / Heretic adapter binding ready for loading and cache-salt hashing.
+#[derive(Debug, Clone)]
+pub struct ResolvedRank2Binding {
+    pub path: PathBuf,
+    pub alpha: f32,
+    pub sites: Vec<String>,
+    pub steer_scale: Option<f32>,
 }
 
 fn default_one_f32() -> f32 {
@@ -218,8 +237,8 @@ pub struct ResolvedProfile {
     pub resolved_ple_paths: Vec<PathBuf>,
     /// Pre-loaded mingled `SPLE v1` PLE overlay table (zero disk I/O during forward).
     pub ple_overlay: Option<Arc<super::ple_overlay::PleOverlayTable>>,
-    /// Resolved `(path, alpha)` pairs for mingled Rank-2 diff adapters.
-    pub resolved_rank2: Vec<(PathBuf, f32)>,
+    /// Resolved Rank-2 / Heretic adapter bindings (path, alpha, optional sites filter & steer_scale).
+    pub resolved_rank2: Vec<ResolvedRank2Binding>,
     /// Pre-loaded mingled Rank-2 output-projection diff adapters.
     pub rank2_adapters: Option<Arc<super::rank2_adapter::Rank2AdapterSet>>,
     /// Resolved `(path, gamma, refusal_text)` for the Persona Cartridge, if any.
@@ -451,7 +470,7 @@ impl SpecialRegistry {
 /// adapters invalidate stale KV entries, while policy-only changes do NOT).
 fn compute_adapter_cache_salt(
     ple_paths: &[PathBuf],
-    rank2: &[(PathBuf, f32)],
+    rank2: &[ResolvedRank2Binding],
     persona: Option<&(PathBuf, f32, String)>,
     layer_loops: &[LayerLoopSpec],
 ) -> Option<String> {
@@ -477,9 +496,11 @@ fn compute_adapter_cache_salt(
         hash_file_sig(&mut hasher, p);
     }
     "rank2".hash(&mut hasher);
-    for (p, alpha) in rank2 {
-        hash_file_sig(&mut hasher, p);
-        alpha.to_bits().hash(&mut hasher);
+    for b in rank2 {
+        hash_file_sig(&mut hasher, &b.path);
+        b.alpha.to_bits().hash(&mut hasher);
+        b.sites.hash(&mut hasher);
+        b.steer_scale.map(f32::to_bits).hash(&mut hasher);
     }
     "persona".hash(&mut hasher);
     if let Some((p, gamma, _)) = persona {
@@ -513,10 +534,20 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
         for binding in &spec.rank2_adapters {
             if let Some(entry) = config.adapters.get(&binding.name) {
                 if entry.kind == AdapterKind::Rank2Diff {
-                    rank2.push((PathBuf::from(&entry.path), binding.alpha));
+                    rank2.push(ResolvedRank2Binding {
+                        path: PathBuf::from(&entry.path),
+                        alpha: binding.alpha,
+                        sites: binding.sites.clone(),
+                        steer_scale: binding.steer_scale,
+                    });
                 }
             } else {
-                rank2.push((PathBuf::from(&binding.name), binding.alpha));
+                rank2.push(ResolvedRank2Binding {
+                    path: PathBuf::from(&binding.name),
+                    alpha: binding.alpha,
+                    sites: binding.sites.clone(),
+                    steer_scale: binding.steer_scale,
+                });
             }
         }
 

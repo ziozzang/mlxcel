@@ -645,6 +645,8 @@ fn attach_adapter_to_profile(spec: &mut ProfileSpec, req: &FinetuneRequest) {
                 spec.rank2_adapters.push(Rank2Binding {
                     name: req.adapter_name.clone(),
                     alpha: req.alpha,
+                    sites: Vec::new(),
+                    steer_scale: None,
                 });
             }
         }
