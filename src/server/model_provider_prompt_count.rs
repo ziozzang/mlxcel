@@ -45,6 +45,7 @@ impl GenerationResult {
             structured_output: None,
             speculative: None,
             special_monitors: None,
+            special_adaptive_loop: None,
         }
     }
 }

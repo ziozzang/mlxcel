@@ -53,6 +53,7 @@ fn sample_result() -> GenerationResult {
         structured_output: None,
         speculative: None,
         special_monitors: None,
+        special_adaptive_loop: None,
     }
 }
 
@@ -689,6 +690,7 @@ fn drain_generation_events_impl_survives_long_prefill_before_first_token() {
             structured_output: None,
             speculative: None,
             special_monitors: None,
+        special_adaptive_loop: None,
         }))
         .expect("send done");
     });

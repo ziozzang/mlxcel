@@ -202,6 +202,25 @@ pub fn expand_layer_loops(
     }
 }
 
+fn default_adaptive_min_score() -> f32 {
+    0.50
+}
+
+/// Declarative Adaptive Test-Time Compute rule inside `ProfileSpec`:
+/// if the named prefill activation `monitor` reaches `score >= min_score`,
+/// dynamically promote the request into `layer_loops` (with optional Pseudo-mHC)
+/// while simple prompts stay on the fast unlooped base depth (0% decode overhead).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveLoopRule {
+    /// Name (or label) of a monitor declared in `profile.monitors`.
+    pub monitor: String,
+    /// Minimum normalized monitor score `z` required to engage `layer_loops` (default `0.50`).
+    #[serde(default = "default_adaptive_min_score")]
+    pub min_score: f32,
+    /// Dynamic `layer_loops` schedule engaged when triggered.
+    pub layer_loops: Vec<LayerLoopSpec>,
+}
+
 /// Declarative definition of one virtual model name exposed via `/v1/models`
 /// and routed on `/v1/chat/completions` & `/v1/completions`.
 ///
@@ -231,6 +250,10 @@ pub struct ProfileSpec {
     /// Optional dynamic layer-looping schedule (`[{"start": 12, "end": 28, "repeats": 2}]`).
     #[serde(default)]
     pub layer_loops: Vec<LayerLoopSpec>,
+    /// Optional Adaptive Test-Time Compute rules triggered dynamically by prefill `monitors`
+    /// (fast unlooped path on easy prompts, automatic looped + Pseudo-mHC promotion on hard prompts).
+    #[serde(default)]
+    pub adaptive_loops: Vec<AdaptiveLoopRule>,
     /// Optional real-time activation monitors / risk / PII / adult-content detectors.
     #[serde(default)]
     pub monitors: Vec<super::monitor::MonitorBinding>,
@@ -286,6 +309,8 @@ pub struct ResolvedProfile {
     pub persona_cartridge: Option<Arc<super::persona_cartridge::PersonaCartridge>>,
     /// Declarative dynamic layer-looping specs (empty when unlooped).
     pub layer_loops: Arc<Vec<LayerLoopSpec>>,
+    /// Declarative monitor-driven Adaptive Test-Time Compute loop rules.
+    pub adaptive_loops: Arc<Vec<AdaptiveLoopRule>>,
     /// Pre-loaded real-time activation monitors (`flag` / `block` / `steer`).
     pub monitors: Option<Arc<super::monitor::MonitorSet>>,
     /// Pre-compiled direct surgical Parameter-ID patches (`zero` / `scale` / `add` / `clamp`).
@@ -307,6 +332,33 @@ impl ResolvedProfile {
         self.layer_loops
             .iter()
             .any(|s| s.start < s.end && s.repeats > 1)
+    }
+
+    /// Returns `true` when this profile defines monitor-driven Adaptive Test-Time Compute rules.
+    #[inline]
+    pub fn has_adaptive_loops(&self) -> bool {
+        self.adaptive_loops.iter().any(|r| {
+            r.layer_loops
+                .iter()
+                .any(|s| s.start < s.end && s.repeats > 1)
+        })
+    }
+
+    /// Build a per-request promoted profile with `layer_loops` engaged, `adaptive_loops`
+    /// cleared (preventing re-triggering), and a distinct `adapter_cache_salt` so looped
+    /// decode steps never batch with unlooped sequences.
+    pub fn with_promoted_layer_loops(&self, loops: Vec<LayerLoopSpec>) -> Arc<Self> {
+        let mut promoted = self.clone();
+        let mut hasher = DefaultHasher::new();
+        promoted.adapter_cache_salt.hash(&mut hasher);
+        "adaptive_promoted_loops".hash(&mut hasher);
+        for l in &loops {
+            l.hash(&mut hasher);
+        }
+        promoted.adapter_cache_salt = Some(format!("adapters:{:016x}", hasher.finish()));
+        promoted.layer_loops = Arc::new(loops);
+        promoted.adaptive_loops = Arc::new(Vec::new());
+        Arc::new(promoted)
     }
 
     /// Expand this profile's `layer_loops` for a loaded model with `physical_layers` layers.
@@ -800,6 +852,7 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
         };
 
         let layer_loops = Arc::new(spec.layer_loops.clone());
+        let adaptive_loops = Arc::new(spec.adaptive_loops.clone());
         let adapter_cache_salt = compute_adapter_cache_salt(
             &ple_paths,
             &rank2,
@@ -823,6 +876,7 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
                 resolved_persona: persona,
                 persona_cartridge,
                 layer_loops,
+                adaptive_loops,
                 monitors,
                 param_patches,
             }),

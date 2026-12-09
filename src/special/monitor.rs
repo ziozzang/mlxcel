@@ -742,6 +742,132 @@ pub fn finalize_pass(
     block_hit
 }
 
+/// Adaptive Test-Time Compute routing decision attached to `/v1/chat/completions`
+/// (`special_adaptive_loop`) when a profile defines `adaptive_loops`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveLoopTelemetry {
+    pub triggered: bool,
+    pub monitor: String,
+    pub score: f32,
+    pub min_score: f32,
+    pub physical_layers: usize,
+    pub virtual_layers: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layer_loops: Vec<super::registry::LayerLoopSpec>,
+}
+
+static ADAPTIVE_LOOP_REPORTS: OnceLock<Mutex<HashMap<SequenceId, AdaptiveLoopTelemetry>>> =
+    OnceLock::new();
+
+fn adaptive_loop_reports() -> &'static Mutex<HashMap<SequenceId, AdaptiveLoopTelemetry>> {
+    ADAPTIVE_LOOP_REPORTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Evaluate `profile.adaptive_loops` against the prefill monitor scores already recorded
+/// for `seq_id`. Always stores an `AdaptiveLoopTelemetry` entry on `seq_id` (even when
+/// `triggered == false`), and returns `Some((layer_loops, telemetry))` when the highest
+/// matching rule fires.
+pub fn evaluate_adaptive_loops(
+    seq_id: SequenceId,
+    profile: &ResolvedProfile,
+    physical_layers: usize,
+) -> Option<(Vec<super::registry::LayerLoopSpec>, AdaptiveLoopTelemetry)> {
+    if !profile.has_adaptive_loops() {
+        return None;
+    }
+    let scores: Vec<(String, f32)> = seq_reports()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&seq_id).cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.name, r.score))
+        .collect();
+
+    // Pick the matching rule with the highest `min_score` (supports multi-tier TTC budgets!).
+    let mut best_match: Option<(&super::registry::AdaptiveLoopRule, f32)> = None;
+    let mut best_probe: Option<(&super::registry::AdaptiveLoopRule, f32)> = None;
+    for rule in profile.adaptive_loops.iter() {
+        let score = scores
+            .iter()
+            .find(|(name, _)| name == &rule.monitor)
+            .map(|(_, s)| *s)
+            .unwrap_or(0.0);
+        if best_probe.is_none() || score > best_probe.unwrap().1 {
+            best_probe = Some((rule, score));
+        }
+        if score >= rule.min_score
+            && best_match.is_none_or(|(prev, _)| rule.min_score > prev.min_score)
+        {
+            best_match = Some((rule, score));
+        }
+    }
+
+    if let Some((rule, score)) = best_match {
+        let virtual_layers = super::registry::expand_layer_loops(&rule.layer_loops, physical_layers)
+            .map(|s| s.len())
+            .unwrap_or(physical_layers);
+        let telemetry = AdaptiveLoopTelemetry {
+            triggered: virtual_layers > physical_layers,
+            monitor: rule.monitor.clone(),
+            score,
+            min_score: rule.min_score,
+            physical_layers,
+            virtual_layers,
+            layer_loops: rule.layer_loops.clone(),
+        };
+        if let Ok(mut map) = adaptive_loop_reports().lock() {
+            map.insert(seq_id, telemetry.clone());
+        }
+        if telemetry.triggered {
+            return Some((rule.layer_loops.clone(), telemetry));
+        }
+        return None;
+    }
+
+    if let Some((rule, score)) = best_probe {
+        let telemetry = AdaptiveLoopTelemetry {
+            triggered: false,
+            monitor: rule.monitor.clone(),
+            score,
+            min_score: rule.min_score,
+            physical_layers,
+            virtual_layers: physical_layers,
+            layer_loops: Vec::new(),
+        };
+        if let Ok(mut map) = adaptive_loop_reports().lock() {
+            map.insert(seq_id, telemetry);
+        }
+    }
+    None
+}
+
+/// Transfer accumulated monitor and adaptive-loop telemetry when a sequence is
+/// promoted to a newly allocated looped `SequenceId`.
+pub fn transfer_sequence_telemetry(old_seq_id: SequenceId, new_seq_id: SequenceId) {
+    if old_seq_id == new_seq_id {
+        return;
+    }
+    if let Ok(mut map) = seq_reports().lock()
+        && let Some(rep) = map.remove(&old_seq_id)
+    {
+        map.insert(new_seq_id, rep);
+    }
+    if let Ok(mut map) = adaptive_loop_reports().lock()
+        && let Some(tel) = map.remove(&old_seq_id)
+    {
+        map.insert(new_seq_id, tel);
+    }
+}
+
+/// Consume the adaptive-loop routing telemetry for `seq_id` when completing a sequence.
+pub fn take_adaptive_loop_report(seq_id: SequenceId) -> Option<AdaptiveLoopTelemetry> {
+    adaptive_loop_reports()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&seq_id))
+}
+
 /// Consume the accumulated monitor report for `seq_id` when completing a sequence.
 pub fn take_sequence_report(seq_id: SequenceId) -> Option<Vec<MonitorResult>> {
     seq_reports()
@@ -754,6 +880,9 @@ pub fn take_sequence_report(seq_id: SequenceId) -> Option<Vec<MonitorResult>> {
 /// Discard any lingering monitor report for a cancelled/aborted sequence.
 pub fn clear_sequence_report(seq_id: SequenceId) {
     if let Ok(mut map) = seq_reports().lock() {
+        map.remove(&seq_id);
+    }
+    if let Ok(mut map) = adaptive_loop_reports().lock() {
         map.remove(&seq_id);
     }
 }

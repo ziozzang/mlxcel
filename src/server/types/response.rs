@@ -203,6 +203,10 @@ pub struct ChatCompletionResponse {
     /// the request's virtual profile attaches `monitors`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub special_monitors: Option<Vec<crate::special::monitor::MonitorResult>>,
+    /// Adaptive Test-Time Compute loop routing telemetry when the request's virtual
+    /// profile declares `adaptive_loops`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub special_adaptive_loop: Option<crate::special::monitor::AdaptiveLoopTelemetry>,
 }
 
 impl ChatCompletionResponse {
@@ -262,6 +266,7 @@ impl ChatCompletionResponse {
             },
             timings: None,
             special_monitors: None,
+            special_adaptive_loop: None,
         }
     }
 
@@ -314,6 +319,7 @@ impl ChatCompletionResponse {
             },
             timings: None,
             special_monitors: None,
+            special_adaptive_loop: None,
         }
     }
 
@@ -357,6 +363,16 @@ impl ChatCompletionResponse {
         monitors: Option<Vec<crate::special::monitor::MonitorResult>>,
     ) -> Self {
         self.special_monitors = monitors;
+        self
+    }
+
+    /// Attach Adaptive Test-Time Compute routing telemetry when the profile bound `adaptive_loops`.
+    #[must_use]
+    pub fn with_special_adaptive_loop(
+        mut self,
+        adaptive_loop: Option<crate::special::monitor::AdaptiveLoopTelemetry>,
+    ) -> Self {
+        self.special_adaptive_loop = adaptive_loop;
         self
     }
 

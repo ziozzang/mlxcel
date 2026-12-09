@@ -285,7 +285,10 @@ impl BatchScheduler {
         crate::special::set_active_profile(seq.special_profile.clone());
         self.ensure_lora_applied(seq.lora_scales.as_ref());
         let bypass_speculative = seq.special_profile.as_ref().is_some_and(|p| {
-            p.persona_cartridge.is_some() || p.has_layer_loops() || p.has_monitors()
+            p.persona_cartridge.is_some()
+                || p.has_layer_loops()
+                || p.has_adaptive_loops()
+                || p.has_monitors()
         });
         let seq = if bypass_speculative {
             seq
@@ -1098,6 +1101,55 @@ impl BatchScheduler {
             self.release_sequence_caches(seq.seq_id);
             self.batch_observability.record_sequence_completed();
             return;
+        }
+        // Adaptive Test-Time Compute (`adaptive_loops`): if prefill monitor scores
+        // matched a rule on this unlooped profile, promote the sequence into the
+        // matched dynamic `layer_loops` (+ Pseudo-mHC) schedule and re-prefill cleanly
+        // so prefill & decode share 100% consistent looped KV/SSM caches across all
+        // architectures while keeping easy prompts on the 0%-overhead base path.
+        let adaptive_promotion = seq
+            .special_profile
+            .as_deref()
+            .filter(|p| p.has_adaptive_loops() && !p.has_layer_loops())
+            .and_then(|prof| {
+                let phys_layers = self.engine.model().num_layers();
+                crate::special::monitor::evaluate_adaptive_loops(seq.seq_id, prof, phys_layers)
+                    .map(|(loops, telemetry)| (prof.with_promoted_layer_loops(loops), telemetry))
+            });
+        if let Some((promoted_profile, telemetry)) = adaptive_promotion {
+            let old_seq_id = seq.seq_id;
+            self.prompt_cache_seq_ctx.remove(&old_seq_id);
+            self.release_sequence_caches(old_seq_id);
+            match self.allocate_sequence_state_for_profile(Some(&promoted_profile)) {
+                Ok(new_seq_id) => {
+                    tracing::info!(
+                        old_seq_id = %old_seq_id,
+                        new_seq_id = %new_seq_id,
+                        monitor = %telemetry.monitor,
+                        score = telemetry.score,
+                        min_score = telemetry.min_score,
+                        physical_layers = telemetry.physical_layers,
+                        virtual_layers = telemetry.virtual_layers,
+                        "adaptive TTC promoted sequence into dynamic layer_loops"
+                    );
+                    crate::special::monitor::transfer_sequence_telemetry(old_seq_id, new_seq_id);
+                    seq.seq_id = new_seq_id;
+                    seq.special_profile = Some(promoted_profile);
+                    seq.already_cached_tokens = 0;
+                    seq.prefill_start_offset = 0;
+                    seq.prefill_offset = 0;
+                    crate::special::monitor::reset_trace();
+                    crate::special::set_active_profile(seq.special_profile.clone());
+                    self.execute_full_prefill(seq);
+                    return;
+                }
+                Err(err) => {
+                    let msg = format!("adaptive_loops sequence allocation failed: {err}");
+                    tracing::error!("{msg}");
+                    self.abort_sequence(seq, &msg);
+                    return;
+                }
+            }
         }
         let context = self.context_bound();
         let outcome = {

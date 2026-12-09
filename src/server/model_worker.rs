@@ -4950,6 +4950,7 @@ pub(crate) fn build_generation_result_with_cache(
         // and has no drafter to report.
         speculative: None,
         special_monitors: None,
+        special_adaptive_loop: None,
     }
 }
 

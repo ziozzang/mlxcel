@@ -31,8 +31,8 @@ pub use decoding_policy::{DecodingPolicySpec, DualTempSpec, ScriptMaskSpec};
 pub use monitor::{MonitorAction, MonitorBinding, MonitorParamEntry, MonitorResult};
 pub use param_id::{ModelGeometry, ParamId, ParamPatchOp, ParamPatchSpec};
 pub use registry::{
-    AdapterEntry, AdapterKind, LayerLoopSpec, ProfileSpec, Rank2Binding, ResolvedProfile,
-    SpecialConfigFile, SpecialRegistry, expand_layer_loops,
+    AdapterEntry, AdapterKind, AdaptiveLoopRule, LayerLoopSpec, ProfileSpec, Rank2Binding,
+    ResolvedProfile, SpecialConfigFile, SpecialRegistry, expand_layer_loops,
 };
 
 static GLOBAL_REGISTRY: OnceLock<Arc<SpecialRegistry>> = OnceLock::new();

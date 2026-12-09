@@ -52,6 +52,7 @@ pub async fn get_profiles() -> Json<serde_json::Value> {
                 "rank2_adapters": p.spec.rank2_adapters,
                 "persona_cartridge": p.spec.persona_cartridge,
                 "layer_loops": p.spec.layer_loops,
+                "adaptive_loops": p.spec.adaptive_loops,
                 "monitors": p.spec.monitors,
                 "param_patches": p.spec.param_patches,
                 "policy": p.spec.policy,
