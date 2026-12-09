@@ -21,6 +21,7 @@ pub mod ple_trainer;
 pub mod rank2_adapter;
 pub mod registry;
 pub mod routes;
+pub mod scanner;
 
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
@@ -119,20 +120,28 @@ pub fn profiles_batch_compatible(
 }
 
 /// Lock-free check polled by `BatchScheduler::run` on idle ticks for any native
-/// in-server background training work (N-gram PLE or model-agnostic Heretic).
+/// in-server background training or parameter-scanning work.
 #[inline]
 pub fn has_pending_background_training() -> bool {
-    ple_trainer::has_pending_work() || heretic_trainer::has_pending_work()
+    scanner::has_pending_work()
+        || ple_trainer::has_pending_work()
+        || heretic_trainer::has_pending_work()
 }
 
-/// Execute one time-sliced micro-tick of native in-server training (alternating
-/// fairly between Heretic contrast jobs and N-gram PLE jobs when both are queued).
+/// Execute one time-sliced micro-tick of native in-server scanning or training
+/// (prioritizing interactive scanner queries, then alternating fairly between
+/// Heretic contrast jobs and N-gram PLE jobs when both are queued).
 pub fn run_one_background_training_tick(
     model: &crate::LoadedModel,
     tokenizer: &crate::tokenizer::MlxcelTokenizer,
 ) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static TURN_HERETIC: AtomicBool = AtomicBool::new(false);
+
+    if scanner::has_pending_work() {
+        scanner::run_one_tick(model, tokenizer);
+        return;
+    }
 
     let ple = ple_trainer::has_pending_work();
     let her = heretic_trainer::has_pending_work();

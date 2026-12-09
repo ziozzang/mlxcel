@@ -248,7 +248,7 @@ fn store() -> &'static Arc<JobStore> {
     })
 }
 
-fn adapters_output_dir() -> PathBuf {
+pub fn adapters_output_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("MLXCEL_SPECIAL_ADAPTERS_DIR")
         && !dir.trim().is_empty()
     {

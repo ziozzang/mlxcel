@@ -635,6 +635,27 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         Method::POST,
         post(crate::special::routes::post_monitors_clear),
     ));
+    inventory.push(reg(
+        "/v1/special/scan",
+        Method::POST,
+        get(crate::special::routes::get_scans).post(crate::special::routes::post_scan),
+    ));
+    inventory.push(reg(
+        "/v1/special/scan/inspect",
+        Method::POST,
+        post(crate::special::routes::post_scan_inspect),
+    ));
+    inventory.push(reg(
+        "/v1/special/scan/baseline",
+        Method::GET,
+        get(crate::special::routes::get_scan_baseline)
+            .post(crate::special::routes::post_scan_baseline),
+    ));
+    inventory.push(reg(
+        "/v1/special/scan/{job_id}",
+        Method::GET,
+        get(crate::special::routes::get_scan_job),
+    ));
 
     // Health check
     inventory.push(reg("/health", Method::GET, get(routes::health_check)));

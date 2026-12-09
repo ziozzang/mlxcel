@@ -257,3 +257,130 @@ pub async fn post_monitors_clear() -> Json<serde_json::Value> {
     super::monitor::clear_telemetry();
     Json(serde_json::json!({ "status": "cleared" }))
 }
+
+/// POST /v1/special/scan
+pub async fn post_scan(Json(req): Json<super::scanner::ScanRequest>) -> Response {
+    match super::scanner::submit_scan(req) {
+        Ok((job_id, Some(rx))) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(180), rx).await {
+                Ok(Ok(Ok(result))) => Json(serde_json::json!({
+                    "job_id": job_id,
+                    "status": "completed",
+                    "result": result,
+                }))
+                .into_response(),
+                Ok(Ok(Err(err))) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "job_id": job_id,
+                        "status": "failed",
+                        "error": err,
+                    })),
+                )
+                    .into_response(),
+                Ok(Err(_)) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "job_id": job_id,
+                        "error": "scanner worker dropped channel",
+                    })),
+                )
+                    .into_response(),
+                Err(_) => (
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({
+                        "job_id": job_id,
+                        "status": "running",
+                        "message": "scan still running; poll GET /v1/special/scan/{job_id}",
+                    })),
+                )
+                    .into_response(),
+            }
+        }
+        Ok((job_id, None)) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "job_id": job_id,
+                "status": "queued",
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /v1/special/scan
+pub async fn get_scans() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "jobs": super::scanner::list_scan_jobs(),
+    }))
+}
+
+/// GET /v1/special/scan/{job_id}
+pub async fn get_scan_job(Path(job_id): Path<String>) -> Response {
+    match super::scanner::get_scan_job(&job_id) {
+        Some(job) => Json(serde_json::json!(job)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("scan job '{job_id}' not found") })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /v1/special/scan/inspect
+pub async fn post_scan_inspect(Json(req): Json<super::scanner::InspectRequest>) -> Response {
+    let rx = match super::scanner::submit_inspect(req) {
+        Ok(rx) => rx,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(120), rx).await {
+        Ok(Ok(Ok(report))) => Json(serde_json::json!(report)).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "inspect request timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /v1/special/scan/baseline
+pub async fn get_scan_baseline() -> Json<serde_json::Value> {
+    Json(super::scanner::baseline_status_json())
+}
+
+/// POST /v1/special/scan/baseline
+pub async fn post_scan_baseline(
+    req: Option<Json<super::scanner::BaselineRequest>>,
+) -> Response {
+    let body = req.map(|Json(v)| v).unwrap_or_default();
+    let rx = super::scanner::submit_baseline_calibration(body);
+    match tokio::time::timeout(std::time::Duration::from_secs(120), rx).await {
+        Ok(Ok(Ok(status))) => Json(status).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "baseline calibration timed out" })),
+        )
+            .into_response(),
+    }
+}

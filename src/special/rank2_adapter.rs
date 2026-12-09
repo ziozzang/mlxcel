@@ -478,6 +478,12 @@ fn apply_active_rank2_visit(
     branch: UniquePtr<MlxArray>,
 ) -> UniquePtr<MlxArray> {
     if let Some(intercepted) =
+        crate::special::scanner::intercept_branch(visit_idx, site, &branch)
+    {
+        return intercepted;
+    }
+
+    if let Some(intercepted) =
         crate::special::heretic_trainer::intercept_branch(visit_idx, site, &branch)
     {
         return intercepted;
