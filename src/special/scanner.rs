@@ -1286,8 +1286,16 @@ fn format_prompt(
         format!(
             "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
         )
+    } else if has_tok("<|turn>") && has_tok("<turn|>") {
+        let bos = if has_tok("<bos>") { "<bos>" } else { "" };
+        if no_think && has_tok("<|channel>") && has_tok("<channel|>") {
+            format!("{bos}<|turn>user\n{prompt}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
+        } else {
+            format!("{bos}<|turn>user\n{prompt}<turn|>\n<|turn>model\n")
+        }
     } else if has_tok("<start_of_turn>") {
-        format!("<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n")
+        let bos = if has_tok("<bos>") { "<bos>" } else { "" };
+        format!("{bos}<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n")
     } else {
         format!("User: {prompt}\nAssistant:")
     }
