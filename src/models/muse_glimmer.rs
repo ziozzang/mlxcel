@@ -92,8 +92,26 @@ impl MuseGlimmerTextModel {
             Some(embeds) => mlxcel_core::copy(embeds),
             None => self.embed_input_ids(input_ids),
         };
-        for (idx, layer) in self.layers.iter().enumerate() {
-            h = layer.forward(&h, &mut caches[idx], mask);
+        let n_layers = self.layers.len();
+        let active_schedule =
+            crate::special::active_layer_schedule(n_layers).filter(|s| caches.len() == s.len());
+        let is_looped = active_schedule.is_some();
+        let visits: Vec<usize> = match active_schedule {
+            Some(s) => s,
+            None => (0..n_layers).collect(),
+        };
+        let mut mhc_state = if is_looped {
+            crate::special::pseudo_mhc::PseudoMhcState::from_active(n_layers)
+        } else {
+            None
+        };
+        for (visit_idx, &phys_idx) in visits.iter().enumerate() {
+            let _layer_guard =
+                crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n_layers);
+            h = self.layers[phys_idx].forward(&h, &mut caches[visit_idx], mask);
+            if let Some(ref mut mhc) = mhc_state {
+                h = mhc.after_visit(visit_idx, h);
+            }
         }
         h = mlxcel_core::generate::select_row(h, row);
         h = self.norm.forward(&h);
@@ -446,6 +464,23 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         Some(Self::build_layer_state(&self.model))
     }
 
+    fn make_layer_state_for_schedule(&self, layer_indices: &[usize]) -> Option<Vec<LayerState>> {
+        let n_layers = self.model.layers.len();
+        let mut out = Vec::with_capacity(layer_indices.len());
+        for &phys_idx in layer_indices {
+            if phys_idx >= n_layers {
+                return None;
+            }
+            let kind = if self.model.layers[phys_idx].use_sliding {
+                LayerStateKind::sliding(self.model.sliding_cache_window)
+            } else {
+                LayerStateKind::Full
+            };
+            out.push(LayerState::new(&kind, KVCacheMode::Fp16));
+        }
+        Some(out)
+    }
+
     fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
         Some(MUSE_GLIMMER_LAYER_STATE_SNAPSHOT)
     }
@@ -455,8 +490,11 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         request: &LayerStateForward<'_>,
         rows: &mut [&mut [LayerState]],
     ) -> Result<UniquePtr<MlxArray>, String> {
+        let n_layers = self.model.layers.len();
+        let expected_visits =
+            crate::special::active_layer_schedule(n_layers).map_or(n_layers, |s| s.len());
         let shape =
-            validate_layer_state_forward("Muse Glimmer", self.model.layers.len(), request, rows)?;
+            validate_layer_state_forward("Muse Glimmer", expected_visits, request, rows)?;
         if let [state] = rows {
             return Ok(self.model.forward_rows_with_caches(
                 request.input_ids,
