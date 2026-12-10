@@ -280,6 +280,9 @@ impl Gemma4VLModel {
                 .vision_tower
                 .forward(image.pixel_values.as_ref().unwrap(), image.patch_grid);
             let features = self.embed_vision.forward(&features);
+            if let Some(f_ref) = features.as_ref() {
+                crate::special::vision_tap::record_vision_projector_out("gemma4", f_ref);
+            }
 
             // Populate the cache on miss. We store a deep copy so the
             // returned `features` remains free for the merge path below.

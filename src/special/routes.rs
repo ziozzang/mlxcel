@@ -532,3 +532,93 @@ pub async fn post_diff_mri(Json(req): Json<super::probe_suite::DiffMriRequest>) 
             .into_response(),
     }
 }
+
+/// GET /v1/special/vision_tap
+pub async fn get_vision_tap() -> Json<serde_json::Value> {
+    Json(super::vision_tap::snapshot_json())
+}
+
+/// POST /v1/special/vision_tap
+pub async fn post_vision_tap(
+    Json(req): Json<super::vision_tap::VisionTapControlRequest>,
+) -> Json<serde_json::Value> {
+    if req.clear {
+        super::vision_tap::clear();
+    }
+    if let Some(en) = req.enabled {
+        super::vision_tap::set_enabled(en);
+    }
+    Json(super::vision_tap::snapshot_json())
+}
+
+/// GET /v1/special/trace
+pub async fn get_dynamics_trace() -> Json<serde_json::Value> {
+    Json(super::dynamics::latest_trace_json())
+}
+
+/// POST /v1/special/trace/clear
+pub async fn post_dynamics_trace_clear() -> Json<serde_json::Value> {
+    super::dynamics::clear_trace();
+    Json(serde_json::json!({ "status": "cleared" }))
+}
+
+/// POST /v1/special/intervene
+/// Full-Rank Patchscope / Causal Mediation (`full_rank_patch`), ParamId zero-ablation,
+/// or orthogonal subspace removal.
+pub async fn post_intervene(Json(req): Json<super::intervene::InterveneRequest>) -> Response {
+    let rx = super::scanner::submit_intervene(req);
+    match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+        Ok(Ok(Ok(report))) => Json(serde_json::json!(report)).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "intervene request timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /v1/special/diff_pair
+/// Lockstep counterfactual layer-by-layer residual audit & composite `GUS` scorer.
+pub async fn post_diff_pair(Json(req): Json<super::intervene::DiffPairRequest>) -> Response {
+    let rx = super::scanner::submit_diff_pair(req);
+    match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+        Ok(Ok(Ok(report))) => Json(serde_json::json!(report)).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "diff_pair request timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /v1/special/compile_profile
+/// Benchmark-to-Runtime Auto-Compiler: analyzes circuits + optional Diff-MRI -> compiles
+/// mixed-precision quant recipe + unified 0ms ControlGraph profile (and hot-registers it).
+pub async fn post_compile_profile(
+    Json(req): Json<super::compiler::CompileProfileRequest>,
+) -> Response {
+    let rx = super::scanner::submit_compile_profile(req);
+    match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+        Ok(Ok(Ok(report))) => Json(serde_json::json!(report)).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "compile_profile request timed out" })),
+        )
+            .into_response(),
+    }
+}

@@ -10,11 +10,14 @@
 //! each feature to be submitted as an independent PR.
 
 pub mod analyze;
+pub mod compiler;
+pub mod control_graph;
 pub mod decoding_policy;
 pub mod disk_cache;
 pub mod dynamics;
 pub mod finetune;
 pub mod heretic_trainer;
+pub mod intervene;
 pub mod monitor;
 pub mod param_id;
 pub mod persona_cartridge;
@@ -26,6 +29,8 @@ pub mod rank2_adapter;
 pub mod registry;
 pub mod routes;
 pub mod scanner;
+pub mod stats;
+pub mod vision_tap;
 
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};

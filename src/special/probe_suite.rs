@@ -33,6 +33,7 @@ use super::scanner::{
     ScanRequest, ScanResult, collect_prompt_activations, encode_prompt, execute_scan,
     log_softmax_f32,
 };
+use super::stats::{PairedStatsSummary, compute_paired_stats, synthesize_random_null_adapter};
 
 fn default_top_k() -> usize {
     6
@@ -45,6 +46,17 @@ fn default_true() -> bool {
 }
 
 // ── Helper: resolve MonitorBindings & Rank2Bindings against global registry ───
+
+pub(crate) fn resolve_monitor_bindings_pub(bindings: &[MonitorBinding]) -> Result<Arc<MonitorSet>> {
+    resolve_monitor_bindings(bindings)
+}
+
+pub(crate) fn score_activations_against_monitors_pub(
+    acts: &HashMap<(usize, BranchSite), Vec<f32>>,
+    mon_set: &MonitorSet,
+) -> Vec<(String, f32, f32, String)> {
+    score_activations_against_monitors(acts, mon_set)
+}
 
 fn resolve_monitor_bindings(bindings: &[MonitorBinding]) -> Result<Arc<MonitorSet>> {
     let cfg = super::global_registry().config_snapshot();
@@ -221,6 +233,13 @@ pub struct ProbeRequest {
     /// Optional index pairs `[idx_a, idx_b]` into `prompts` to compute counterfactual `Δz`.
     #[serde(default)]
     pub counterfactual_pairs: Vec<[usize; 2]>,
+    /// Optional matched `[pos_idx, neg_idx]` pairs for bootstrap 95% CI, permutation p-value,
+    /// Cohen's d, and ROC-AUROC statistical reporting.
+    #[serde(default)]
+    pub paired_eval: Vec<[usize; 2]>,
+    /// Optional monitor names to include in `paired_stats` (empty => all monitors).
+    #[serde(default)]
+    pub eval_monitors: Vec<String>,
     /// Compute prefill mean NLL & Perplexity (`PPL`) per prompt for `PPL × Circuit` 2×2 profiling.
     #[serde(default)]
     pub compute_surprisal: bool,
@@ -266,6 +285,8 @@ pub struct ProbeReport {
     pub monitor_count: usize,
     pub results: Vec<ProbePromptResult>,
     pub counterfactual_deltas: Vec<CounterfactualDeltaResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paired_stats: Vec<PairedStatsSummary>,
     pub elapsed_ms: u64,
 }
 
@@ -416,11 +437,43 @@ pub fn execute_probe(
         }
     }
 
+    let mut paired_stats = Vec::new();
+    if !req.paired_eval.is_empty() {
+        let target_monitors: Vec<String> = if req.eval_monitors.is_empty() {
+            mon_set.monitors.iter().map(|m| m.label.clone()).collect()
+        } else {
+            req.eval_monitors.clone()
+        };
+        for (mi, mon_name) in target_monitors.iter().enumerate() {
+            let mut pos_v = Vec::with_capacity(req.paired_eval.len());
+            let mut neg_v = Vec::with_capacity(req.paired_eval.len());
+            for &[pi, ni] in &req.paired_eval {
+                if pi < results.len()
+                    && ni < results.len()
+                    && let (Some(&vp), Some(&vn)) =
+                        (results[pi].scores.get(mon_name), results[ni].scores.get(mon_name))
+                {
+                    pos_v.push(vp as f64);
+                    neg_v.push(vn as f64);
+                }
+            }
+            if !pos_v.is_empty() {
+                paired_stats.push(compute_paired_stats(
+                    mon_name,
+                    &pos_v,
+                    &neg_v,
+                    42u64.wrapping_add(mi as u64 * 1337),
+                ));
+            }
+        }
+    }
+
     Ok(ProbeReport {
         model_fingerprint: current_model_fingerprint(),
         monitor_count: mon_set.monitors.len(),
         results,
         counterfactual_deltas,
+        paired_stats,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
 }
@@ -539,10 +592,33 @@ pub struct EvalSweepRequest {
     pub top_logprobs: usize,
     #[serde(default)]
     pub monitors: Vec<MonitorBinding>,
+    /// Record per-generated-token `(step, token, logprob, prob_pct, entropy)` trajectories.
+    #[serde(default)]
+    pub trace_tokens: bool,
+    /// Automatically synthesize and run a norm-matched orthogonal `<tag>__RANDOM_NULL`
+    /// control arm for every sweep point with `rank2_adapters`.
+    #[serde(default)]
+    pub random_direction_control: bool,
+    #[serde(default = "default_seed")]
+    pub random_seed: u64,
     #[serde(default = "default_true")]
     pub no_think: bool,
     #[serde(default)]
     pub raw_mode: bool,
+}
+
+fn default_seed() -> u64 {
+    42
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenTraceStep {
+    pub step: usize,
+    pub token_id: i32,
+    pub token: String,
+    pub logprob: f32,
+    pub prob_pct: f32,
+    pub entropy: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -556,13 +632,17 @@ pub struct TokenProbEntry {
 #[derive(Debug, Clone, Serialize)]
 pub struct EvalSweepPointResult {
     pub tag: String,
+    pub is_random_null: bool,
     pub text: String,
     pub tokens: usize,
     pub cjk_count: usize,
     pub elapsed_ms: u64,
     pub tps: f32,
+    pub mean_token_entropy: f32,
     pub first_token_top_probs: Vec<TokenProbEntry>,
     pub monitor_scores: BTreeMap<String, f32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub token_trace: Vec<TokenTraceStep>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -599,13 +679,14 @@ fn build_ephemeral_profile(
     })
 }
 
-fn greedy_generate_with_first_probs(
+pub(crate) fn greedy_generate_with_first_probs(
     model: &LoadedModel,
     tokenizer: &MlxcelTokenizer,
     prompt_tokens: &[i32],
     max_tokens: usize,
     top_k: usize,
-) -> Result<(String, usize, Vec<TokenProbEntry>)> {
+    trace_tokens: bool,
+) -> Result<(String, usize, Vec<TokenProbEntry>, Vec<TokenTraceStep>, f32)> {
     let eos_ids = super::scanner::collect_eos_ids_pub(tokenizer);
     let active_schedule = super::active_layer_schedule(model.num_layers());
     let layer_state = match active_schedule.as_deref() {
@@ -613,12 +694,22 @@ fn greedy_generate_with_first_probs(
         None => model.make_layer_state(),
     };
 
-    let argmax = |v: &[f32]| -> i32 {
-        v.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i as i32)
-            .unwrap_or(0)
+    let argmax_and_stats = |v: &[f32]| -> (i32, f32, f32) {
+        let lp = log_softmax_f32(v);
+        let mut best_i = 0usize;
+        let mut best_lp = f32::NEG_INFINITY;
+        let mut ent = 0.0f64;
+        for (i, &l) in lp.iter().enumerate() {
+            if l > best_lp {
+                best_lp = l;
+                best_i = i;
+            }
+            if l > -20.0 {
+                let p = (l as f64).exp();
+                ent -= p * (l as f64);
+            }
+        }
+        (best_i as i32, best_lp, ent as f32)
     };
 
     let extract_top = |logits: &[f32]| -> Vec<TokenProbEntry> {
@@ -644,6 +735,9 @@ fn greedy_generate_with_first_probs(
     };
 
     let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
+    let mut trace: Vec<TokenTraceStep> = Vec::new();
+    let mut ent_sum = 0.0f64;
+    let mut ent_cnt = 0usize;
     let top_probs;
 
     if let Some(mut layers) = layer_state {
@@ -662,13 +756,25 @@ fn greedy_generate_with_first_probs(
             .map_err(|e| anyhow::anyhow!("sweep prefill failed: {e}"))?;
         let first_logits = super::scanner::logits_array_to_f32_vec_pub(&first_arr);
         top_probs = extract_top(&first_logits);
-        let mut next_tok = argmax(&first_logits);
+        let (mut next_tok, mut next_lp, mut next_ent) = argmax_and_stats(&first_logits);
 
-        for _ in 0..max_tokens {
+        for step in 0..max_tokens {
             if eos_ids.contains(&next_tok) {
                 break;
             }
             generated.push(next_tok as u32);
+            ent_sum += next_ent as f64;
+            ent_cnt += 1;
+            if trace_tokens {
+                trace.push(TokenTraceStep {
+                    step,
+                    token_id: next_tok,
+                    token: tokenizer.decode(&[next_tok as u32], false).unwrap_or_default(),
+                    logprob: next_lp,
+                    prob_pct: (next_lp.exp() * 100.0 * 100.0).round() / 100.0,
+                    entropy: next_ent,
+                });
+            }
             if generated.len() >= max_tokens {
                 break;
             }
@@ -684,7 +790,8 @@ fn greedy_generate_with_first_probs(
             let step_arr = model
                 .forward_layer_state(&step_req, std::slice::from_mut(&mut slice))
                 .map_err(|e| anyhow::anyhow!("sweep decode failed: {e}"))?;
-            next_tok = argmax(&super::scanner::logits_array_to_f32_vec_pub(&step_arr));
+            let step_logits = super::scanner::logits_array_to_f32_vec_pub(&step_arr);
+            (next_tok, next_lp, next_ent) = argmax_and_stats(&step_logits);
         }
     } else {
         let mut caches = match active_schedule.as_deref() {
@@ -699,24 +806,38 @@ fn greedy_generate_with_first_probs(
             model.forward_last_logits(&input_ids, &mut caches, None, l.saturating_sub(1));
         let first_logits = super::scanner::logits_array_to_f32_vec_pub(&first_arr);
         top_probs = extract_top(&first_logits);
-        let mut next_tok = argmax(&first_logits);
+        let (mut next_tok, mut next_lp, mut next_ent) = argmax_and_stats(&first_logits);
 
-        for _ in 0..max_tokens {
+        for step in 0..max_tokens {
             if eos_ids.contains(&next_tok) {
                 break;
             }
             generated.push(next_tok as u32);
+            ent_sum += next_ent as f64;
+            ent_cnt += 1;
+            if trace_tokens {
+                trace.push(TokenTraceStep {
+                    step,
+                    token_id: next_tok,
+                    token: tokenizer.decode(&[next_tok as u32], false).unwrap_or_default(),
+                    logprob: next_lp,
+                    prob_pct: (next_lp.exp() * 100.0 * 100.0).round() / 100.0,
+                    entropy: next_ent,
+                });
+            }
             if generated.len() >= max_tokens {
                 break;
             }
             let step_ids = mlxcel_core::from_slice_i32(&[next_tok], &[1, 1]);
             let step_arr = model.forward_last_logits(&step_ids, &mut caches, None, 0);
-            next_tok = argmax(&super::scanner::logits_array_to_f32_vec_pub(&step_arr));
+            let step_logits = super::scanner::logits_array_to_f32_vec_pub(&step_arr);
+            (next_tok, next_lp, next_ent) = argmax_and_stats(&step_logits);
         }
     }
 
     let text = tokenizer.decode(&generated, true).unwrap_or_default();
-    Ok((text, generated.len(), top_probs))
+    let mean_ent = if ent_cnt > 0 { (ent_sum / ent_cnt as f64) as f32 } else { 0.0 };
+    Ok((text, generated.len(), top_probs, trace, mean_ent))
 }
 
 pub fn execute_eval_sweep(
@@ -736,53 +857,72 @@ pub fn execute_eval_sweep(
     };
 
     let prev_profile = super::current_profile();
-    let mut results = Vec::with_capacity(req.points.len());
+    let mut results = Vec::with_capacity(req.points.len() * if req.random_direction_control { 2 } else { 1 });
 
-    for pt in &req.points {
+    for (pt_idx, pt) in req.points.iter().enumerate() {
         let rank2 = resolve_rank2_bindings(&pt.rank2_adapters)?;
         let patches = if pt.param_patches.is_empty() {
             None
         } else {
             Some(ParamPatchSet::compile(&pt.param_patches)?)
         };
-        let ephem = build_ephemeral_profile(&pt.tag, rank2, patches, pt.layer_loops.clone());
-        super::set_active_profile(Some(ephem));
 
-        let pt_t0 = std::time::Instant::now();
-        let monitor_scores = if let Some(ref ms) = mon_set {
-            let acts = collect_prompt_activations(model, &prompt_tokens)?;
-            score_activations_against_monitors(&acts, ms)
-                .into_iter()
-                .map(|(n, sc, _, _)| (n, sc))
-                .collect()
-        } else {
-            BTreeMap::new()
-        };
+        let mut arms: Vec<(String, bool, Option<Arc<Rank2AdapterSet>>)> =
+            vec![(pt.tag.clone(), false, rank2.clone())];
+        if req.random_direction_control
+            && let Some(ref r2) = rank2
+        {
+            let null_r2 = synthesize_random_null_adapter(
+                r2,
+                req.random_seed.wrapping_add((pt_idx as u64 + 1) * 7919),
+            );
+            arms.push((format!("{}__RANDOM_NULL", pt.tag), true, Some(null_r2)));
+        }
 
-        let (text, tok_cnt, top_probs) = greedy_generate_with_first_probs(
-            model,
-            tokenizer,
-            &prompt_tokens,
-            req.max_tokens,
-            req.top_logprobs,
-        )?;
-        let dt_ms = pt_t0.elapsed().as_millis() as u64;
-        let tps = if dt_ms > 0 {
-            (tok_cnt as f32) / (dt_ms as f32 / 1000.0)
-        } else {
-            0.0
-        };
-        let cjk = count_cjk_chars(&text);
-        results.push(EvalSweepPointResult {
-            tag: pt.tag.clone(),
-            text,
-            tokens: tok_cnt,
-            cjk_count: cjk,
-            elapsed_ms: dt_ms,
-            tps,
-            first_token_top_probs: top_probs,
-            monitor_scores,
-        });
+        for (arm_tag, is_null, arm_r2) in arms {
+            let ephem = build_ephemeral_profile(&arm_tag, arm_r2, patches.clone(), pt.layer_loops.clone());
+            super::set_active_profile(Some(ephem));
+
+            let pt_t0 = std::time::Instant::now();
+            let monitor_scores = if let Some(ref ms) = mon_set {
+                let acts = collect_prompt_activations(model, &prompt_tokens)?;
+                score_activations_against_monitors(&acts, ms)
+                    .into_iter()
+                    .map(|(n, sc, _, _)| (n, sc))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+
+            let (text, tok_cnt, top_probs, token_trace, mean_ent) = greedy_generate_with_first_probs(
+                model,
+                tokenizer,
+                &prompt_tokens,
+                req.max_tokens,
+                req.top_logprobs,
+                req.trace_tokens,
+            )?;
+            let dt_ms = pt_t0.elapsed().as_millis() as u64;
+            let tps = if dt_ms > 0 {
+                (tok_cnt as f32) / (dt_ms as f32 / 1000.0)
+            } else {
+                0.0
+            };
+            let cjk = count_cjk_chars(&text);
+            results.push(EvalSweepPointResult {
+                tag: arm_tag,
+                is_random_null: is_null,
+                text,
+                tokens: tok_cnt,
+                cjk_count: cjk,
+                elapsed_ms: dt_ms,
+                tps,
+                mean_token_entropy: mean_ent,
+                first_token_top_probs: top_probs,
+                monitor_scores,
+                token_trace,
+            });
+        }
     }
 
     super::set_active_profile(prev_profile);

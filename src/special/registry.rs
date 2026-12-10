@@ -1042,11 +1042,27 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
                 .dual_branch
                 .as_ref()
                 .and_then(|d| resolve_list(&d.clean_branch_adapters));
+            let control_graph = dyn_spec.control_graph.as_ref().map(|cg| {
+                let mut rules: Vec<super::control_graph::ResolvedControlRule> = cg
+                    .rules
+                    .iter()
+                    .map(|r| super::control_graph::ResolvedControlRule {
+                        spec: r.clone(),
+                        adapter_set: resolve_list(&r.adapters),
+                    })
+                    .collect();
+                rules.sort_by(|a, b| b.spec.priority.cmp(&a.spec.priority));
+                Arc::new(super::control_graph::ResolvedControlGraph {
+                    update_every_tokens: cg.update_every_tokens,
+                    rules,
+                })
+            });
             Arc::new(super::dynamics::ResolvedDecodeDynamics {
                 spec: dyn_spec.clone(),
                 refractory_adapter_set,
                 error_branch_set,
                 clean_branch_set,
+                control_graph,
             })
         });
         let adapter_cache_salt = compute_adapter_cache_salt(

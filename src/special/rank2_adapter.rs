@@ -484,6 +484,12 @@ fn apply_active_rank2_visit(
     }
 
     if let Some(intercepted) =
+        crate::special::intervene::intercept_branch(visit_idx, site, &branch)
+    {
+        return intercepted;
+    }
+
+    if let Some(intercepted) =
         crate::special::heretic_trainer::intercept_branch(visit_idx, site, &branch)
     {
         return intercepted;

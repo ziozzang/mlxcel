@@ -16,12 +16,13 @@
 //!    and `Clean/Commit` (`focus_concentration + goal_persistence` ON).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use mlxcel_core::cache::SequenceId;
 use serde::{Deserialize, Serialize};
 
+use super::control_graph::{ControlGraphSpec, ResolvedControlGraph};
 use super::monitor::MonitorResult;
 use super::rank2_adapter::Rank2AdapterSet;
 use super::registry::Rank2Binding;
@@ -122,6 +123,8 @@ pub struct DecodeDynamicsSpec {
     pub lif: Option<LifDynamicsSpec>,
     #[serde(default)]
     pub dual_branch: Option<DualBranchSpec>,
+    #[serde(default)]
+    pub control_graph: Option<ControlGraphSpec>,
 }
 
 /// Pre-loaded runtime bundle attached to `ResolvedProfile`.
@@ -131,6 +134,7 @@ pub struct ResolvedDecodeDynamics {
     pub refractory_adapter_set: Option<Arc<Rank2AdapterSet>>,
     pub error_branch_set: Option<Arc<Rank2AdapterSet>>,
     pub clean_branch_set: Option<Arc<Rank2AdapterSet>>,
+    pub control_graph: Option<Arc<ResolvedControlGraph>>,
 }
 
 /// Live per-tick override applied inside `rank2_adapter::apply_active_rank2_current_layer`.
@@ -153,18 +157,48 @@ pub struct DynamicsTickUpdate {
     pub override_temp: Option<f32>,
 }
 
+/// One per-token decode dynamics trace snapshot stored in the zero-copy ring buffer.
+#[derive(Debug, Clone, Serialize)]
+pub struct DynamicsTracePoint {
+    pub step_tokens: usize,
+    pub phase: String,
+    pub membrane_s: f32,
+    pub scale_mult: f32,
+    pub override_temp: Option<f32>,
+    pub monitors: BTreeMap<String, f32>,
+}
+
 struct SeqDynamicsState {
     step_tokens: usize,
     membrane_s: f32,
     fired_last_tick: bool,
     last_phase: String,
     active_override: Option<ActiveDynamicsOverride>,
+    trace: Vec<DynamicsTracePoint>,
 }
 
 static SEQ_DYNAMICS: OnceLock<Mutex<HashMap<SequenceId, SeqDynamicsState>>> = OnceLock::new();
+static LATEST_TRACE: OnceLock<Mutex<Vec<DynamicsTracePoint>>> = OnceLock::new();
 
 fn table() -> &'static Mutex<HashMap<SequenceId, SeqDynamicsState>> {
     SEQ_DYNAMICS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn latest_trace_buf() -> &'static Mutex<Vec<DynamicsTracePoint>> {
+    LATEST_TRACE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Read the per-token decode dynamics trace of the most recent active/completed sequence.
+pub fn latest_trace_json() -> serde_json::Value {
+    let pts = latest_trace_buf().lock().unwrap().clone();
+    serde_json::json!({
+        "count": pts.len(),
+        "trace": pts,
+    })
+}
+
+pub fn clear_trace() {
+    latest_trace_buf().lock().unwrap().clear();
 }
 
 thread_local! {
@@ -182,7 +216,11 @@ pub fn current_dynamics_override() -> Option<ActiveDynamicsOverride> {
 }
 
 pub fn clear_sequence_dynamics(seq_id: SequenceId) {
-    table().lock().unwrap().remove(&seq_id);
+    if let Some(st) = table().lock().unwrap().remove(&seq_id)
+        && !st.trace.is_empty()
+    {
+        *latest_trace_buf().lock().unwrap() = st.trace;
+    }
 }
 
 /// Prepare thread-local dynamics override before running one decode step for `seq_id`.
@@ -213,8 +251,59 @@ pub fn step_after_decode(
         fired_last_tick: false,
         last_phase: "INIT".to_string(),
         active_override: None,
+        trace: Vec::with_capacity(256),
     });
     st.step_tokens += 1;
+
+    let mon_map = || -> BTreeMap<String, f32> {
+        latest_monitors
+            .map(|ms| ms.iter().map(|m| (m.name.clone(), m.score)).collect())
+            .unwrap_or_default()
+    };
+
+    let push_trace = |st: &mut SeqDynamicsState,
+                      phase: &str,
+                      mem: f32,
+                      sc: f32,
+                      temp: Option<f32>,
+                      mons: BTreeMap<String, f32>| {
+        if st.trace.len() < 1024 {
+            st.trace.push(DynamicsTracePoint {
+                step_tokens: st.step_tokens,
+                phase: phase.to_string(),
+                membrane_s: mem,
+                scale_mult: sc,
+                override_temp: temp,
+                monitors: mons,
+            });
+            *latest_trace_buf().lock().unwrap() = st.trace.clone();
+        }
+    };
+
+    // 0. Unified Declarative ControlGraph IR (highest generality: connects all 11 tracks!)
+    if let Some(ref cg) = dynamics.control_graph {
+        let cadence = cg.update_every_tokens.max(1);
+        if st.step_tokens == 1 || st.step_tokens % cadence == 0 {
+            if let Some(rule) = cg.evaluate(st.step_tokens, st.membrane_s, latest_monitors) {
+                let mult = rule.spec.base_scale_mult.unwrap_or(1.0);
+                let phase = rule.spec.name.clone();
+                let ov = ActiveDynamicsOverride {
+                    base_scale_mult: mult,
+                    extra_adapters: rule.adapter_set.clone(),
+                    replace_base: rule.spec.replace_base,
+                };
+                st.last_phase = phase.clone();
+                st.active_override = Some(ov);
+                push_trace(st, &phase, st.membrane_s, mult, rule.spec.override_temp, mon_map());
+                return Some(DynamicsTickUpdate {
+                    phase,
+                    membrane_s: st.membrane_s,
+                    scale_mult: mult,
+                    override_temp: rule.spec.override_temp,
+                });
+            }
+        }
+    }
 
     // 1. LIF State Machine (Track 05)
     if let Some(ref lif) = dynamics.spec.lif {
@@ -278,6 +367,7 @@ pub fn step_after_decode(
 
             st.last_phase = phase.clone();
             st.active_override = Some(ov);
+            push_trace(st, &phase, st.membrane_s, scale_mult, override_temp, mon_map());
             return Some(DynamicsTickUpdate {
                 phase,
                 membrane_s: st.membrane_s,
@@ -325,6 +415,7 @@ pub fn step_after_decode(
 
             st.last_phase = phase.clone();
             st.active_override = Some(ov);
+            push_trace(st, &phase, max_err, 1.0, override_temp, mon_map());
             return Some(DynamicsTickUpdate {
                 phase,
                 membrane_s: max_err,

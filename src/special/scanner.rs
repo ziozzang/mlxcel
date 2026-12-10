@@ -852,6 +852,18 @@ enum PendingScannerTask {
         req: super::probe_suite::DiffMriRequest,
         notify: oneshot::Sender<Result<serde_json::Value, String>>,
     },
+    Intervene {
+        req: super::intervene::InterveneRequest,
+        notify: oneshot::Sender<Result<super::intervene::InterveneReport, String>>,
+    },
+    DiffPair {
+        req: super::intervene::DiffPairRequest,
+        notify: oneshot::Sender<Result<super::intervene::DiffPairReport, String>>,
+    },
+    CompileProfile {
+        req: super::compiler::CompileProfileRequest,
+        notify: oneshot::Sender<Result<super::compiler::CompileProfileReport, String>>,
+    },
 }
 
 struct ScannerManager {
@@ -1130,6 +1142,21 @@ pub fn run_one_tick(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
                 .map_err(|e| e.to_string());
             let _ = notify.send(res);
         }
+        PendingScannerTask::Intervene { req, notify } => {
+            let res = super::intervene::execute_intervene(model, tokenizer, &req)
+                .map_err(|e| e.to_string());
+            let _ = notify.send(res);
+        }
+        PendingScannerTask::DiffPair { req, notify } => {
+            let res = super::intervene::execute_diff_pair(model, tokenizer, &req)
+                .map_err(|e| e.to_string());
+            let _ = notify.send(res);
+        }
+        PendingScannerTask::CompileProfile { req, notify } => {
+            let res = super::compiler::execute_compile_profile(model, tokenizer, &req)
+                .map_err(|e| e.to_string());
+            let _ = notify.send(res);
+        }
     }
 }
 
@@ -1179,6 +1206,45 @@ pub fn submit_diff_mri(
         let mut mgr = manager().lock().unwrap();
         mgr.queue
             .push_back(PendingScannerTask::DiffMri { req, notify: tx });
+        SCANNER_PENDING.store(true, Ordering::Release);
+    }
+    rx
+}
+
+pub fn submit_intervene(
+    req: super::intervene::InterveneRequest,
+) -> oneshot::Receiver<Result<super::intervene::InterveneReport, String>> {
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut mgr = manager().lock().unwrap();
+        mgr.queue
+            .push_back(PendingScannerTask::Intervene { req, notify: tx });
+        SCANNER_PENDING.store(true, Ordering::Release);
+    }
+    rx
+}
+
+pub fn submit_diff_pair(
+    req: super::intervene::DiffPairRequest,
+) -> oneshot::Receiver<Result<super::intervene::DiffPairReport, String>> {
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut mgr = manager().lock().unwrap();
+        mgr.queue
+            .push_back(PendingScannerTask::DiffPair { req, notify: tx });
+        SCANNER_PENDING.store(true, Ordering::Release);
+    }
+    rx
+}
+
+pub fn submit_compile_profile(
+    req: super::compiler::CompileProfileRequest,
+) -> oneshot::Receiver<Result<super::compiler::CompileProfileReport, String>> {
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut mgr = manager().lock().unwrap();
+        mgr.queue
+            .push_back(PendingScannerTask::CompileProfile { req, notify: tx });
         SCANNER_PENDING.store(true, Ordering::Release);
     }
     rx

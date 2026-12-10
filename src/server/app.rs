@@ -620,6 +620,36 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         post(crate::special::routes::post_diff_mri),
     ));
     inventory.push(reg(
+        "/v1/special/vision_tap",
+        Method::POST,
+        get(crate::special::routes::get_vision_tap).post(crate::special::routes::post_vision_tap),
+    ));
+    inventory.push(reg(
+        "/v1/special/trace",
+        Method::GET,
+        get(crate::special::routes::get_dynamics_trace),
+    ));
+    inventory.push(reg(
+        "/v1/special/trace/clear",
+        Method::POST,
+        post(crate::special::routes::post_dynamics_trace_clear),
+    ));
+    inventory.push(reg(
+        "/v1/special/intervene",
+        Method::POST,
+        post(crate::special::routes::post_intervene),
+    ));
+    inventory.push(reg(
+        "/v1/special/diff_pair",
+        Method::POST,
+        post(crate::special::routes::post_diff_pair),
+    ));
+    inventory.push(reg(
+        "/v1/special/compile_profile",
+        Method::POST,
+        post(crate::special::routes::post_compile_profile),
+    ));
+    inventory.push(reg(
         "/v1/special/reload",
         Method::POST,
         post(crate::special::routes::post_reload),
