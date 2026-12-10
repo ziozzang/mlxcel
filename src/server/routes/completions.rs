@@ -415,7 +415,9 @@ async fn non_stream_completion(
         // #1473: this route now consults the prompt cache, so report what it
         // supplied. Always present when the cache is on, so a client can tell
         // "cache on, cold" from "cache off".
-        .with_cached_tokens(result.cached_tokens, state.prompt_cache.is_some()),
+        .with_cached_tokens(result.cached_tokens, state.prompt_cache.is_some())
+        .with_special_monitors(result.special_monitors)
+        .with_special_adaptive_loop(result.special_adaptive_loop),
     ))
 }
 

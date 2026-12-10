@@ -600,6 +600,26 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         post(crate::special::routes::post_adapter),
     ));
     inventory.push(reg(
+        "/v1/special/adapters/analyze",
+        Method::POST,
+        post(crate::special::routes::post_adapters_analyze),
+    ));
+    inventory.push(reg(
+        "/v1/special/probe",
+        Method::POST,
+        post(crate::special::routes::post_probe),
+    ));
+    inventory.push(reg(
+        "/v1/special/eval/sweep",
+        Method::POST,
+        post(crate::special::routes::post_eval_sweep),
+    ));
+    inventory.push(reg(
+        "/v1/special/diff_mri",
+        Method::POST,
+        post(crate::special::routes::post_diff_mri),
+    ));
+    inventory.push(reg(
         "/v1/special/reload",
         Method::POST,
         post(crate::special::routes::post_reload),
@@ -639,6 +659,11 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         "/v1/special/scan",
         Method::POST,
         get(crate::special::routes::get_scans).post(crate::special::routes::post_scan),
+    ));
+    inventory.push(reg(
+        "/v1/special/scan/batch",
+        Method::POST,
+        post(crate::special::routes::post_scan_batch),
     ));
     inventory.push(reg(
         "/v1/special/scan/inspect",

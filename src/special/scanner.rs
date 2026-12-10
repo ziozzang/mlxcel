@@ -836,6 +836,22 @@ enum PendingScannerTask {
         req: LoopOptimizeRequest,
         notify: oneshot::Sender<Result<LoopOptimizeResult, String>>,
     },
+    Probe {
+        req: super::probe_suite::ProbeRequest,
+        notify: oneshot::Sender<Result<super::probe_suite::ProbeReport, String>>,
+    },
+    BatchScan {
+        req: super::probe_suite::BatchScanRequest,
+        notify: oneshot::Sender<Result<super::probe_suite::BatchScanReport, String>>,
+    },
+    EvalSweep {
+        req: super::probe_suite::EvalSweepRequest,
+        notify: oneshot::Sender<Result<super::probe_suite::EvalSweepReport, String>>,
+    },
+    DiffMri {
+        req: super::probe_suite::DiffMriRequest,
+        notify: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
 }
 
 struct ScannerManager {
@@ -1094,7 +1110,78 @@ pub fn run_one_tick(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
             let res = execute_loop_optimize(model, tokenizer, &req).map_err(|e| e.to_string());
             let _ = notify.send(res);
         }
+        PendingScannerTask::Probe { req, notify } => {
+            let res =
+                super::probe_suite::execute_probe(model, tokenizer, &req).map_err(|e| e.to_string());
+            let _ = notify.send(res);
+        }
+        PendingScannerTask::BatchScan { req, notify } => {
+            let res = super::probe_suite::execute_batch_scan(model, tokenizer, &req)
+                .map_err(|e| e.to_string());
+            let _ = notify.send(res);
+        }
+        PendingScannerTask::EvalSweep { req, notify } => {
+            let res = super::probe_suite::execute_eval_sweep(model, tokenizer, &req)
+                .map_err(|e| e.to_string());
+            let _ = notify.send(res);
+        }
+        PendingScannerTask::DiffMri { req, notify } => {
+            let res = super::probe_suite::execute_diff_mri(model, tokenizer, &req)
+                .map_err(|e| e.to_string());
+            let _ = notify.send(res);
+        }
     }
+}
+
+pub fn submit_probe(
+    req: super::probe_suite::ProbeRequest,
+) -> oneshot::Receiver<Result<super::probe_suite::ProbeReport, String>> {
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut mgr = manager().lock().unwrap();
+        mgr.queue.push_back(PendingScannerTask::Probe { req, notify: tx });
+        SCANNER_PENDING.store(true, Ordering::Release);
+    }
+    rx
+}
+
+pub fn submit_batch_scan(
+    req: super::probe_suite::BatchScanRequest,
+) -> oneshot::Receiver<Result<super::probe_suite::BatchScanReport, String>> {
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut mgr = manager().lock().unwrap();
+        mgr.queue
+            .push_back(PendingScannerTask::BatchScan { req, notify: tx });
+        SCANNER_PENDING.store(true, Ordering::Release);
+    }
+    rx
+}
+
+pub fn submit_eval_sweep(
+    req: super::probe_suite::EvalSweepRequest,
+) -> oneshot::Receiver<Result<super::probe_suite::EvalSweepReport, String>> {
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut mgr = manager().lock().unwrap();
+        mgr.queue
+            .push_back(PendingScannerTask::EvalSweep { req, notify: tx });
+        SCANNER_PENDING.store(true, Ordering::Release);
+    }
+    rx
+}
+
+pub fn submit_diff_mri(
+    req: super::probe_suite::DiffMriRequest,
+) -> oneshot::Receiver<Result<serde_json::Value, String>> {
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut mgr = manager().lock().unwrap();
+        mgr.queue
+            .push_back(PendingScannerTask::DiffMri { req, notify: tx });
+        SCANNER_PENDING.store(true, Ordering::Release);
+    }
+    rx
 }
 
 fn update_job_stage(job_id: &str, status: &str, stage: &str) {
@@ -1140,7 +1227,7 @@ fn format_prompt(
     }
 }
 
-fn encode_prompt(
+pub(crate) fn encode_prompt(
     tokenizer: &MlxcelTokenizer,
     prompt: &str,
     no_think: bool,
@@ -1153,6 +1240,14 @@ fn encode_prompt(
         bail!("prompt encoded to 0 tokens");
     }
     Ok(ids.into_iter().map(|t| t as i32).collect())
+}
+
+pub(crate) fn collect_eos_ids_pub(tokenizer: &MlxcelTokenizer) -> Vec<i32> {
+    collect_eos_ids(tokenizer)
+}
+
+pub(crate) fn logits_array_to_f32_vec_pub(logits: &MlxArray) -> Vec<f32> {
+    logits_array_to_f32_vec(logits)
 }
 
 fn collect_eos_ids(tokenizer: &MlxcelTokenizer) -> Vec<i32> {
@@ -1399,7 +1494,7 @@ fn greedy_generate_short(
     Ok(tokenizer.decode(&generated, true).unwrap_or_default())
 }
 
-fn collect_prompt_activations(
+pub(crate) fn collect_prompt_activations(
     model: &LoadedModel,
     tokens: &[i32],
 ) -> Result<HashMap<(usize, BranchSite), Vec<f32>>> {
@@ -1421,7 +1516,7 @@ fn collect_prompt_activations(
     Ok(acts)
 }
 
-fn log_softmax_f32(logits: &[f32]) -> Vec<f32> {
+pub(crate) fn log_softmax_f32(logits: &[f32]) -> Vec<f32> {
     let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let sum_exp: f64 = logits.iter().map(|&x| ((x - max_v) as f64).exp()).sum();
     let lse = max_v + (sum_exp.max(1e-30).ln() as f32);
@@ -1846,7 +1941,7 @@ fn calibrate_baseline_now(
 
 // ── Unified Scan Execution Engine ────────────────────────────────────────────
 
-fn execute_scan(
+pub(crate) fn execute_scan(
     model: &LoadedModel,
     tokenizer: &MlxcelTokenizer,
     job_id: &str,

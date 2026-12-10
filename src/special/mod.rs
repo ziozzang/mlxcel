@@ -9,8 +9,10 @@
 //! Isolated under `src/special/` to minimize upstream merge surface and allow
 //! each feature to be submitted as an independent PR.
 
+pub mod analyze;
 pub mod decoding_policy;
 pub mod disk_cache;
+pub mod dynamics;
 pub mod finetune;
 pub mod heretic_trainer;
 pub mod monitor;
@@ -18,6 +20,7 @@ pub mod param_id;
 pub mod persona_cartridge;
 pub mod ple_overlay;
 pub mod ple_trainer;
+pub mod probe_suite;
 pub mod pseudo_mhc;
 pub mod rank2_adapter;
 pub mod registry;

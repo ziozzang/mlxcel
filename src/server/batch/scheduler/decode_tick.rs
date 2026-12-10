@@ -328,8 +328,16 @@ impl BatchScheduler {
             .next()
             .and_then(|seq| seq.special_profile.clone());
         let has_monitors = batch_special.as_deref().is_some_and(|p| p.has_monitors());
+        let decode_dynamics = batch_special
+            .as_deref()
+            .and_then(|p| p.decode_dynamics.clone());
         if has_monitors {
             crate::special::monitor::reset_decode_trace();
+        }
+        if let Some(&first_seq) = seq_ids.first() {
+            crate::special::dynamics::activate_for_sequence(first_seq, decode_dynamics.as_deref());
+        } else {
+            crate::special::dynamics::set_current_dynamics_override(None);
         }
         crate::special::set_active_profile(batch_special.clone());
         self.ensure_lora_applied(batch_lora.as_ref());
@@ -364,6 +372,31 @@ impl BatchScheduler {
                 }
             }
         }
+        if let Some(ref dyn_ctrl) = decode_dynamics
+            && let Some(&first_seq) = seq_ids.first()
+        {
+            let latest = crate::special::monitor::peek_sequence_report(first_seq);
+            if let Some(upd) = crate::special::dynamics::step_after_decode(
+                first_seq,
+                dyn_ctrl,
+                latest.as_deref(),
+            ) {
+                if let Some(new_t) = upd.override_temp
+                    && let Some(mut rows) = self.active_batch.get_rows_mut(&[first_seq])
+                    && let Some(seq) = rows.first_mut()
+                {
+                    seq.sampling.temperature = new_t;
+                }
+                tracing::debug!(
+                    seq_id = %first_seq,
+                    phase = %upd.phase,
+                    membrane_s = upd.membrane_s,
+                    scale_mult = upd.scale_mult,
+                    "decode_dynamics state advanced"
+                );
+            }
+        }
+        crate::special::dynamics::set_current_dynamics_override(None);
     }
 
     /// Raw synchronous decode dispatch for `seq_ids` (no observability

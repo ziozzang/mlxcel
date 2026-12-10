@@ -460,6 +460,10 @@ pub struct CompletionResponse {
     pub system_fingerprint: Option<String>,
     pub choices: Vec<CompletionChoice>,
     pub usage: Usage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub special_monitors: Option<Vec<crate::special::monitor::MonitorResult>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub special_adaptive_loop: Option<crate::special::monitor::AdaptiveLoopTelemetry>,
 }
 
 impl CompletionResponse {
@@ -509,7 +513,27 @@ impl CompletionResponse {
                 total_tokens: prompt_tokens + completion_tokens,
                 prompt_tokens_details: None,
             },
+            special_monitors: None,
+            special_adaptive_loop: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_special_monitors(
+        mut self,
+        monitors: Option<Vec<crate::special::monitor::MonitorResult>>,
+    ) -> Self {
+        self.special_monitors = monitors;
+        self
+    }
+
+    #[must_use]
+    pub fn with_special_adaptive_loop(
+        mut self,
+        adaptive_loop: Option<crate::special::monitor::AdaptiveLoopTelemetry>,
+    ) -> Self {
+        self.special_adaptive_loop = adaptive_loop;
+        self
     }
 
     /// Populate `usage.prompt_tokens_details.cached_tokens`, exactly as

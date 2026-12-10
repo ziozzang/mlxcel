@@ -333,6 +333,9 @@ pub struct ProfileSpec {
     /// (e.g. `[{"id": "51.mlp#679", "op": "zero"}]`). No `.safetensors` file required.
     #[serde(default)]
     pub param_patches: Vec<super::param_id::ParamPatchSpec>,
+    /// Optional native token-level decode dynamics (`lif` and/or `dual_branch`).
+    #[serde(default)]
+    pub decode_dynamics: Option<super::dynamics::DecodeDynamicsSpec>,
     /// Optional named decoding policy from top-level `policies` (merged over `defaults`).
     #[serde(default)]
     pub policy: Option<String>,
@@ -387,6 +390,8 @@ pub struct ResolvedProfile {
     pub monitors: Option<Arc<super::monitor::MonitorSet>>,
     /// Pre-compiled direct surgical Parameter-ID patches (`zero` / `scale` / `add` / `clamp`).
     pub param_patches: Option<Arc<super::param_id::ParamPatchSet>>,
+    /// Pre-loaded native decode-time dynamics controller (`LifController` / `DualBranchRule`).
+    pub decode_dynamics: Option<Arc<super::dynamics::ResolvedDecodeDynamics>>,
 }
 
 impl ResolvedProfile {
@@ -1002,6 +1007,48 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             });
         }
         let adaptive_loops = Arc::new(resolved_adaptive);
+        let decode_dynamics = spec.decode_dynamics.as_ref().map(|dyn_spec| {
+            let resolve_list = |bindings: &[Rank2Binding]| -> Option<Arc<super::rank2_adapter::Rank2AdapterSet>> {
+                if bindings.is_empty() {
+                    return None;
+                }
+                let resolved: Vec<ResolvedRank2Binding> = bindings
+                    .iter()
+                    .map(|b| {
+                        let p = config
+                            .adapters
+                            .get(&b.name)
+                            .map(|e| PathBuf::from(&e.path))
+                            .unwrap_or_else(|| PathBuf::from(&b.name));
+                        ResolvedRank2Binding {
+                            path: p,
+                            alpha: b.alpha,
+                            sites: b.sites.clone(),
+                            steer_scale: b.steer_scale,
+                        }
+                    })
+                    .collect();
+                super::rank2_adapter::Rank2AdapterSet::load_mingled(&resolved).ok()
+            };
+            let refractory_adapter_set = dyn_spec
+                .lif
+                .as_ref()
+                .and_then(|l| resolve_list(&l.refractory_adapters));
+            let error_branch_set = dyn_spec
+                .dual_branch
+                .as_ref()
+                .and_then(|d| resolve_list(&d.error_branch_adapters));
+            let clean_branch_set = dyn_spec
+                .dual_branch
+                .as_ref()
+                .and_then(|d| resolve_list(&d.clean_branch_adapters));
+            Arc::new(super::dynamics::ResolvedDecodeDynamics {
+                spec: dyn_spec.clone(),
+                refractory_adapter_set,
+                error_branch_set,
+                clean_branch_set,
+            })
+        });
         let adapter_cache_salt = compute_adapter_cache_salt(
             &ple_paths,
             &rank2,
@@ -1028,6 +1075,7 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
                 adaptive_loops,
                 monitors,
                 param_patches,
+                decode_dynamics,
             }),
         );
     }

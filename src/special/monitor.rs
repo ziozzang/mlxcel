@@ -970,8 +970,19 @@ pub fn take_adaptive_loop_report(seq_id: SequenceId) -> Option<AdaptiveLoopTelem
         .and_then(|mut map| map.remove(&seq_id))
 }
 
+/// Peek at the latest accumulated monitor report for `seq_id` without consuming it
+/// (used by decode-time dynamics controllers such as `LifController` and `DualBranchRule`).
+pub fn peek_sequence_report(seq_id: SequenceId) -> Option<Vec<MonitorResult>> {
+    seq_reports()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&seq_id).cloned())
+        .filter(|v| !v.is_empty())
+}
+
 /// Consume the accumulated monitor report for `seq_id` when completing a sequence.
 pub fn take_sequence_report(seq_id: SequenceId) -> Option<Vec<MonitorResult>> {
+    super::dynamics::clear_sequence_dynamics(seq_id);
     seq_reports()
         .lock()
         .ok()
@@ -981,6 +992,7 @@ pub fn take_sequence_report(seq_id: SequenceId) -> Option<Vec<MonitorResult>> {
 
 /// Discard any lingering monitor report for a cancelled/aborted sequence.
 pub fn clear_sequence_report(seq_id: SequenceId) {
+    super::dynamics::clear_sequence_dynamics(seq_id);
     if let Ok(mut map) = seq_reports().lock() {
         map.remove(&seq_id);
     }

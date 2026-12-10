@@ -508,7 +508,13 @@ fn apply_active_rank2_visit(
         branch
     };
 
-    let branch = if let Some(set) = profile.rank2_adapters.as_ref() {
+    let dyn_ov = super::dynamics::current_dynamics_override();
+    let skip_base = dyn_ov.as_ref().is_some_and(|o| o.replace_base);
+    let dyn_mult = dyn_ov.as_ref().map_or(1.0, |o| o.base_scale_mult);
+
+    let branch = if !skip_base
+        && let Some(set) = profile.rank2_adapters.as_ref()
+    {
         let lookup_idx = if physical_layers > 0 && set.max_layer_idx < physical_layers {
             phys_idx
         } else {
@@ -577,21 +583,64 @@ fn apply_active_rank2_visit(
 
                 let mut out = branch;
                 for term in terms {
+                    let eff_scale = term.signed_scale * dyn_mult;
                     if let (Some(left), Some(right_t)) = (term.left.as_ref(), term.right_t.as_ref())
-                        && term.signed_scale != 0.0
+                        && eff_scale != 0.0
                     {
                         let proj = mlxcel_core::matmul(&out, left);
                         let back = mlxcel_core::matmul(&proj, right_t);
-                        let scale_arr = mlxcel_core::full_f32(&[1], term.signed_scale, dtype);
+                        let scale_arr = mlxcel_core::full_f32(&[1], eff_scale, dtype);
                         let delta = mlxcel_core::multiply(&back, &scale_arr);
                         out = mlxcel_core::add(&out, &delta);
                     }
                     if let Some(bias) = term.steering_bias.as_ref() {
-                        out = mlxcel_core::add(&out, bias);
+                        if (dyn_mult - 1.0).abs() > 1e-5 {
+                            let m_arr = mlxcel_core::full_f32(&[1], dyn_mult, dtype);
+                            let sb = mlxcel_core::multiply(bias, &m_arr);
+                            out = mlxcel_core::add(&out, &sb);
+                        } else {
+                            out = mlxcel_core::add(&out, bias);
+                        }
                     }
                 }
                 out
             })
+        } else {
+            branch
+        }
+    } else {
+        branch
+    };
+
+    // Apply optional dynamic branch/refractory replacement adapter set (LIF / DualBranch).
+    let branch = if let Some(extra) = dyn_ov.as_ref().and_then(|o| o.extra_adapters.as_ref()) {
+        let lookup_idx = if physical_layers > 0 && extra.max_layer_idx < physical_layers {
+            phys_idx
+        } else {
+            visit_idx
+        };
+        if let Some(host_terms) = extra.by_site.get(&(lookup_idx, site)) {
+            let dtype = mlxcel_core::array_dtype(&branch);
+            let mut out = branch;
+            for t in host_terms {
+                if t.rank > 0 && t.signed_scale != 0.0 {
+                    let l_f32 = mlxcel_core::from_slice_f32(&t.left, &[t.hidden as i32, t.rank as i32]);
+                    let r_f32 = mlxcel_core::from_slice_f32(&t.right_t, &[t.rank as i32, t.hidden as i32]);
+                    let left = mlxcel_core::astype(&l_f32, dtype);
+                    let right_t = mlxcel_core::astype(&r_f32, dtype);
+                    let proj = mlxcel_core::matmul(&out, &left);
+                    let back = mlxcel_core::matmul(&proj, &right_t);
+                    let scale_arr = mlxcel_core::full_f32(&[1], t.signed_scale, dtype);
+                    let delta = mlxcel_core::multiply(&back, &scale_arr);
+                    out = mlxcel_core::add(&out, &delta);
+                }
+                if let Some(ref bv) = t.steering_bias {
+                    let b_f32 = mlxcel_core::from_slice_f32(bv, &[1, 1, bv.len() as i32]);
+                    let b_cast = mlxcel_core::astype(&b_f32, dtype);
+                    out = mlxcel_core::add(&out, &b_cast);
+                }
+            }
+            out
         } else {
             branch
         }

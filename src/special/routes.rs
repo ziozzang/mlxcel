@@ -55,6 +55,7 @@ pub async fn get_profiles() -> Json<serde_json::Value> {
                 "adaptive_loops": p.spec.adaptive_loops,
                 "monitors": p.spec.monitors,
                 "param_patches": p.spec.param_patches,
+                "decode_dynamics": p.spec.decode_dynamics,
                 "policy": p.spec.policy,
                 "effective_decoding_policy": *p.decoding_policy,
                 "description": p.spec.description,
@@ -429,6 +430,104 @@ pub async fn post_scan_loop_optimize(
         _ => (
             StatusCode::GATEWAY_TIMEOUT,
             Json(serde_json::json!({ "error": "loop_optimize request timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /v1/special/adapters/analyze
+/// Pure-Rust (<50ms) circuit geometry, shared-hub ParamId, adjacent-layer resonance,
+/// vertical channel highway, and Shallow-vs-Deep (`CoM` / `DHR`) analyzer.
+pub async fn post_adapters_analyze(
+    Json(req): Json<super::analyze::AnalyzeAdaptersRequest>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || super::analyze::analyze_adapters(&req)).await {
+        Ok(Ok(report)) => Json(serde_json::json!(report)).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("analyze task panicked: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /v1/special/probe
+/// 0-token prefill-only multi-monitor, Z-score Level-2 inversion, counterfactual `Δz`,
+/// and optional `PPL × Circuit` surprisal probe.
+pub async fn post_probe(Json(req): Json<super::probe_suite::ProbeRequest>) -> Response {
+    let rx = super::scanner::submit_probe(req);
+    match tokio::time::timeout(std::time::Duration::from_secs(180), rx).await {
+        Ok(Ok(Ok(report))) => Json(serde_json::json!(report)).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "probe request timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /v1/special/scan/batch
+/// Sequential DAG-ordered batch atlas scanner (+ optional auto-analysis).
+pub async fn post_scan_batch(Json(req): Json<super::probe_suite::BatchScanRequest>) -> Response {
+    let rx = super::scanner::submit_batch_scan(req);
+    match tokio::time::timeout(std::time::Duration::from_secs(900), rx).await {
+        Ok(Ok(Ok(report))) => Json(serde_json::json!(report)).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "batch scan request timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /v1/special/eval/sweep
+/// Zero-pollution ephemeral dose / layer-band / `ParamId` / `logprobs` sweep.
+pub async fn post_eval_sweep(Json(req): Json<super::probe_suite::EvalSweepRequest>) -> Response {
+    let rx = super::scanner::submit_eval_sweep(req);
+    match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+        Ok(Ok(Ok(report))) => Json(serde_json::json!(report)).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "eval sweep request timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /v1/special/diff_mri
+/// Reference `BF16` fingerprint export & 5-axis `Quant-MRI` / `Diff-MRI` comparator.
+pub async fn post_diff_mri(Json(req): Json<super::probe_suite::DiffMriRequest>) -> Response {
+    let rx = super::scanner::submit_diff_mri(req);
+    match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+        Ok(Ok(Ok(report))) => Json(report).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "diff_mri request timed out" })),
         )
             .into_response(),
     }

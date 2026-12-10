@@ -1,0 +1,338 @@
+// Copyright 2025-2026 Lablup Inc. / Special Dynamic Platform Fork
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+//! Native token-level decode-time dynamical controllers (`LifController` + `DualBranchErrorRule`).
+//!
+//! Eliminates Python chunk-by-chunk re-prefill round-trips for:
+//! 1. **Closed-Loop Leaky Integrate-and-Fire (LIF) Residual Steering** (Track 05):
+//!    Drives membrane potential `S_{t+1} = lambda * S_t + alpha * I_t` across decode ticks,
+//!    smoothly ramping steering scale & temperature through `BUILDUP -> PEAK_FIRE -> REFRACTORY`
+//!    with 0ms KV re-prefill overhead.
+//! 2. **Dual-Branch Artificial dACC Executive Control** (Track 02):
+//!    Watches live error/hallucination monitors (`ERN`, `hallucination`, `pharmacology_error`);
+//!    switches instantaneously between `Error/Brake` (`focus` OFF, `self_correction + caution` ON)
+//!    and `Clean/Commit` (`focus_concentration + goal_persistence` ON).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use mlxcel_core::cache::SequenceId;
+use serde::{Deserialize, Serialize};
+
+use super::monitor::MonitorResult;
+use super::rank2_adapter::Rank2AdapterSet;
+use super::registry::Rank2Binding;
+
+fn default_lif_lambda() -> f32 {
+    0.85
+}
+fn default_lif_alpha() -> f32 {
+    0.42
+}
+fn default_lif_threshold() -> f32 {
+    1.20
+}
+fn default_lif_refrac_reset() -> f32 {
+    -0.80
+}
+fn default_lif_refrac_recovery() -> f32 {
+    0.44
+}
+fn default_eval_every() -> usize {
+    16
+}
+fn default_err_threshold() -> f32 {
+    0.65
+}
+
+/// Declarative Closed-Loop LIF state-machine config attached to `ProfileSpec.decode_dynamics`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LifDynamicsSpec {
+    /// Initial membrane potential `S_0` (default `0.20`).
+    #[serde(default = "default_s_init")]
+    pub s_init: f32,
+    /// Leak factor `lambda` per update step (default `0.85`).
+    #[serde(default = "default_lif_lambda")]
+    pub decay_lambda: f32,
+    /// Input integration gain `alpha` (default `0.42`).
+    #[serde(default = "default_lif_alpha")]
+    pub drive_alpha: f32,
+    /// Optional monitor label whose live score drives `I_t` (falls back to constant `1.0` drive).
+    #[serde(default)]
+    pub drive_monitor: Option<String>,
+    /// Firing threshold `theta` transitioning `BUILDUP -> PEAK_FIRE -> REFRACTORY` (default `1.20`).
+    #[serde(default = "default_lif_threshold")]
+    pub fire_threshold: f32,
+    /// Refractory hyperpolarization reset value `S_refrac < 0` (default `-0.80`).
+    #[serde(default = "default_lif_refrac_reset")]
+    pub refractory_reset: f32,
+    /// Recovery increment per step during refractory phase (default `+0.44`).
+    #[serde(default = "default_lif_refrac_recovery")]
+    pub refractory_recovery: f32,
+    /// Update cadence in decoded tokens (default `16`).
+    #[serde(default = "default_eval_every")]
+    pub update_every_tokens: usize,
+    /// Temperature during `BUILDUP`, `PEAK_FIRE`, and `REFRACTORY`.
+    #[serde(default)]
+    pub buildup_temp: Option<f32>,
+    #[serde(default)]
+    pub peak_temp: Option<f32>,
+    #[serde(default)]
+    pub refractory_temp: Option<f32>,
+    /// Optional separate adapter set activated during `REFRACTORY` (e.g. `-arousal, +mortality`).
+    #[serde(default)]
+    pub refractory_adapters: Vec<Rank2Binding>,
+}
+
+fn default_s_init() -> f32 {
+    0.20
+}
+
+/// Declarative Dual-Branch Artificial dACC controller (`ERN -> Brake vs Focus`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DualBranchSpec {
+    /// Monitor labels that trigger the Error/Brake branch when `score >= threshold`.
+    pub error_monitors: Vec<String>,
+    /// Trigger threshold (default `0.65`).
+    #[serde(default = "default_err_threshold")]
+    pub threshold: f32,
+    /// Update cadence in decoded tokens (default `16`).
+    #[serde(default = "default_eval_every")]
+    pub update_every_tokens: usize,
+    /// Adapters active in Branch A (Error detected: `self_correction + caution`, NO `focus`!).
+    #[serde(default)]
+    pub error_branch_adapters: Vec<Rank2Binding>,
+    /// Adapters active in Branch B (Clean derivation: `focus_concentration + goal_persistence`).
+    #[serde(default)]
+    pub clean_branch_adapters: Vec<Rank2Binding>,
+    /// Optional temperature overrides for Branch A / Branch B.
+    #[serde(default)]
+    pub error_temp: Option<f32>,
+    #[serde(default)]
+    pub clean_temp: Option<f32>,
+}
+
+/// Top-level declarative decode-time dynamics config on `ProfileSpec`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DecodeDynamicsSpec {
+    #[serde(default)]
+    pub lif: Option<LifDynamicsSpec>,
+    #[serde(default)]
+    pub dual_branch: Option<DualBranchSpec>,
+}
+
+/// Pre-loaded runtime bundle attached to `ResolvedProfile`.
+#[derive(Debug, Clone)]
+pub struct ResolvedDecodeDynamics {
+    pub spec: DecodeDynamicsSpec,
+    pub refractory_adapter_set: Option<Arc<Rank2AdapterSet>>,
+    pub error_branch_set: Option<Arc<Rank2AdapterSet>>,
+    pub clean_branch_set: Option<Arc<Rank2AdapterSet>>,
+}
+
+/// Live per-tick override applied inside `rank2_adapter::apply_active_rank2_current_layer`.
+#[derive(Debug, Clone)]
+pub struct ActiveDynamicsOverride {
+    /// Multiplier applied to the profile's base rank-2 steering bias/scale (e.g. LIF ramp).
+    pub base_scale_mult: f32,
+    /// Optional replacement/additional adapter set (e.g. Refractory or Dual-Branch active branch).
+    pub extra_adapters: Option<Arc<Rank2AdapterSet>>,
+    /// Whether `extra_adapters` replaces the profile's base rank-2 adapters (true for Refractory / DualBranch).
+    pub replace_base: bool,
+}
+
+/// Output of one decode-time dynamics tick (used by `decode_tick.rs` to adjust temperature).
+#[derive(Debug, Clone, Serialize)]
+pub struct DynamicsTickUpdate {
+    pub phase: String,
+    pub membrane_s: f32,
+    pub scale_mult: f32,
+    pub override_temp: Option<f32>,
+}
+
+struct SeqDynamicsState {
+    step_tokens: usize,
+    membrane_s: f32,
+    fired_last_tick: bool,
+    last_phase: String,
+    active_override: Option<ActiveDynamicsOverride>,
+}
+
+static SEQ_DYNAMICS: OnceLock<Mutex<HashMap<SequenceId, SeqDynamicsState>>> = OnceLock::new();
+
+fn table() -> &'static Mutex<HashMap<SequenceId, SeqDynamicsState>> {
+    SEQ_DYNAMICS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+thread_local! {
+    static CURRENT_DYNAMICS_OVERRIDE: RefCell<Option<ActiveDynamicsOverride>> = const { RefCell::new(None) };
+}
+
+pub fn set_current_dynamics_override(ov: Option<ActiveDynamicsOverride>) {
+    CURRENT_DYNAMICS_OVERRIDE.with(|slot| {
+        *slot.borrow_mut() = ov;
+    });
+}
+
+pub fn current_dynamics_override() -> Option<ActiveDynamicsOverride> {
+    CURRENT_DYNAMICS_OVERRIDE.with(|slot| slot.borrow().clone())
+}
+
+pub fn clear_sequence_dynamics(seq_id: SequenceId) {
+    table().lock().unwrap().remove(&seq_id);
+}
+
+/// Prepare thread-local dynamics override before running one decode step for `seq_id`.
+pub fn activate_for_sequence(seq_id: SequenceId, dynamics: Option<&ResolvedDecodeDynamics>) {
+    if dynamics.is_none() {
+        set_current_dynamics_override(None);
+        return;
+    }
+    let ov = table()
+        .lock()
+        .unwrap()
+        .get(&seq_id)
+        .and_then(|s| s.active_override.clone());
+    set_current_dynamics_override(ov);
+}
+
+/// Advance LIF / Dual-Branch state after one decoded token using the latest live monitor scores.
+pub fn step_after_decode(
+    seq_id: SequenceId,
+    dynamics: &ResolvedDecodeDynamics,
+    latest_monitors: Option<&[MonitorResult]>,
+) -> Option<DynamicsTickUpdate> {
+    let mut guard = table().lock().unwrap();
+    let init_s = dynamics.spec.lif.as_ref().map_or(0.0, |l| l.s_init);
+    let st = guard.entry(seq_id).or_insert_with(|| SeqDynamicsState {
+        step_tokens: 0,
+        membrane_s: init_s,
+        fired_last_tick: false,
+        last_phase: "INIT".to_string(),
+        active_override: None,
+    });
+    st.step_tokens += 1;
+
+    // 1. LIF State Machine (Track 05)
+    if let Some(ref lif) = dynamics.spec.lif {
+        let cadence = lif.update_every_tokens.max(1);
+        if st.step_tokens == 1 || st.step_tokens % cadence == 0 {
+            let drive = lif
+                .drive_monitor
+                .as_deref()
+                .and_then(|lbl| {
+                    latest_monitors
+                        .and_then(|ms| ms.iter().find(|m| m.name == lbl))
+                        .map(|m| m.score.clamp(0.0, 2.0))
+                })
+                .unwrap_or(1.0);
+
+            if st.fired_last_tick {
+                st.membrane_s = lif.refractory_reset;
+                st.fired_last_tick = false;
+            } else if st.membrane_s < 0.0 {
+                st.membrane_s = (st.membrane_s + lif.refractory_recovery).min(0.0);
+            } else if st.step_tokens > 1 {
+                st.membrane_s = lif.decay_lambda * st.membrane_s + lif.drive_alpha * drive;
+            }
+
+            let (phase, scale_mult, override_temp, ov) = if st.membrane_s < 0.0 {
+                (
+                    "REFRACTORY".to_string(),
+                    -1.0,
+                    lif.refractory_temp,
+                    ActiveDynamicsOverride {
+                        base_scale_mult: -1.0,
+                        extra_adapters: dynamics.refractory_adapter_set.clone(),
+                        replace_base: dynamics.refractory_adapter_set.is_some(),
+                    },
+                )
+            } else if st.membrane_s >= lif.fire_threshold {
+                st.fired_last_tick = true;
+                (
+                    "PEAK_FIRE".to_string(),
+                    1.35,
+                    lif.peak_temp,
+                    ActiveDynamicsOverride {
+                        base_scale_mult: 1.35,
+                        extra_adapters: None,
+                        replace_base: false,
+                    },
+                )
+            } else {
+                let frac = (st.membrane_s / lif.fire_threshold.max(1e-4)).clamp(0.15, 1.25);
+                (
+                    "BUILDUP".to_string(),
+                    frac,
+                    lif.buildup_temp,
+                    ActiveDynamicsOverride {
+                        base_scale_mult: frac,
+                        extra_adapters: None,
+                        replace_base: false,
+                    },
+                )
+            };
+
+            st.last_phase = phase.clone();
+            st.active_override = Some(ov);
+            return Some(DynamicsTickUpdate {
+                phase,
+                membrane_s: st.membrane_s,
+                scale_mult,
+                override_temp,
+            });
+        }
+    }
+
+    // 2. Dual-Branch Artificial dACC Controller (Track 02)
+    if let Some(ref db) = dynamics.spec.dual_branch {
+        let cadence = db.update_every_tokens.max(1);
+        if st.step_tokens == 1 || st.step_tokens % cadence == 0 {
+            let max_err = latest_monitors
+                .map(|ms| {
+                    ms.iter()
+                        .filter(|m| db.error_monitors.iter().any(|lbl| lbl == &m.name))
+                        .map(|m| m.score)
+                        .fold(0.0f32, f32::max)
+                })
+                .unwrap_or(0.0);
+
+            let is_err = max_err >= db.threshold;
+            let (phase, override_temp, ov) = if is_err {
+                (
+                    "BRANCH_A_ERROR_BRAKE".to_string(),
+                    db.error_temp,
+                    ActiveDynamicsOverride {
+                        base_scale_mult: 1.0,
+                        extra_adapters: dynamics.error_branch_set.clone(),
+                        replace_base: dynamics.error_branch_set.is_some(),
+                    },
+                )
+            } else {
+                (
+                    "BRANCH_B_CLEAN_FOCUS".to_string(),
+                    db.clean_temp,
+                    ActiveDynamicsOverride {
+                        base_scale_mult: 1.0,
+                        extra_adapters: dynamics.clean_branch_set.clone(),
+                        replace_base: dynamics.clean_branch_set.is_some(),
+                    },
+                )
+            };
+
+            st.last_phase = phase.clone();
+            st.active_override = Some(ov);
+            return Some(DynamicsTickUpdate {
+                phase,
+                membrane_s: max_err,
+                scale_mult: 1.0,
+                override_temp,
+            });
+        }
+    }
+
+    None
+}
