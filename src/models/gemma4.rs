@@ -4380,9 +4380,26 @@ impl Gemma4TextModel {
         let mut cur_l = l;
         let mut tail_trimmed = false;
 
-        for (i, layer) in self.layers.iter().enumerate() {
+        let active_schedule =
+            crate::special::active_layer_schedule(n_layers).filter(|s| caches.len() == s.len());
+        let is_looped = active_schedule.is_some();
+        let visits: Vec<usize> = match active_schedule {
+            Some(s) => s,
+            None => (0..n_layers).collect(),
+        };
+        let total_visits = visits.len();
+        let mut mhc_state = if is_looped {
+            crate::special::pseudo_mhc::PseudoMhcState::from_active(n_layers)
+        } else {
+            None
+        };
+
+        for (visit_idx, &i) in visits.iter().enumerate() {
+            let _layer_guard =
+                crate::special::rank2_adapter::enter_layer_visit(visit_idx, i, n_layers);
+            let layer = &self.layers[i];
             let mut shared_placeholder = SharedKvCachePlaceholder::default();
-            let cache: &mut dyn CacheInterface = match caches[i].as_interface_opt() {
+            let cache: &mut dyn CacheInterface = match caches[visit_idx].as_interface_opt() {
                 Some(cache) => cache,
                 None => &mut shared_placeholder,
             };
@@ -4498,6 +4515,9 @@ impl Gemma4TextModel {
                 )
             };
             h = next_h;
+            if let Some(ref mut mhc) = mhc_state {
+                h = mhc.after_visit(visit_idx, h);
+            }
             if let Some(start) = layer_build_start {
                 eprintln!(
                     "[LAYER_BUILD {:02}] type={} seq_len={} ms={:.3}",
@@ -4537,7 +4557,7 @@ impl Gemma4TextModel {
                 sink.push(mlxcel_core::copy(&h));
             }
 
-            pipeline_hint(&h, i, n_layers);
+            pipeline_hint(&h, visit_idx, total_visits);
         }
 
         // Final hidden capture (`return_hidden=True` without
@@ -6289,9 +6309,11 @@ impl Gemma4Wrapper {
             ));
         }
         let n_layers = self.model.text_model.layers.len();
-        if let Some(row) = rows.iter().position(|row| row.len() != n_layers) {
+        let active_schedule = crate::special::active_layer_schedule(n_layers);
+        let expected_visits = active_schedule.as_ref().map_or(n_layers, |s| s.len());
+        if let Some(row) = rows.iter().position(|row| row.len() != expected_visits) {
             return Err(format!(
-                "Gemma 4 forward: row {row} holds {} layers of state, the model has {n_layers}",
+                "Gemma 4 forward: row {row} holds {} layers of state, expected {expected_visits}",
                 rows[row].len()
             ));
         }
@@ -6300,6 +6322,7 @@ impl Gemma4Wrapper {
         // slots and page tables are then staged arrays, where the single-row
         // forward hands them over as host values.
         let graph_step_row = mlxcel_core::step_graph::structure_active()
+            && active_schedule.is_none()
             && shape[1] == 1
             && request.mask.is_none()
             && request.input_embeddings.is_none()
@@ -6317,7 +6340,7 @@ impl Gemma4Wrapper {
                 bidirectional_block_ids,
             ));
         }
-        if shape[1] != 1 || request.mask.is_some() {
+        if shape[1] != 1 || request.mask.is_some() || active_schedule.is_some() {
             if request.input_embeddings.is_some()
                 || request.last_pos.is_some()
                 || per_layer_inputs.is_some()
@@ -7515,6 +7538,27 @@ impl LanguageModel for Gemma4Wrapper {
             &self.model,
             &self.kv_cache_layer_modes,
         ))
+    }
+
+    fn make_layer_state_for_schedule(&self, layer_indices: &[usize]) -> Option<Vec<LayerState>> {
+        let config = &self.model.text_model.config;
+        let n_layers = self.model.text_model.layers.len();
+        let mut out = Vec::with_capacity(layer_indices.len());
+        for &phys_idx in layer_indices {
+            if phys_idx >= n_layers {
+                return None;
+            }
+            let kind = Self::layer_kind(config, phys_idx);
+            let mode = match &kind {
+                LayerStateKind::Sliding { window } => {
+                    self.kv_cache_layer_modes
+                        .rotating_mode_for_layer(phys_idx, *window)
+                }
+                _ => self.kv_cache_layer_modes.mode_for_layer(phys_idx),
+            };
+            out.push(LayerState::new(&kind, mode));
+        }
+        Some(out)
     }
 
     fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {

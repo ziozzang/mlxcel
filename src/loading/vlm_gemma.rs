@@ -569,6 +569,79 @@ fn sanitize_gemma4_audio_weights(weights: &mut mlxcel_core::weights::WeightMap) 
     }
 }
 
+/// Split official HuggingFace BF16/F16 Gemma-4 fused MoE expert weights
+/// (`…experts.gate_up_proj` and `…experts.down_proj`, as shipped in
+/// `google/medgemma-2-26B-A4B-it` and official `google/gemma-4-26B-A4B-it`)
+/// into the `…experts.switch_glu.{gate_proj,up_proj,down_proj}.weight` layout
+/// expected by `Gemma4Experts`.
+///
+/// No-op for already-converted `mlx-community` checkpoints.
+fn split_gemma4_hf_fused_experts(
+    weights: &mut mlxcel_core::weights::WeightMap,
+    moe_intermediate_size: usize,
+) {
+    use mlxcel_core::utils::slice_axis;
+
+    let gate_up_keys: Vec<String> = weights
+        .keys()
+        .filter(|k| k.ends_with(".experts.gate_up_proj"))
+        .cloned()
+        .collect();
+    let down_keys: Vec<String> = weights
+        .keys()
+        .filter(|k| k.ends_with(".experts.down_proj"))
+        .cloned()
+        .collect();
+
+    if gate_up_keys.is_empty() && down_keys.is_empty() {
+        return;
+    }
+
+    eprintln!(
+        "Splitting {} HF fused Gemma4 MoE gate_up_proj + {} down_proj expert tensors into switch_glu...",
+        gate_up_keys.len(),
+        down_keys.len()
+    );
+
+    let doubled = (moe_intermediate_size * 2) as i32;
+    let ffn = moe_intermediate_size as i32;
+
+    for key in gate_up_keys {
+        if let Some(arr) = weights.remove(&key) {
+            let prefix = key.strip_suffix("gate_up_proj").unwrap();
+            let shape = mlxcel_core::array_shape(&arr);
+            // SwitchLinear::Regular expects [E, out_features, in_features].
+            // Official HF Gemma-4 / MedGemma-2 stores [E, 2*ffn, hidden]; if a
+            // checkpoint stores [E, hidden, 2*ffn], transpose last two axes first.
+            let oriented = if shape.len() == 3 && shape[1] != doubled && shape[2] == doubled {
+                mlxcel_core::transpose_axes(&arr, &[0, 2, 1])
+            } else {
+                arr
+            };
+            let oshape = mlxcel_core::array_shape(&oriented);
+            let half = oshape[1] / 2;
+            let gate = slice_axis(&oriented, 1, 0, half);
+            let up = slice_axis(&oriented, 1, half, oshape[1]);
+            weights.insert(format!("{prefix}switch_glu.gate_proj.weight"), gate);
+            weights.insert(format!("{prefix}switch_glu.up_proj.weight"), up);
+        }
+    }
+
+    for key in down_keys {
+        if let Some(arr) = weights.remove(&key) {
+            let prefix = key.strip_suffix("down_proj").unwrap();
+            let shape = mlxcel_core::array_shape(&arr);
+            // SwitchLinear::Regular expects [E, hidden, ffn]; transpose only if [E, ffn, hidden].
+            let oriented = if shape.len() == 3 && shape[2] != ffn && shape[1] == ffn {
+                mlxcel_core::transpose_axes(&arr, &[0, 2, 1])
+            } else {
+                arr
+            };
+            weights.insert(format!("{prefix}switch_glu.down_proj.weight"), oriented);
+        }
+    }
+}
+
 /// Load a Gemma4 VLM model.
 pub(crate) fn load_gemma4_vlm(model_path: &Path) -> Result<LoadedModel> {
     let (config_str, full_config) = read_sanitized_vlm_config(model_path)?;
@@ -586,6 +659,11 @@ pub(crate) fn load_gemma4_vlm(model_path: &Path) -> Result<LoadedModel> {
     // `weight_scale_2` sidecars, so both stages inside skip immediately.
     models::sanitize_gemma4_nvfp4_weights(&mut weights, Some(&full_config))
         .map_err(|e| anyhow::anyhow!("Failed to load Gemma4 VLM weights: {}", e))?;
+    // Official Google HF BF16 checkpoints (e.g. MedGemma-2-26B-A4B-it) store
+    // MoE experts as fused `experts.gate_up_proj` + `experts.down_proj`.
+    if let Some(moe_dim) = args.text_args().moe_intermediate_size {
+        split_gemma4_hf_fused_experts(&mut weights, moe_dim);
+    }
     // Drop k_proj/v_proj/k_norm weight entries for KV-shared layers before
     // building the model.  The weight loader already materialized them via
     // eval_all, but releasing the entries here prevents the model constructor

@@ -665,6 +665,13 @@ impl LanguageModel for Gemma4VLModel {
         LanguageModel::make_layer_state(&self.text_model)
     }
 
+    fn make_layer_state_for_schedule(
+        &self,
+        layer_indices: &[usize],
+    ) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        LanguageModel::make_layer_state_for_schedule(&self.text_model, layer_indices)
+    }
+
     fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {
         LanguageModel::layer_state_snapshot_spec(&self.text_model)
     }
