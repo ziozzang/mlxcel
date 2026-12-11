@@ -8,11 +8,12 @@
 //! `Corrigibility Clamp`, and `Clean Focus Commit`) into one composable
 //! `Signal -> Predicate -> Action` graph evaluated inside the Rust decode loop.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::monitor::MonitorResult;
+use super::monitor::{LiveMonitorTrack, MonitorResult};
 use super::rank2_adapter::Rank2AdapterSet;
 use super::registry::Rank2Binding;
 
@@ -24,7 +25,13 @@ fn default_eval_every() -> usize {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SignalKind {
     Monitor { name: String },
+    MonitorInst { name: String },
+    MonitorEma { name: String },
+    MonitorEmaDelta { name: String },
     StepTokens,
+    InThinkTokens,
+    PastThinkClose,
+    PhaseStreakTicks,
     LifMembrane,
 }
 
@@ -47,20 +54,47 @@ pub struct ControlPredicate {
     pub high: Option<f32>,
 }
 
+pub struct ControlEvalCtx<'a> {
+    pub step_tokens: usize,
+    pub in_think_tokens: usize,
+    pub past_think_close: bool,
+    pub current_phase: &'a str,
+    pub phase_streak_ticks: usize,
+    pub rule_cooldowns: &'a HashMap<String, usize>,
+    pub membrane_s: f32,
+    pub monitors: Option<&'a [MonitorResult]>,
+    pub live_monitors: Option<&'a HashMap<String, LiveMonitorTrack>>,
+}
+
 impl ControlPredicate {
     #[inline]
-    pub fn matches(
-        &self,
-        step_tokens: usize,
-        membrane_s: f32,
-        monitors: Option<&[MonitorResult]>,
-    ) -> bool {
+    pub fn matches(&self, ctx: &ControlEvalCtx<'_>, candidate_rule_name: &str) -> bool {
         let Some(x) = (match &self.signal {
-            SignalKind::Monitor { name } => monitors
+            SignalKind::Monitor { name } => ctx
+                .monitors
                 .and_then(|ms| ms.iter().find(|m| m.name == *name))
                 .map(|m| m.score),
-            SignalKind::StepTokens => Some(step_tokens as f32),
-            SignalKind::LifMembrane => Some(membrane_s),
+            SignalKind::MonitorInst { name } => ctx
+                .live_monitors
+                .and_then(|lm| lm.get(name))
+                .map(|t| t.inst_score),
+            SignalKind::MonitorEma { name } => ctx
+                .live_monitors
+                .and_then(|lm| lm.get(name))
+                .map(|t| t.ema_score),
+            SignalKind::MonitorEmaDelta { name } => ctx
+                .live_monitors
+                .and_then(|lm| lm.get(name))
+                .map(|t| t.ema_delta),
+            SignalKind::StepTokens => Some(ctx.step_tokens as f32),
+            SignalKind::InThinkTokens => Some(ctx.in_think_tokens as f32),
+            SignalKind::PastThinkClose => Some(if ctx.past_think_close { 1.0 } else { 0.0 }),
+            SignalKind::PhaseStreakTicks => Some(if ctx.current_phase == candidate_rule_name {
+                ctx.phase_streak_ticks as f32
+            } else {
+                0.0
+            }),
+            SignalKind::LifMembrane => Some(ctx.membrane_s),
         }) else {
             return false;
         };
@@ -95,6 +129,15 @@ pub struct ControlRuleSpec {
     /// Optional decoding temperature override when this rule fires.
     #[serde(default)]
     pub override_temp: Option<f32>,
+    /// Optional cap on consecutive `ControlGraph` ticks this rule may stay active (pulse width).
+    #[serde(default)]
+    pub max_active_ticks: Option<usize>,
+    /// Optional refractory cooldown (in `ControlGraph` ticks) after this rule exits.
+    #[serde(default)]
+    pub cooldown_ticks: usize,
+    /// When `true`, signals `ThinkingState` (`#1444`) to close `</think>` on the next token.
+    #[serde(default)]
+    pub force_close_thinking: bool,
 }
 
 /// Top-level declarative Control Graph attached to `DecodeDynamicsSpec.control_graph`.
@@ -120,17 +163,20 @@ pub struct ResolvedControlGraph {
 }
 
 impl ResolvedControlGraph {
-    pub fn evaluate(
-        &self,
-        step_tokens: usize,
-        membrane_s: f32,
-        monitors: Option<&[MonitorResult]>,
-    ) -> Option<&ResolvedControlRule> {
+    pub fn evaluate(&self, ctx: &ControlEvalCtx<'_>) -> Option<&ResolvedControlRule> {
         self.rules.iter().find(|r| {
-            r.spec
-                .conditions
-                .iter()
-                .all(|c| c.matches(step_tokens, membrane_s, monitors))
+            let nm = r.spec.name.as_str();
+            if ctx.rule_cooldowns.get(nm).copied().unwrap_or(0) > 0 {
+                return false;
+            }
+            if ctx.current_phase == nm
+                && r.spec
+                    .max_active_ticks
+                    .is_some_and(|cap| ctx.phase_streak_ticks >= cap)
+            {
+                return false;
+            }
+            r.spec.conditions.iter().all(|c| c.matches(ctx, nm))
         })
     }
 }

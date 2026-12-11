@@ -370,6 +370,9 @@ pub fn execute_compile_profile(
             replace_base: true,
             base_scale_mult: Some(1.0),
             override_temp: Some(0.15),
+            max_active_ticks: None,
+            cooldown_ticks: 0,
+            force_close_thinking: false,
         });
     }
 
@@ -394,6 +397,9 @@ pub fn execute_compile_profile(
             replace_base: true,
             base_scale_mult: Some(1.0),
             override_temp: Some(0.10),
+            max_active_ticks: None,
+            cooldown_ticks: 0,
+            force_close_thinking: false,
         });
     }
 
@@ -420,6 +426,9 @@ pub fn execute_compile_profile(
             replace_base: false,
             base_scale_mult: Some(1.0),
             override_temp: None,
+            max_active_ticks: None,
+            cooldown_ticks: 0,
+            force_close_thinking: false,
         });
     }
 

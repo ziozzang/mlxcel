@@ -332,7 +332,13 @@ impl BatchScheduler {
             .as_deref()
             .and_then(|p| p.decode_dynamics.clone());
         if has_monitors {
-            crate::special::monitor::reset_decode_trace();
+            let sample_now = seq_ids.first().is_none_or(|&s_id| {
+                crate::special::dynamics::should_sample_decode_monitors(
+                    s_id,
+                    decode_dynamics.as_deref(),
+                )
+            });
+            crate::special::monitor::reset_decode_trace_sampled(sample_now);
         }
         if let Some(&first_seq) = seq_ids.first() {
             crate::special::dynamics::activate_for_sequence(first_seq, decode_dynamics.as_deref());
@@ -375,17 +381,39 @@ impl BatchScheduler {
         if let Some(ref dyn_ctrl) = decode_dynamics
             && let Some(&first_seq) = seq_ids.first()
         {
+            let (in_think_tokens, past_think_close) = self
+                .active_batch
+                .get(first_seq)
+                .map(|seq| {
+                    let in_cnt = seq.thinking.in_block_count as usize;
+                    let closed = seq.thinking.token_ids.is_some()
+                        && seq.thinking.phase
+                            == crate::server::thinking_budget::ThinkingPhase::Closed;
+                    (in_cnt, closed)
+                })
+                .unwrap_or((0, false));
             let latest = crate::special::monitor::peek_sequence_report(first_seq);
+            let live_mons = crate::special::monitor::peek_live_monitors(first_seq);
             if let Some(upd) = crate::special::dynamics::step_after_decode(
                 first_seq,
                 dyn_ctrl,
                 latest.as_deref(),
+                live_mons.as_ref(),
+                in_think_tokens,
+                past_think_close,
             ) {
-                if let Some(new_t) = upd.override_temp
+                if (upd.override_temp.is_some() || upd.force_close_thinking)
                     && let Some(mut rows) = self.active_batch.get_rows_mut(&[first_seq])
                     && let Some(seq) = rows.first_mut()
                 {
-                    seq.sampling.temperature = new_t;
+                    if let Some(new_t) = upd.override_temp {
+                        seq.sampling.temperature = new_t;
+                    }
+                    if upd.force_close_thinking
+                        && let Some(ref flag) = seq.thinking.force_end
+                    {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
                 }
                 tracing::debug!(
                     seq_id = %first_seq,

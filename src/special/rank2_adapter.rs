@@ -384,6 +384,7 @@ struct LayerVisitContext {
 
 thread_local! {
     static DEVICE_CACHE: RefCell<Option<ThreadRank2Cache>> = const { RefCell::new(None) };
+    static EXTRA_DEVICE_CACHE: RefCell<HashMap<(usize, i32), HashMap<(usize, BranchSite), Vec<CachedDeviceTerm>>>> = RefCell::new(HashMap::new());
     static CURRENT_LAYER_VISIT: std::cell::Cell<Option<LayerVisitContext>> = const { std::cell::Cell::new(None) };
 }
 
@@ -618,35 +619,85 @@ fn apply_active_rank2_visit(
         branch
     };
 
-    // Apply optional dynamic branch/refractory replacement adapter set (LIF / DualBranch).
+    // Apply optional dynamic branch/refractory replacement adapter set (LIF / DualBranch / ControlGraph).
+    // Device-cached per `(Arc::as_ptr(extra), dtype)` to eliminate per-token host-to-GPU copies.
     let branch = if let Some(extra) = dyn_ov.as_ref().and_then(|o| o.extra_adapters.as_ref()) {
         let lookup_idx = if physical_layers > 0 && extra.max_layer_idx < physical_layers {
             phys_idx
         } else {
             visit_idx
         };
-        if let Some(host_terms) = extra.by_site.get(&(lookup_idx, site)) {
+        let site_key = (lookup_idx, site);
+        if extra.by_site.contains_key(&site_key) {
             let dtype = mlxcel_core::array_dtype(&branch);
-            let mut out = branch;
-            for t in host_terms {
-                if t.rank > 0 && t.signed_scale != 0.0 {
-                    let l_f32 = mlxcel_core::from_slice_f32(&t.left, &[t.hidden as i32, t.rank as i32]);
-                    let r_f32 = mlxcel_core::from_slice_f32(&t.right_t, &[t.rank as i32, t.hidden as i32]);
-                    let left = mlxcel_core::astype(&l_f32, dtype);
-                    let right_t = mlxcel_core::astype(&r_f32, dtype);
-                    let proj = mlxcel_core::matmul(&out, &left);
-                    let back = mlxcel_core::matmul(&proj, &right_t);
-                    let scale_arr = mlxcel_core::full_f32(&[1], t.signed_scale, dtype);
-                    let delta = mlxcel_core::multiply(&back, &scale_arr);
-                    out = mlxcel_core::add(&out, &delta);
+            let cache_key = (Arc::as_ptr(extra) as usize, dtype);
+            EXTRA_DEVICE_CACHE.with(|cell| {
+                let mut map = cell.borrow_mut();
+                if !map.contains_key(&cache_key) {
+                    if map.len() >= 32 {
+                        map.clear();
+                    }
+                    let mut by_site = HashMap::with_capacity(extra.by_site.len());
+                    for (&k, host_terms) in &extra.by_site {
+                        let dev_terms = host_terms
+                            .iter()
+                            .map(|t| {
+                                let (left, right_t) = if t.rank > 0 && t.signed_scale != 0.0 {
+                                    let l_f32 = mlxcel_core::from_slice_f32(
+                                        &t.left,
+                                        &[t.hidden as i32, t.rank as i32],
+                                    );
+                                    let r_f32 = mlxcel_core::from_slice_f32(
+                                        &t.right_t,
+                                        &[t.rank as i32, t.hidden as i32],
+                                    );
+                                    let left = mlxcel_core::astype(&l_f32, dtype);
+                                    let right_t = mlxcel_core::astype(&r_f32, dtype);
+                                    mlxcel_core::eval(&left);
+                                    mlxcel_core::eval(&right_t);
+                                    (Some(left), Some(right_t))
+                                } else {
+                                    (None, None)
+                                };
+                                let steering_bias = t.steering_bias.as_ref().map(|bv| {
+                                    let b_f32 =
+                                        mlxcel_core::from_slice_f32(bv, &[1, 1, bv.len() as i32]);
+                                    let b_cast = mlxcel_core::astype(&b_f32, dtype);
+                                    mlxcel_core::eval(&b_cast);
+                                    b_cast
+                                });
+                                CachedDeviceTerm {
+                                    left,
+                                    right_t,
+                                    signed_scale: t.signed_scale,
+                                    steering_bias,
+                                }
+                            })
+                            .collect();
+                        by_site.insert(k, dev_terms);
+                    }
+                    map.insert(cache_key, by_site);
                 }
-                if let Some(ref bv) = t.steering_bias {
-                    let b_f32 = mlxcel_core::from_slice_f32(bv, &[1, 1, bv.len() as i32]);
-                    let b_cast = mlxcel_core::astype(&b_f32, dtype);
-                    out = mlxcel_core::add(&out, &b_cast);
+                let Some(terms) = map.get(&cache_key).and_then(|bs| bs.get(&site_key)) else {
+                    return branch;
+                };
+                let mut out = branch;
+                for term in terms {
+                    if let (Some(left), Some(right_t)) = (term.left.as_ref(), term.right_t.as_ref())
+                        && term.signed_scale != 0.0
+                    {
+                        let proj = mlxcel_core::matmul(&out, left);
+                        let back = mlxcel_core::matmul(&proj, right_t);
+                        let scale_arr = mlxcel_core::full_f32(&[1], term.signed_scale, dtype);
+                        let delta = mlxcel_core::multiply(&back, &scale_arr);
+                        out = mlxcel_core::add(&out, &delta);
+                    }
+                    if let Some(bias) = term.steering_bias.as_ref() {
+                        out = mlxcel_core::add(&out, bias);
+                    }
                 }
-            }
-            out
+                out
+            })
         } else {
             branch
         }

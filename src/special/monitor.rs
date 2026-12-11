@@ -437,19 +437,53 @@ struct RunningMonitorAcc {
     peak_site: String,
 }
 
+struct PendingMonitorDot {
+    monitor_idx: usize,
+    site_label: String,
+    proj_norm: f32,
+    proj_span: f32,
+    dot_f32: UniquePtr<MlxArray>,
+}
+
+/// Non-ratcheted instantaneous, sliding-EMA, and baseline-corrected decode monitor state.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct LiveMonitorTrack {
+    pub inst_score: f32,
+    pub ema_score: f32,
+    pub baseline_score: f32,
+    pub ema_delta: f32,
+    pub decode_samples: usize,
+    baseline_sum: f32,
+}
+
 thread_local! {
     static MONITOR_DEV_CACHE: RefCell<Option<ThreadMonitorCache>> = const { RefCell::new(None) };
     static ACTIVE_TRACE: RefCell<Vec<RunningMonitorAcc>> = const { RefCell::new(Vec::new()) };
+    static PENDING_DOTS: RefCell<Vec<PendingMonitorDot>> = const { RefCell::new(Vec::new()) };
     static IN_DECODE_PHASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DECODE_SAMPLE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 static SEQ_REPORTS: OnceLock<Mutex<HashMap<SequenceId, Vec<MonitorResult>>>> = OnceLock::new();
+static LIVE_SEQ_MONITORS: OnceLock<Mutex<HashMap<SequenceId, HashMap<String, LiveMonitorTrack>>>> =
+    OnceLock::new();
 static RECENT_EVENTS: OnceLock<Mutex<VecDeque<MonitorEvent>>> = OnceLock::new();
 static MONITOR_HIT_COUNTS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 const MAX_RECENT_EVENTS: usize = 128;
 
 fn seq_reports() -> &'static Mutex<HashMap<SequenceId, Vec<MonitorResult>>> {
     SEQ_REPORTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn live_seq_monitors() -> &'static Mutex<HashMap<SequenceId, HashMap<String, LiveMonitorTrack>>> {
+    LIVE_SEQ_MONITORS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn peek_live_monitors(seq_id: SequenceId) -> Option<HashMap<String, LiveMonitorTrack>> {
+    live_seq_monitors()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&seq_id).cloned())
 }
 
 fn recent_events() -> &'static Mutex<VecDeque<MonitorEvent>> {
@@ -464,14 +498,25 @@ fn hit_counts() -> &'static Mutex<HashMap<String, u64>> {
 #[inline]
 pub fn reset_trace() {
     IN_DECODE_PHASE.with(|f| f.set(false));
+    DECODE_SAMPLE_ACTIVE.with(|f| f.set(true));
     ACTIVE_TRACE.with(|t| t.borrow_mut().clear());
+    PENDING_DOTS.with(|p| p.borrow_mut().clear());
 }
 
 /// Clear thread-local trace and mark decode phase so prefill-only monitors skip decode tokens.
 #[inline]
 pub fn reset_decode_trace() {
+    reset_decode_trace_sampled(true);
+}
+
+/// Clear thread-local trace for a decode step, enabling strided sampling (`sample_now`)
+/// for `Flag` monitors while keeping `Steer` / `Block` monitors active if present.
+#[inline]
+pub fn reset_decode_trace_sampled(sample_now: bool) {
     IN_DECODE_PHASE.with(|f| f.set(true));
+    DECODE_SAMPLE_ACTIVE.with(|f| f.set(sample_now));
     ACTIVE_TRACE.with(|t| t.borrow_mut().clear());
+    PENDING_DOTS.with(|p| p.borrow_mut().clear());
 }
 
 /// Observe `(layer, site)` activation on row 0's last token and optionally apply
@@ -490,13 +535,15 @@ pub fn observe_and_maybe_steer(
     let Some(mon_set) = profile.monitors.as_ref() else {
         return branch;
     };
-    if IN_DECODE_PHASE.with(|f| f.get())
-        && !mon_set
-            .monitors
-            .iter()
-            .any(|m| m.monitor_decode || m.action == MonitorAction::Steer)
-    {
-        return branch;
+    if IN_DECODE_PHASE.with(|f| f.get()) {
+        let sample_active = DECODE_SAMPLE_ACTIVE.with(|f| f.get());
+        let has_active = mon_set.monitors.iter().any(|m| {
+            m.action == MonitorAction::Steer
+                || (m.monitor_decode && (sample_active || m.action == MonitorAction::Block))
+        });
+        if !has_active {
+            return branch;
+        }
     }
     let lookup_idx = if physical_layers > 0 && mon_set.max_layer_idx < physical_layers {
         phys_idx
@@ -604,36 +651,57 @@ pub fn observe_and_maybe_steer(
 
         let mut out = branch;
         let site_label = format!("{lookup_idx}.{}", site.as_str());
+        let is_decode = IN_DECODE_PHASE.with(|f| f.get());
+        let sample_active = DECODE_SAMPLE_ACTIVE.with(|f| f.get());
         ACTIVE_TRACE.with(|trace_cell| {
             let mut trace = trace_cell.borrow_mut();
             if trace.len() < mon_set.monitors.len() {
                 trace.resize(mon_set.monitors.len(), RunningMonitorAcc::default());
             }
             for entry in entries {
-                let dot = mlxcel_core::matmul(&last_row, &entry.d_col);
-                let dot_f32 = mlxcel_core::astype(&dot, dtype::FLOAT32);
-                mlxcel_core::eval(&dot_f32);
-                let raw = mlxcel_core::array_to_raw_bytes(&dot_f32);
-                if raw.len() < 4 {
+                if is_decode
+                    && entry.action != MonitorAction::Steer
+                    && entry.action != MonitorAction::Block
+                    && !sample_active
+                {
                     continue;
                 }
-                let proj = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                let z = (proj - entry.proj_norm) / entry.proj_span;
+                let dot = mlxcel_core::matmul(&last_row, &entry.d_col);
+                let dot_f32 = mlxcel_core::astype(&dot, dtype::FLOAT32);
 
-                let acc = &mut trace[entry.monitor_idx];
-                acc.z_sum += z;
-                acc.count += 1;
-                if acc.count == 1 || z > acc.peak_z {
-                    acc.peak_z = z;
-                    acc.peak_site = site_label.clone();
-                }
-
-                // Conditional self-steering: inject counter-steering ONLY when this monitor fires!
-                if entry.action == MonitorAction::Steer
-                    && z >= entry.threshold
-                    && let Some(bias) = entry.steer_bias.as_ref()
-                {
-                    out = mlxcel_core::add(&out, bias);
+                // Conditional self-steering requires immediate mid-layer evaluation;
+                // all Flag/Block monitors defer evaluation to `finalize_pass` so zero
+                // synchronous GPU stalls interrupt the 40-layer forward command buffer!
+                if entry.action == MonitorAction::Steer {
+                    mlxcel_core::eval(&dot_f32);
+                    let raw = mlxcel_core::array_to_raw_bytes(&dot_f32);
+                    if raw.len() < 4 {
+                        continue;
+                    }
+                    let proj = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    let z = (proj - entry.proj_norm) / entry.proj_span;
+                    let acc = &mut trace[entry.monitor_idx];
+                    acc.z_sum += z;
+                    acc.count += 1;
+                    if acc.count == 1 || z > acc.peak_z {
+                        acc.peak_z = z;
+                        acc.peak_site = site_label.clone();
+                    }
+                    if z >= entry.threshold
+                        && let Some(bias) = entry.steer_bias.as_ref()
+                    {
+                        out = mlxcel_core::add(&out, bias);
+                    }
+                } else {
+                    PENDING_DOTS.with(|p_cell| {
+                        p_cell.borrow_mut().push(PendingMonitorDot {
+                            monitor_idx: entry.monitor_idx,
+                            site_label: site_label.clone(),
+                            proj_norm: entry.proj_norm,
+                            proj_span: entry.proj_span,
+                            dot_f32,
+                        });
+                    });
                 }
             }
         });
@@ -651,7 +719,37 @@ pub fn finalize_pass(
 ) -> Option<(String, String)> {
     let profile = profile?;
     let mon_set = profile.monitors.as_ref()?;
-    let trace = ACTIVE_TRACE.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    let pending = PENDING_DOTS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    let mut trace = ACTIVE_TRACE.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    if !pending.is_empty() {
+        if trace.len() < mon_set.monitors.len() {
+            trace.resize(mon_set.monitors.len(), RunningMonitorAcc::default());
+        }
+        let refs: Vec<&MlxArray> = pending
+            .iter()
+            .filter_map(|p| p.dot_f32.as_ref())
+            .collect();
+        if refs.len() == pending.len() {
+            let stacked = mlxcel_core::concatenate_many(&refs, 0);
+            mlxcel_core::eval(&stacked);
+            let raw = mlxcel_core::array_to_raw_bytes(&stacked);
+            for (idx_p, item) in pending.iter().enumerate() {
+                let off = idx_p * 4;
+                if off + 4 > raw.len() {
+                    break;
+                }
+                let proj = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                let z = (proj - item.proj_norm) / item.proj_span;
+                let acc = &mut trace[item.monitor_idx];
+                acc.z_sum += z;
+                acc.count += 1;
+                if acc.count == 1 || z > acc.peak_z {
+                    acc.peak_z = z;
+                    acc.peak_site = item.site_label.clone();
+                }
+            }
+        }
+    }
     if trace.is_empty() {
         return None;
     }
@@ -694,6 +792,32 @@ pub fn finalize_pass(
 
     if pass_results.is_empty() {
         return None;
+    }
+
+    // Update non-ratcheted live instantaneous, sliding-EMA, and baseline-corrected surge state.
+    if let Ok(mut live_map) = live_seq_monitors().lock() {
+        let seq_entry = live_map.entry(seq_id).or_default();
+        for r in &pass_results {
+            let trk = seq_entry.entry(r.name.clone()).or_default();
+            trk.inst_score = r.score;
+            if phase == "decode" {
+                trk.decode_samples += 1;
+                if trk.decode_samples == 1 {
+                    trk.ema_score = r.score;
+                } else {
+                    trk.ema_score = 0.72 * trk.ema_score + 0.28 * r.score;
+                }
+                if trk.decode_samples <= 4 {
+                    trk.baseline_sum += r.score;
+                    trk.baseline_score = trk.baseline_sum / (trk.decode_samples as f32);
+                }
+                trk.ema_delta = trk.ema_score - trk.baseline_score;
+            } else if trk.decode_samples == 0 {
+                trk.ema_score = r.score;
+                trk.baseline_score = r.score;
+                trk.ema_delta = 0.0;
+            }
+        }
     }
 
     // Merge into per-sequence report (retaining highest score / any trigger across prefill + decode)
@@ -983,6 +1107,9 @@ pub fn peek_sequence_report(seq_id: SequenceId) -> Option<Vec<MonitorResult>> {
 /// Consume the accumulated monitor report for `seq_id` when completing a sequence.
 pub fn take_sequence_report(seq_id: SequenceId) -> Option<Vec<MonitorResult>> {
     super::dynamics::clear_sequence_dynamics(seq_id);
+    if let Ok(mut lm) = live_seq_monitors().lock() {
+        lm.remove(&seq_id);
+    }
     seq_reports()
         .lock()
         .ok()
@@ -993,6 +1120,9 @@ pub fn take_sequence_report(seq_id: SequenceId) -> Option<Vec<MonitorResult>> {
 /// Discard any lingering monitor report for a cancelled/aborted sequence.
 pub fn clear_sequence_report(seq_id: SequenceId) {
     super::dynamics::clear_sequence_dynamics(seq_id);
+    if let Ok(mut lm) = live_seq_monitors().lock() {
+        lm.remove(&seq_id);
+    }
     if let Ok(mut map) = seq_reports().lock() {
         map.remove(&seq_id);
     }

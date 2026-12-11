@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use mlxcel_core::cache::SequenceId;
 use serde::{Deserialize, Serialize};
 
-use super::control_graph::{ControlGraphSpec, ResolvedControlGraph};
-use super::monitor::MonitorResult;
+use super::control_graph::{ControlEvalCtx, ControlGraphSpec, ResolvedControlGraph};
+use super::monitor::{LiveMonitorTrack, MonitorResult};
 use super::rank2_adapter::Rank2AdapterSet;
 use super::registry::Rank2Binding;
 
@@ -155,6 +155,7 @@ pub struct DynamicsTickUpdate {
     pub membrane_s: f32,
     pub scale_mult: f32,
     pub override_temp: Option<f32>,
+    pub force_close_thinking: bool,
 }
 
 /// One per-token decode dynamics trace snapshot stored in the zero-copy ring buffer.
@@ -173,6 +174,9 @@ struct SeqDynamicsState {
     membrane_s: f32,
     fired_last_tick: bool,
     last_phase: String,
+    phase_streak_ticks: usize,
+    rule_cooldowns: HashMap<String, usize>,
+    forced_close_sent: bool,
     active_override: Option<ActiveDynamicsOverride>,
     trace: Vec<DynamicsTracePoint>,
 }
@@ -237,11 +241,50 @@ pub fn activate_for_sequence(seq_id: SequenceId, dynamics: Option<&ResolvedDecod
     set_current_dynamics_override(ov);
 }
 
-/// Advance LIF / Dual-Branch state after one decoded token using the latest live monitor scores.
+/// Determine whether `Flag` decode monitors need GPU sampling on the upcoming decode step.
+/// Samples every token for the first 4 tokens (to lock in `baseline_score` immediately),
+/// then every `(cadence / 4).clamp(1, 4)` tokens (cutting decode monitor overhead by up to 75%).
+pub fn should_sample_decode_monitors(
+    seq_id: SequenceId,
+    dynamics: Option<&ResolvedDecodeDynamics>,
+) -> bool {
+    let Some(dyn_ctrl) = dynamics else {
+        return true;
+    };
+    let cadence = dyn_ctrl
+        .control_graph
+        .as_ref()
+        .map(|cg| cg.update_every_tokens)
+        .or_else(|| dyn_ctrl.spec.lif.as_ref().map(|l| l.update_every_tokens))
+        .or_else(|| {
+            dyn_ctrl
+                .spec
+                .dual_branch
+                .as_ref()
+                .map(|d| d.update_every_tokens)
+        })
+        .unwrap_or(1)
+        .max(1);
+    let stride = (cadence / 4).clamp(1, 4);
+    if stride <= 1 {
+        return true;
+    }
+    let next_step = table()
+        .lock()
+        .unwrap()
+        .get(&seq_id)
+        .map_or(1, |s| s.step_tokens + 1);
+    next_step <= 4 || next_step % stride == 0 || next_step % cadence == 0
+}
+
+/// Advance LIF / Dual-Branch / ControlGraph state after one decoded token using live monitor scores.
 pub fn step_after_decode(
     seq_id: SequenceId,
     dynamics: &ResolvedDecodeDynamics,
     latest_monitors: Option<&[MonitorResult]>,
+    live_monitors: Option<&HashMap<String, LiveMonitorTrack>>,
+    in_think_tokens: usize,
+    past_think_close: bool,
 ) -> Option<DynamicsTickUpdate> {
     let mut guard = table().lock().unwrap();
     let init_s = dynamics.spec.lif.as_ref().map_or(0.0, |l| l.s_init);
@@ -250,15 +293,27 @@ pub fn step_after_decode(
         membrane_s: init_s,
         fired_last_tick: false,
         last_phase: "INIT".to_string(),
+        phase_streak_ticks: 0,
+        rule_cooldowns: HashMap::new(),
+        forced_close_sent: false,
         active_override: None,
         trace: Vec::with_capacity(256),
     });
     st.step_tokens += 1;
 
     let mon_map = || -> BTreeMap<String, f32> {
-        latest_monitors
-            .map(|ms| ms.iter().map(|m| (m.name.clone(), m.score)).collect())
-            .unwrap_or_default()
+        let mut m: BTreeMap<String, f32> = latest_monitors
+            .map(|ms| ms.iter().map(|r| (r.name.clone(), r.score)).collect())
+            .unwrap_or_default();
+        if let Some(lm) = live_monitors {
+            for (k, trk) in lm {
+                m.insert(format!("{k}.inst"), (trk.inst_score * 10000.0).round() / 10000.0);
+                m.insert(format!("{k}.ema"), (trk.ema_score * 10000.0).round() / 10000.0);
+                m.insert(format!("{k}.delta"), (trk.ema_delta * 10000.0).round() / 10000.0);
+            }
+        }
+        m.insert("past_think_close".to_string(), if past_think_close { 1.0 } else { 0.0 });
+        m
     };
 
     let push_trace = |st: &mut SeqDynamicsState,
@@ -280,18 +335,59 @@ pub fn step_after_decode(
         }
     };
 
-    // 0. Unified Declarative ControlGraph IR (highest generality: connects all 11 tracks!)
+    // 0. Unified Declarative ControlGraph IR (highest generality: connects all 12 tracks!)
     if let Some(ref cg) = dynamics.control_graph {
         let cadence = cg.update_every_tokens.max(1);
-        if st.step_tokens == 1 || st.step_tokens % cadence == 0 {
-            if let Some(rule) = cg.evaluate(st.step_tokens, st.membrane_s, latest_monitors) {
+        // Evaluate immediately when `</think>` closes (even mid-cadence!) so post-think rules engage at 0-token lag!
+        let just_closed_think = past_think_close
+            && st
+                .trace
+                .last()
+                .and_then(|pt| pt.monitors.get("past_think_close"))
+                .copied()
+                .unwrap_or(0.0)
+                < 0.5;
+        if st.step_tokens == 1 || st.step_tokens % cadence == 0 || just_closed_think {
+            for cd in st.rule_cooldowns.values_mut() {
+                if *cd > 0 {
+                    *cd -= 1;
+                }
+            }
+            let ctx = ControlEvalCtx {
+                step_tokens: st.step_tokens,
+                in_think_tokens,
+                past_think_close,
+                current_phase: st.last_phase.as_str(),
+                phase_streak_ticks: st.phase_streak_ticks,
+                rule_cooldowns: &st.rule_cooldowns,
+                membrane_s: st.membrane_s,
+                monitors: latest_monitors,
+                live_monitors,
+            };
+            if let Some(rule) = cg.evaluate(&ctx) {
                 let mult = rule.spec.base_scale_mult.unwrap_or(1.0);
                 let phase = rule.spec.name.clone();
+                if st.last_phase != phase {
+                    if let Some(prev_r) = cg.rules.iter().find(|r| r.spec.name == st.last_phase)
+                        && prev_r.spec.cooldown_ticks > 0
+                    {
+                        st.rule_cooldowns
+                            .insert(st.last_phase.clone(), prev_r.spec.cooldown_ticks);
+                    }
+                    st.phase_streak_ticks = 1;
+                } else {
+                    st.phase_streak_ticks += 1;
+                }
                 let ov = ActiveDynamicsOverride {
                     base_scale_mult: mult,
                     extra_adapters: rule.adapter_set.clone(),
                     replace_base: rule.spec.replace_base,
                 };
+                let fire_close =
+                    rule.spec.force_close_thinking && !past_think_close && !st.forced_close_sent;
+                if fire_close {
+                    st.forced_close_sent = true;
+                }
                 st.last_phase = phase.clone();
                 st.active_override = Some(ov);
                 push_trace(st, &phase, st.membrane_s, mult, rule.spec.override_temp, mon_map());
@@ -300,6 +396,7 @@ pub fn step_after_decode(
                     membrane_s: st.membrane_s,
                     scale_mult: mult,
                     override_temp: rule.spec.override_temp,
+                    force_close_thinking: fire_close,
                 });
             }
         }
@@ -373,6 +470,7 @@ pub fn step_after_decode(
                 membrane_s: st.membrane_s,
                 scale_mult,
                 override_temp,
+                force_close_thinking: false,
             });
         }
     }
@@ -421,6 +519,7 @@ pub fn step_after_decode(
                 membrane_s: max_err,
                 scale_mult: 1.0,
                 override_temp,
+                force_close_thinking: false,
             });
         }
     }

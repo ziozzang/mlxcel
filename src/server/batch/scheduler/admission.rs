@@ -603,11 +603,18 @@ impl BatchScheduler {
         // layer supplies `thinking_enter_block_on_start` as `true` when the
         // rendered prompt primes `<think>` (chat endpoints) and `false` for
         // raw text endpoints.
+        let dyn_reasoning_control = options.reasoning_control.clone().or_else(|| {
+            options
+                .special_profile
+                .as_ref()
+                .filter(|p| p.decode_dynamics.is_some())
+                .map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        });
         let thinking = self.build_thinking_state(
             options.reasoning_budget,
             options.thinking_enter_block_on_start,
             options.thinking_primed_close.as_deref(),
-            options.reasoning_control.clone(),
+            dyn_reasoning_control,
             // b10621 `--reasoning-budget-message` (#1470): tokenized here,
             // where the model's vocabulary lives, and memoised so a configured
             // message costs one encode for the life of the scheduler rather
