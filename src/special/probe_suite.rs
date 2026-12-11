@@ -30,8 +30,8 @@ use super::param_id::{ParamId, ParamPatchOp, ParamPatchSet, ParamPatchSpec, curr
 use super::rank2_adapter::{BranchSite, Rank2AdapterSet};
 use super::registry::{LayerLoopSpec, ProfileSpec, Rank2Binding, ResolvedProfile, ResolvedRank2Binding};
 use super::scanner::{
-    ScanRequest, ScanResult, collect_prompt_activations, encode_prompt, execute_scan,
-    log_softmax_f32,
+    ScanRequest, ScanResult, collect_audio_activations_full, collect_prompt_activations,
+    encode_prompt, execute_scan, log_softmax_f32,
 };
 use super::stats::{PairedStatsSummary, compute_paired_stats, synthesize_random_null_adapter};
 
@@ -222,9 +222,22 @@ fn count_cjk_chars(text: &str) -> usize {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProbeRequest {
+    #[serde(default)]
     pub prompts: Vec<String>,
     #[serde(default)]
     pub baseline_prompts: Vec<String>,
+    /// Optional `.wav` audio inputs (base64, `data:audio/...`, or local `.wav` path).
+    #[serde(default)]
+    pub audio_wavs_b64: Vec<String>,
+    /// Optional baseline `.wav` audio inputs for Z-score calibration.
+    #[serde(default)]
+    pub baseline_audio_wavs_b64: Vec<String>,
+    /// Audio activation pooling mode for monitor scoring: `"last_token"` (default) or `"audio_span_mean"`.
+    #[serde(default)]
+    pub audio_pool_mode: Option<String>,
+    /// Return white-box multi-zone acoustic & transformer residual unit fingerprints per audio clip.
+    #[serde(default)]
+    pub return_audio_fingerprints: bool,
     #[serde(default)]
     pub monitors: Vec<MonitorBinding>,
     /// Optional registered profile name whose monitors should be used.
@@ -260,6 +273,68 @@ pub struct ProbeConceptRank {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AudioUtteranceFingerprint {
+    pub num_audio_tokens: usize,
+    pub embed_audio_l2: f32,
+    pub embed_audio_dispersion_std: f32,
+    pub embed_audio_unit: Vec<f32>,
+    pub zone1_span_unit: Vec<f32>,
+    pub zone2_span_unit: Vec<f32>,
+    pub zone3_span_unit: Vec<f32>,
+    pub zone1_last_unit: Vec<f32>,
+    pub zone2_last_unit: Vec<f32>,
+    pub zone3_last_unit: Vec<f32>,
+}
+
+fn l2_normalize_vec(v: &[f32]) -> Vec<f32> {
+    let n2: f64 = v.iter().map(|&x| (x as f64) * (x as f64)).sum();
+    let norm = n2.sqrt();
+    if norm < 1e-12 {
+        vec![0.0f32; v.len()]
+    } else {
+        v.iter().map(|&x| (x as f64 / norm) as f32).collect()
+    }
+}
+
+fn pool_zone_unit(
+    acts: &HashMap<(usize, BranchSite), Vec<f32>>,
+    num_layers: usize,
+    lo_frac: f32,
+    hi_frac: f32,
+) -> Vec<f32> {
+    if num_layers == 0 {
+        return Vec::new();
+    }
+    let l_lo = ((num_layers as f32 * lo_frac).floor() as usize).min(num_layers.saturating_sub(1));
+    let l_hi = ((num_layers as f32 * hi_frac).ceil() as usize).clamp(l_lo + 1, num_layers);
+    let h = acts.values().next().map_or(0, Vec::len);
+    if h == 0 {
+        return Vec::new();
+    }
+    let mut acc = vec![0.0f64; h];
+    let mut cnt = 0usize;
+    for l in l_lo..l_hi {
+        for site in [BranchSite::Attn, BranchSite::Mlp] {
+            if let Some(v) = acts.get(&(l, site))
+                && v.len() == h
+            {
+                let vn2: f64 = v.iter().map(|&x| (x as f64) * (x as f64)).sum();
+                let vnorm = vn2.sqrt().max(1e-9);
+                for (i, &x) in v.iter().enumerate() {
+                    acc[i] += (x as f64) / vnorm;
+                }
+                cnt += 1;
+            }
+        }
+    }
+    if cnt == 0 {
+        return vec![0.0f32; h];
+    }
+    let mean_v: Vec<f32> = acc.iter().map(|&x| (x / cnt as f64) as f32).collect();
+    l2_normalize_vec(&mean_v)
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ProbePromptResult {
     pub index: usize,
     pub prompt_preview: String,
@@ -270,6 +345,8 @@ pub struct ProbePromptResult {
     pub top_k_concepts: Vec<ProbeConceptRank>,
     pub scores: BTreeMap<String, f32>,
     pub z_scores: BTreeMap<String, f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_fingerprint: Option<AudioUtteranceFingerprint>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -295,10 +372,22 @@ pub fn execute_probe(
     tokenizer: &MlxcelTokenizer,
     req: &ProbeRequest,
 ) -> Result<ProbeReport> {
+    use mlxcel_core::generate::LanguageModel;
+
     let t0 = std::time::Instant::now();
-    if req.prompts.is_empty() {
-        bail!("probe requires at least one prompt");
+    let has_audio = !req.audio_wavs_b64.is_empty();
+    let target_len = if has_audio {
+        req.audio_wavs_b64.len()
+    } else {
+        req.prompts.len()
+    };
+    if target_len == 0 {
+        bail!("probe requires at least one prompt or audio_wavs_b64 entry");
     }
+    let use_span_pool = req.audio_pool_mode.as_deref().is_some_and(|m| {
+        m.eq_ignore_ascii_case("audio_span_mean") || m.eq_ignore_ascii_case("span")
+    });
+
     let mon_set = if !req.monitors.is_empty() {
         resolve_monitor_bindings(&req.monitors)?
     } else if let Some(ref prof_name) = req.profile {
@@ -306,33 +395,106 @@ pub fn execute_probe(
             .resolve(prof_name)
             .and_then(|p| p.monitors.clone())
             .ok_or_else(|| anyhow::anyhow!("profile '{prof_name}' not found or has no monitors"))?
+    } else if has_audio && req.return_audio_fingerprints {
+        Arc::new(MonitorSet {
+            monitors: Vec::new(),
+            watched_sites: std::collections::HashSet::new(),
+            max_layer_idx: 0,
+        })
     } else {
-        bail!("probe requires either `monitors` or `profile`");
+        bail!("probe requires either `monitors` or `profile` (or `return_audio_fingerprints: true` with `audio_wavs_b64`)");
     };
 
     // Baseline pass for Z-score calibration
     let mut base_vals: HashMap<String, Vec<f32>> = HashMap::new();
-    for bp in &req.baseline_prompts {
-        let toks = encode_prompt(tokenizer, bp, req.no_think, None, req.raw_mode)?;
-        let acts = collect_prompt_activations(model, &toks)?;
-        for (name, sc, _, _) in score_activations_against_monitors(&acts, &mon_set) {
-            base_vals.entry(name).or_default().push(sc);
+    if !req.baseline_audio_wavs_b64.is_empty() {
+        for (bi, bwav) in req.baseline_audio_wavs_b64.iter().enumerate() {
+            let bp = req.baseline_prompts.get(bi).map(String::as_str).unwrap_or("");
+            let bundle =
+                collect_audio_activations_full(model, tokenizer, bp, bwav, req.no_think, None, req.raw_mode)?;
+            let acts = if use_span_pool && !bundle.audio_span_acts.is_empty() {
+                &bundle.audio_span_acts
+            } else {
+                &bundle.last_token_acts
+            };
+            for (name, sc, _, _) in score_activations_against_monitors(acts, &mon_set) {
+                base_vals.entry(name).or_default().push(sc);
+            }
+        }
+    } else {
+        for bp in &req.baseline_prompts {
+            let toks = encode_prompt(tokenizer, bp, req.no_think, None, req.raw_mode)?;
+            let acts = collect_prompt_activations(model, &toks)?;
+            for (name, sc, _, _) in score_activations_against_monitors(&acts, &mon_set) {
+                base_vals.entry(name).or_default().push(sc);
+            }
         }
     }
 
-    // Target prompts pass (0 decoded tokens!)
-    let mut raw_rows: Vec<(usize, usize, Option<(f32, f32)>, Vec<(String, f32, f32, String)>)> =
-        Vec::with_capacity(req.prompts.len());
-    for (idx, p) in req.prompts.iter().enumerate() {
-        let toks = encode_prompt(tokenizer, p, req.no_think, None, req.raw_mode)?;
-        let acts = collect_prompt_activations(model, &toks)?;
-        let scored = score_activations_against_monitors(&acts, &mon_set);
-        let surp = if req.compute_surprisal {
-            Some(compute_prefill_surprisal(model, &toks)?)
+    let num_layers = model.num_layers();
+
+    // Target prompts / audio utterances pass (0 decoded tokens!)
+    let mut raw_rows: Vec<(
+        usize,
+        String,
+        usize,
+        Option<(f32, f32)>,
+        Vec<(String, f32, f32, String)>,
+        Option<AudioUtteranceFingerprint>,
+    )> = Vec::with_capacity(target_len);
+    for idx in 0..target_len {
+        let p = req.prompts.get(idx).map(String::as_str).unwrap_or("");
+        if has_audio {
+            let wav_src = &req.audio_wavs_b64[idx];
+            let bundle = collect_audio_activations_full(
+                model,
+                tokenizer,
+                p,
+                wav_src,
+                req.no_think,
+                None,
+                req.raw_mode,
+            )?;
+            let acts_for_mon = if use_span_pool && !bundle.audio_span_acts.is_empty() {
+                &bundle.audio_span_acts
+            } else {
+                &bundle.last_token_acts
+            };
+            let scored = score_activations_against_monitors(acts_for_mon, &mon_set);
+            let fp = if req.return_audio_fingerprints {
+                Some(AudioUtteranceFingerprint {
+                    num_audio_tokens: bundle.num_audio_tokens,
+                    embed_audio_l2: bundle.embed_audio_l2,
+                    embed_audio_dispersion_std: bundle.embed_audio_dispersion_std,
+                    embed_audio_unit: l2_normalize_vec(&bundle.embed_audio_mean),
+                    zone1_span_unit: pool_zone_unit(&bundle.audio_span_acts, num_layers, 0.0, 0.22),
+                    zone2_span_unit: pool_zone_unit(&bundle.audio_span_acts, num_layers, 0.30, 0.70),
+                    zone3_span_unit: pool_zone_unit(&bundle.audio_span_acts, num_layers, 0.75, 1.00),
+                    zone1_last_unit: pool_zone_unit(&bundle.last_token_acts, num_layers, 0.0, 0.22),
+                    zone2_last_unit: pool_zone_unit(&bundle.last_token_acts, num_layers, 0.30, 0.70),
+                    zone3_last_unit: pool_zone_unit(&bundle.last_token_acts, num_layers, 0.75, 1.00),
+                })
+            } else {
+                None
+            };
+            let preview: String = if !p.is_empty() {
+                p.chars().take(120).collect()
+            } else {
+                format!("<audio:{idx}>")
+            };
+            raw_rows.push((idx, preview, bundle.total_tokens, None, scored, fp));
         } else {
-            None
-        };
-        raw_rows.push((idx, toks.len(), surp, scored));
+            let toks = encode_prompt(tokenizer, p, req.no_think, None, req.raw_mode)?;
+            let acts = collect_prompt_activations(model, &toks)?;
+            let scored = score_activations_against_monitors(&acts, &mon_set);
+            let surp = if req.compute_surprisal {
+                Some(compute_prefill_surprisal(model, &toks)?)
+            } else {
+                None
+            };
+            let preview: String = p.chars().take(120).collect();
+            raw_rows.push((idx, preview, toks.len(), surp, scored, None));
+        }
     }
 
     // Compute per-monitor mean/std from baseline_prompts if provided, else across target prompts
@@ -345,7 +507,7 @@ pub fn execute_probe(
         } else {
             raw_rows
                 .iter()
-                .filter_map(|(_, _, _, scs)| {
+                .filter_map(|(_, _, _, _, scs, _)| {
                     scs.iter().find(|(n, _, _, _)| n == &mon.label).map(|x| x.1)
                 })
                 .collect()
@@ -357,7 +519,7 @@ pub fn execute_probe(
     }
 
     let mut results = Vec::with_capacity(raw_rows.len());
-    for (idx, tok_cnt, surp, scored) in raw_rows {
+    for (idx, preview, tok_cnt, surp, scored, audio_fp) in raw_rows {
         let mut scores = BTreeMap::new();
         let mut z_scores = BTreeMap::new();
         let mut ranked = Vec::with_capacity(scored.len());
@@ -400,7 +562,6 @@ pub fn execute_probe(
             }
         });
 
-        let preview: String = req.prompts[idx].chars().take(120).collect();
         results.push(ProbePromptResult {
             index: idx,
             prompt_preview: preview,
@@ -411,6 +572,7 @@ pub fn execute_probe(
             top_k_concepts: ranked,
             scores,
             z_scores,
+            audio_fingerprint: audio_fp,
         });
     }
 

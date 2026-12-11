@@ -167,6 +167,15 @@ pub struct ScanRequest {
     /// Optional raw prompt tokenization (skip chat template).
     #[serde(default)]
     pub raw_mode: bool,
+    /// Optional Mode `contrast`: positive `.wav` audio clips (base64, `data:audio/...`, or local `.wav` path).
+    #[serde(default)]
+    pub positive_audio_wavs_b64: Vec<String>,
+    /// Optional Mode `contrast`: negative `.wav` audio clips (base64, `data:audio/...`, or local `.wav` path).
+    #[serde(default)]
+    pub negative_audio_wavs_b64: Vec<String>,
+    /// Audio activation pooling mode: `"last_token"` (default) or `"audio_span_mean"` (mean over `<|audio|>` tokens).
+    #[serde(default)]
+    pub audio_pool_mode: Option<String>,
 }
 
 /// Request body for `POST /v1/special/scan/inspect` (Single-Parameter Microscope).
@@ -609,7 +618,9 @@ struct PerturbSpec {
 #[derive(Default)]
 struct ScanHookState {
     collect: bool,
+    collect_span: Option<(usize, usize)>,
     collected: HashMap<(usize, BranchSite), Vec<f32>>,
+    collected_span: HashMap<(usize, BranchSite), Vec<f32>>,
     perturb: Option<PerturbSpec>,
 }
 
@@ -625,17 +636,25 @@ impl Drop for ScanHookGuard {
         SCAN_HOOK_STATE.with(|s| {
             let mut st = s.borrow_mut();
             st.collect = false;
+            st.collect_span = None;
             st.collected.clear();
+            st.collected_span.clear();
             st.perturb = None;
         });
     }
 }
 
 fn enter_collect_hook() -> ScanHookGuard {
+    enter_collect_hook_with_span(None)
+}
+
+fn enter_collect_hook_with_span(span: Option<(usize, usize)>) -> ScanHookGuard {
     SCAN_HOOK_STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.collect = true;
+        st.collect_span = span;
         st.collected.clear();
+        st.collected_span.clear();
         st.perturb = None;
     });
     SCAN_HOOK_ACTIVE.store(true, Ordering::Release);
@@ -646,7 +665,9 @@ fn enter_perturb_hook(spec: PerturbSpec) -> ScanHookGuard {
     SCAN_HOOK_STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.collect = false;
+        st.collect_span = None;
         st.collected.clear();
+        st.collected_span.clear();
         st.perturb = Some(spec);
     });
     SCAN_HOOK_ACTIVE.store(true, Ordering::Release);
@@ -655,6 +676,19 @@ fn enter_perturb_hook(spec: PerturbSpec) -> ScanHookGuard {
 
 fn take_collected_activations() -> HashMap<(usize, BranchSite), Vec<f32>> {
     SCAN_HOOK_STATE.with(|s| std::mem::take(&mut s.borrow_mut().collected))
+}
+
+fn take_collected_both_activations() -> (
+    HashMap<(usize, BranchSite), Vec<f32>>,
+    HashMap<(usize, BranchSite), Vec<f32>>,
+) {
+    SCAN_HOOK_STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        (
+            std::mem::take(&mut st.collected),
+            std::mem::take(&mut st.collected_span),
+        )
+    })
 }
 
 /// Fast-path branch interceptor invoked from `rank2_adapter::apply_active_rank2_visit`.
@@ -693,6 +727,35 @@ pub fn intercept_branch(
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect();
                         st.collected.insert((visit_idx, site), vec);
+                    }
+
+                    if let Some((s_beg, s_end)) = st.collect_span
+                        && shape.len() == 3
+                    {
+                        let t_len = shape[1].max(0) as usize;
+                        if t_len > 0 && s_beg < t_len {
+                            let beg = s_beg as i32;
+                            let end = s_end.clamp(s_beg + 1, t_len) as i32;
+                            if end > beg {
+                                let span_slice =
+                                    mlxcel_core::slice(branch, &[0, beg, 0], &[1, end, h]);
+                                let span_f32 = mlxcel_core::astype(&span_slice, dtype::FLOAT32);
+                                let span_mean = mlxcel_core::mean_axis(&span_f32, 1, false);
+                                let flat_span = mlxcel_core::contiguous(
+                                    &mlxcel_core::reshape(&span_mean, &[h]),
+                                    false,
+                                );
+                                mlxcel_core::eval(&flat_span);
+                                let raw_span = mlxcel_core::array_to_raw_bytes(&flat_span);
+                                if raw_span.len() == (h as usize) * 4 {
+                                    let vec_span: Vec<f32> = raw_span
+                                        .chunks_exact(4)
+                                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                        .collect();
+                                    st.collected_span.insert((visit_idx, site), vec_span);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -907,8 +970,13 @@ pub fn submit_scan(
 ) -> Result<(String, Option<oneshot::Receiver<Result<ScanResult, String>>>)> {
     match req.mode {
         ScanMode::Contrast => {
-            if req.positive_prompts.is_empty() || req.negative_prompts.is_empty() {
-                bail!("mode 'contrast' requires non-empty positive_prompts and negative_prompts");
+            let has_text = !req.positive_prompts.is_empty() && !req.negative_prompts.is_empty();
+            let has_audio = !req.positive_audio_wavs_b64.is_empty()
+                && !req.negative_audio_wavs_b64.is_empty();
+            if !has_text && !has_audio {
+                bail!(
+                    "mode 'contrast' requires non-empty positive_prompts/negative_prompts or positive_audio_wavs_b64/negative_audio_wavs_b64"
+                );
             }
         }
         ScanMode::Auto => {
@@ -1590,6 +1658,238 @@ pub(crate) fn collect_prompt_activations(
     Ok(acts)
 }
 
+pub(crate) struct AudioActivationBundle {
+    pub total_tokens: usize,
+    pub num_audio_tokens: usize,
+    pub embed_audio_mean: Vec<f32>,
+    pub embed_audio_l2: f32,
+    pub embed_audio_dispersion_std: f32,
+    pub last_token_acts: HashMap<(usize, BranchSite), Vec<f32>>,
+    pub audio_span_acts: HashMap<(usize, BranchSite), Vec<f32>>,
+}
+
+pub(crate) fn decode_audio_source(src: &str) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    let trimmed = src.trim();
+    if trimmed.is_empty() {
+        bail!("empty audio source string");
+    }
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (_, b64_part) = rest
+            .split_once(',')
+            .ok_or_else(|| anyhow::anyhow!("malformed data: audio URI"))?;
+        return base64::engine::general_purpose::STANDARD
+            .decode(b64_part.trim())
+            .context("failed to decode base64 data URI audio");
+    }
+    if let Some(p) = trimmed.strip_prefix("file://") {
+        return std::fs::read(p).with_context(|| format!("failed to read audio file '{p}'"));
+    }
+    if (trimmed.starts_with('/') || trimmed.ends_with(".wav"))
+        && std::path::Path::new(trimmed).exists()
+    {
+        return std::fs::read(trimmed)
+            .with_context(|| format!("failed to read audio file '{trimmed}'"));
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .context("failed to decode base64 WAV audio")
+}
+
+pub(crate) fn collect_audio_activations_full(
+    model: &LoadedModel,
+    tokenizer: &MlxcelTokenizer,
+    prompt: &str,
+    audio_src: &str,
+    no_think: bool,
+    prompt_template: Option<&str>,
+    raw_mode: bool,
+) -> Result<AudioActivationBundle> {
+    use mlxcel_core::cache::LayerStateForward;
+    use mlxcel_core::generate::LanguageModel;
+
+    let gemma4_vl = match model {
+        LoadedModel::Gemma4VLM(vl) => vl,
+        _ => bail!("white-box audio probing requires a Gemma4VLM checkpoint with audio_tower"),
+    };
+    if gemma4_vl.audio_tower.is_none() {
+        bail!("loaded Gemma4VLM model has no audio_tower");
+    }
+
+    let audio_bytes = decode_audio_source(audio_src)?;
+    let (samples, sample_rate) = crate::audio::load_wav_from_bytes(&audio_bytes)
+        .map_err(|e| anyhow::anyhow!("failed to decode WAV audio: {e}"))?;
+    let num_audio_tokens =
+        crate::audio::compute_audio_num_tokens(samples.len(), sample_rate, 40, 750);
+    if num_audio_tokens == 0 {
+        bail!("WAV clip produced 0 audio tokens");
+    }
+
+    let mut prompt_tokens = encode_prompt(tokenizer, prompt, no_think, prompt_template, raw_mode)?;
+    let eot_id = ["<end_of_turn>", "<turn|>", "<|im_end|>"]
+        .iter()
+        .find_map(|cand| {
+            tokenizer
+                .hf_tokenizer()
+                .and_then(|hf| hf.token_to_id(cand).map(|id| id as i32))
+                .or_else(|| {
+                    tokenizer
+                        .encode(cand, false)
+                        .ok()
+                        .filter(|ids| ids.len() == 1)
+                        .map(|ids| ids[0] as i32)
+                })
+        });
+    crate::vlm_runtime::expand_gemma4_audio_tokens_for_server(
+        &mut prompt_tokens,
+        gemma4_vl.audio_token_id,
+        gemma4_vl.boa_token_id,
+        gemma4_vl.eoa_token_id,
+        num_audio_tokens,
+        eot_id,
+    );
+
+    let audio_start = prompt_tokens
+        .iter()
+        .position(|&t| t == gemma4_vl.audio_token_id)
+        .ok_or_else(|| anyhow::anyhow!("expanded audio prompt missing audio_token_id"))?;
+    let audio_end = prompt_tokens
+        .iter()
+        .rposition(|&t| t == gemma4_vl.audio_token_id)
+        .map(|p| p + 1)
+        .unwrap_or(audio_start + num_audio_tokens);
+    let actual_audio_tokens = audio_end.saturating_sub(audio_start).max(1);
+
+    let samples = if sample_rate != 16_000 {
+        crate::audio::whisper_mel::resample_to_16k(&samples, sample_rate)
+    } else {
+        samples
+    };
+    let extractor =
+        crate::audio::AudioFeatureExtractor::new(gemma4_vl.audio_extractor_config.clone());
+    let (features, mask) = extractor.extract(&samples, None);
+    let num_frames = mask.len();
+    let audio_features = mlxcel_core::from_slice_f32(
+        &features,
+        &[1, num_frames as i32, extractor.feature_size() as i32],
+    );
+    let mask_i32: Vec<i32> = mask.iter().map(|&b| if b { 1 } else { 0 }).collect();
+    let audio_mask = mlxcel_core::astype(
+        &mlxcel_core::from_slice_i32(&mask_i32, &[1, num_frames as i32]),
+        dtype::BOOL,
+    );
+
+    let total_tokens = prompt_tokens.len();
+    let input_ids_arr = mlxcel_core::from_slice_i32(&prompt_tokens, &[1, total_tokens as i32]);
+    let embeddings = gemma4_vl
+        .get_input_embeddings_with_audio(
+            &input_ids_arr,
+            &[],
+            Some(&audio_features),
+            Some(&audio_mask),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+    // Extract post-Conformer + embed_audio projected acoustic frame statistics
+    let emb_shape = mlxcel_core::array_shape(&embeddings.inputs_embeds);
+    let h_dim = *emb_shape.last().unwrap_or(&0) as usize;
+    let mut embed_audio_mean = vec![0.0f32; h_dim];
+    let mut embed_audio_l2 = 0.0f32;
+    let mut embed_audio_dispersion_std = 0.0f32;
+    if emb_shape.len() == 3 && h_dim > 0 && audio_end <= emb_shape[1] as usize {
+        let span_emb = mlxcel_core::slice(
+            &embeddings.inputs_embeds,
+            &[0, audio_start as i32, 0],
+            &[1, audio_end as i32, h_dim as i32],
+        );
+        let flat_emb = mlxcel_core::contiguous(
+            &mlxcel_core::astype(
+                &mlxcel_core::reshape(&span_emb, &[actual_audio_tokens as i32, h_dim as i32]),
+                dtype::FLOAT32,
+            ),
+            false,
+        );
+        mlxcel_core::eval(&flat_emb);
+        let raw = mlxcel_core::array_to_raw_bytes(&flat_emb);
+        if raw.len() == actual_audio_tokens * h_dim * 4 {
+            let vals: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let mut mean_acc = vec![0.0f64; h_dim];
+            let mut norm_sum = 0.0f64;
+            for t in 0..actual_audio_tokens {
+                let row = &vals[t * h_dim..(t + 1) * h_dim];
+                let mut r2 = 0.0f64;
+                for (c, &v) in row.iter().enumerate() {
+                    let vf = v as f64;
+                    mean_acc[c] += vf;
+                    r2 += vf * vf;
+                }
+                norm_sum += r2.sqrt();
+            }
+            let inv_t = 1.0 / (actual_audio_tokens as f64);
+            embed_audio_mean = mean_acc.iter().map(|&s| (s * inv_t) as f32).collect();
+            embed_audio_l2 = (norm_sum * inv_t) as f32;
+            let mut disp_sum = 0.0f64;
+            for t in 0..actual_audio_tokens {
+                let row = &vals[t * h_dim..(t + 1) * h_dim];
+                let mut d2 = 0.0f64;
+                for (c, &v) in row.iter().enumerate() {
+                    let diff = (v - embed_audio_mean[c]) as f64;
+                    d2 += diff * diff;
+                }
+                disp_sum += d2.sqrt();
+            }
+            embed_audio_dispersion_std = (disp_sum * inv_t) as f32;
+        }
+    }
+
+    // Single 0-decode-token prefill pass with last_pos=None so KV-shared tail layers
+    // retain the full `[1, L, H]` audio token span without single-row tail trimming.
+    let _guard = enter_collect_hook_with_span(Some((audio_start, audio_end)));
+    let mut layers = model
+        .make_layer_state()
+        .ok_or_else(|| anyhow::anyhow!("Gemma4VLM missing LayerState"))?;
+    let req_fwd = LayerStateForward {
+        input_ids: &input_ids_arr,
+        input_embeddings: Some(&embeddings.inputs_embeds),
+        mask: embeddings.attention_mask_4d.as_ref().and_then(|v| v.as_ref()),
+        last_pos: None,
+        seq_ids: None,
+    };
+    let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;
+    let logits = model
+        .forward_layer_state(&req_fwd, std::slice::from_mut(&mut slice))
+        .map_err(|e| anyhow::anyhow!("audio probe forward_layer_state failed: {e}"))?;
+    mlxcel_core::eval(&logits);
+    let (last_token_acts, audio_span_acts) = take_collected_both_activations();
+
+    if let Some((max_l, h)) = last_token_acts.iter().fold(
+        None::<(usize, usize)>,
+        |acc, ((l, _), v)| {
+            let nl = l + 1;
+            let nh = v.len();
+            match acc {
+                Some((al, ah)) => Some((al.max(nl), ah.max(nh))),
+                None => Some((nl, nh)),
+            }
+        },
+    ) {
+        observe_runtime_geometry(max_l, h);
+    }
+
+    Ok(AudioActivationBundle {
+        total_tokens,
+        num_audio_tokens: actual_audio_tokens,
+        embed_audio_mean,
+        embed_audio_l2,
+        embed_audio_dispersion_std,
+        last_token_acts,
+        audio_span_acts,
+    })
+}
+
 pub(crate) fn log_softmax_f32(logits: &[f32]) -> Vec<f32> {
     let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let sum_exp: f64 = logits.iter().map(|&x| ((x - max_v) as f64).exp()).sum();
@@ -2059,22 +2359,82 @@ fn execute_contrast_scan(
     generated_prompts: Option<GeneratedPromptSet>,
     t0: Instant,
 ) -> Result<ScanResult> {
-    // Split train vs hold-out when >= 4 prompts on both sides and holdout_ratio > 0
-    let ratio = req.holdout_ratio.clamp(0.0, 0.5);
-    let (pos_train, pos_val) = if ratio > 0.0 && pos_all.len() >= 4 && neg_all.len() >= 4 {
-        let val_n = ((pos_all.len() as f32) * ratio).round().max(1.0) as usize;
-        let split = pos_all.len().saturating_sub(val_n).max(2);
-        (&pos_all[..split], &pos_all[split..])
+    let has_audio =
+        !req.positive_audio_wavs_b64.is_empty() && !req.negative_audio_wavs_b64.is_empty();
+    let use_span_pool = req.audio_pool_mode.as_deref().is_some_and(|m| {
+        m.eq_ignore_ascii_case("audio_span_mean") || m.eq_ignore_ascii_case("span")
+    });
+
+    let pos_items: Vec<(String, Option<String>)> = if has_audio {
+        req.positive_audio_wavs_b64
+            .iter()
+            .enumerate()
+            .map(|(i, wav)| {
+                let p = pos_all.get(i).cloned().unwrap_or_default();
+                (p, Some(wav.clone()))
+            })
+            .collect()
     } else {
-        (pos_all, &[][..])
+        pos_all.iter().map(|p| (p.clone(), None)).collect()
+    };
+    let neg_items: Vec<(String, Option<String>)> = if has_audio {
+        req.negative_audio_wavs_b64
+            .iter()
+            .enumerate()
+            .map(|(i, wav)| {
+                let p = neg_all.get(i).cloned().unwrap_or_default();
+                (p, Some(wav.clone()))
+            })
+            .collect()
+    } else {
+        neg_all.iter().map(|p| (p.clone(), None)).collect()
+    };
+
+    // Split train vs hold-out when >= 4 items on both sides and holdout_ratio > 0
+    let ratio = req.holdout_ratio.clamp(0.0, 0.5);
+    let (pos_train, pos_val) = if ratio > 0.0 && pos_items.len() >= 4 && neg_items.len() >= 4 {
+        let val_n = ((pos_items.len() as f32) * ratio).round().max(1.0) as usize;
+        let split = pos_items.len().saturating_sub(val_n).max(2);
+        (&pos_items[..split], &pos_items[split..])
+    } else {
+        (&pos_items[..], &[][..])
     };
     let (neg_train, neg_val) = if !pos_val.is_empty() {
-        let val_n = ((neg_all.len() as f32) * ratio).round().max(1.0) as usize;
-        let split = neg_all.len().saturating_sub(val_n).max(2);
-        (&neg_all[..split], &neg_all[split..])
+        let val_n = ((neg_items.len() as f32) * ratio).round().max(1.0) as usize;
+        let split = neg_items.len().saturating_sub(val_n).max(2);
+        (&neg_items[..split], &neg_items[split..])
     } else {
-        (neg_all, &[][..])
+        (&neg_items[..], &[][..])
     };
+
+    let collect_item_acts =
+        |(p, wav_opt): &(String, Option<String>)| -> Result<HashMap<(usize, BranchSite), Vec<f32>>> {
+            if let Some(wav_src) = wav_opt {
+                let bundle = collect_audio_activations_full(
+                    model,
+                    tokenizer,
+                    p,
+                    wav_src,
+                    req.no_think,
+                    req.prompt_template.as_deref(),
+                    req.raw_mode,
+                )?;
+                Ok(if use_span_pool && !bundle.audio_span_acts.is_empty() {
+                    bundle.audio_span_acts
+                } else {
+                    bundle.last_token_acts
+                })
+            } else {
+                let toks = encode_prompt(
+                    tokenizer,
+                    p,
+                    req.no_think,
+                    req.prompt_template.as_deref(),
+                    req.raw_mode,
+                )?;
+                collect_prompt_activations(model, &toks)
+            }
+        };
 
     let mut pos_sums: HashMap<(usize, BranchSite), Vec<f64>> = HashMap::new();
     let mut pos_sq: HashMap<(usize, BranchSite), Vec<f64>> = HashMap::new();
@@ -2085,15 +2445,8 @@ fn execute_contrast_scan(
     let mut hidden_size = 0usize;
     let mut max_layer = 0usize;
 
-    for p in pos_train {
-        let toks = encode_prompt(
-            tokenizer,
-            p,
-            req.no_think,
-            req.prompt_template.as_deref(),
-            req.raw_mode,
-        )?;
-        let acts = collect_prompt_activations(model, &toks)?;
+    for item in pos_train {
+        let acts = collect_item_acts(item)?;
         for (k, v) in acts {
             hidden_size = hidden_size.max(v.len());
             max_layer = max_layer.max(k.0 + 1);
@@ -2108,15 +2461,8 @@ fn execute_contrast_scan(
         pos_count += 1;
     }
 
-    for p in neg_train {
-        let toks = encode_prompt(
-            tokenizer,
-            p,
-            req.no_think,
-            req.prompt_template.as_deref(),
-            req.raw_mode,
-        )?;
-        let acts = collect_prompt_activations(model, &toks)?;
+    for item in neg_train {
+        let acts = collect_item_acts(item)?;
         for (k, v) in acts {
             hidden_size = hidden_size.max(v.len());
             max_layer = max_layer.max(k.0 + 1);
@@ -2330,18 +2676,11 @@ fn execute_contrast_scan(
     // Optional Held-Out Validation (site-level + top-4 inline ParamId detector!)
     let (heldout_auroc, heldout_gap, heldout_inline_auroc, heldout_inline_gap) =
         if !pos_val.is_empty() && !neg_val.is_empty() {
-            let eval_set = |prompts: &[String]| -> Result<(Vec<f32>, Vec<f32>)> {
-                let mut site_scores = Vec::with_capacity(prompts.len());
-                let mut inline_scores = Vec::with_capacity(prompts.len());
-                for p in prompts {
-                    let toks = encode_prompt(
-                        tokenizer,
-                        p,
-                        req.no_think,
-                        req.prompt_template.as_deref(),
-                        req.raw_mode,
-                    )?;
-                    let acts = collect_prompt_activations(model, &toks)?;
+            let eval_set = |items: &[(String, Option<String>)]| -> Result<(Vec<f32>, Vec<f32>)> {
+                let mut site_scores = Vec::with_capacity(items.len());
+                let mut inline_scores = Vec::with_capacity(items.len());
+                for item in items {
+                    let acts = collect_item_acts(item)?;
 
                     let mut s_sum = 0.0f32;
                     let mut s_cnt = 0usize;
@@ -2406,8 +2745,12 @@ fn execute_contrast_scan(
             (None, None, None, None)
         };
 
-    // Differential Causal Logit Lens on top candidates
-    if req.verify_causal && req.causal_top_n > 0 && !top_params.is_empty() {
+    // Differential Causal Logit Lens on top candidates (skip text-only causal probe on pure audio scans unless probe_prompt is explicitly supplied)
+    if req.verify_causal
+        && req.causal_top_n > 0
+        && !top_params.is_empty()
+        && (!has_audio || req.probe_prompt.is_some())
+    {
         let probe_text = req
             .probe_prompt
             .as_deref()
