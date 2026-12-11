@@ -359,9 +359,9 @@ fn normalize_nvfp4_keys(weights: &mut mlxcel_core::weights::WeightMap) {
         return;
     }
 
-    // Collect all key-value pairs that need remapping (text decoder AND vision
-    // front-end), then reinsert. Counting the full set here keeps the reported
-    // count honest: the vision keys are remapped too, not just the text ones.
+    // Collect all key-value pairs that need remapping (text decoder, vision
+    // front-end, AND audio front-end), then reinsert. Counting the full set
+    // here keeps the reported count honest.
     let remappings: Vec<(String, String)> = weights
         .keys()
         .filter_map(|k| {
@@ -371,6 +371,10 @@ fn normalize_nvfp4_keys(weights: &mut mlxcel_core::weights::WeightMap) {
                 format!("vision_tower.{rest}")
             } else if let Some(rest) = k.strip_prefix("model.embed_vision.") {
                 format!("embed_vision.{rest}")
+            } else if let Some(rest) = k.strip_prefix("model.audio_tower.") {
+                format!("audio_tower.{rest}")
+            } else if let Some(rest) = k.strip_prefix("model.embed_audio.") {
+                format!("embed_audio.{rest}")
             } else {
                 // Anything that is not one of these prefixes needs no remapping,
                 // and `?` drops it from the collected set.
@@ -4486,23 +4490,35 @@ mod tests {
             "model.vision_tower.patch_embedder.position_embedding_table".to_string(),
             mlxcel_core::from_slice_f32(&[1.0f32], &[1]),
         );
+        weights.insert(
+            "model.audio_tower.output_proj.weight".to_string(),
+            mlxcel_core::from_slice_f32(&[1.0f32], &[1]),
+        );
+        weights.insert(
+            "model.embed_audio.embedding_projection.weight".to_string(),
+            mlxcel_core::from_slice_f32(&[1.0f32], &[1]),
+        );
 
         normalize_nvfp4_keys(&mut weights);
 
-        // Vision keys stripped to the unprefixed convention.
+        // Vision & audio keys stripped to the unprefixed convention.
         assert!(weights.contains_key("vision_tower.encoder.layers.0.mlp.down_proj.linear.weight"));
         assert!(weights.contains_key("embed_vision.embedding_projection.weight"));
         assert!(weights.contains_key("vision_tower.std_bias"));
         assert!(weights.contains_key("vision_tower.patch_embedder.position_embedding_table"));
+        assert!(weights.contains_key("audio_tower.output_proj.weight"));
+        assert!(weights.contains_key("embed_audio.embedding_projection.weight"));
         // Text decoder key still remapped (language-model-under-model inversion).
         assert!(weights.contains_key("language_model.model.layers.0.mlp.gate_proj.weight"));
-        // No `model.`-prefixed vision key survives.
+        // No `model.`-prefixed vision or audio key survives.
         assert!(
             !weights
                 .keys()
                 .any(|k| k.starts_with("model.vision_tower.")
-                    || k.starts_with("model.embed_vision.")),
-            "prefixed vision keys must be removed; keys: {:?}",
+                    || k.starts_with("model.embed_vision.")
+                    || k.starts_with("model.audio_tower.")
+                    || k.starts_with("model.embed_audio.")),
+            "prefixed vision/audio keys must be removed; keys: {:?}",
             weights.keys().collect::<Vec<_>>()
         );
     }
