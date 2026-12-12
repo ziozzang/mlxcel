@@ -1212,7 +1212,8 @@ fn cli_video_content_part_count(model_path: &Path, num_videos: usize) -> usize {
             | mlxcel::models::ModelType::Qwen3VLMoe
             | mlxcel::models::ModelType::Qwen35VLM
             | mlxcel::models::ModelType::Qwen35MoeVLM
-            | mlxcel::models::ModelType::Qwen4ExpVLM,
+            | mlxcel::models::ModelType::Qwen4ExpVLM
+            | mlxcel::models::ModelType::Glm5NextVLM,
         ) => num_videos,
         _ => 0,
     }
@@ -1349,6 +1350,7 @@ pub(crate) fn expand_cli_videos_to_frames(
             max_frames,
             target_nframes,
             min_frames,
+            mlxcel::video::DecodeControl::UNBOUNDED,
         )
         .map_err(|err| anyhow!("Failed to load video {}: {err}", path.display()))?;
         let kept = mlxcel::video::subsample_evenly(frames, max_frames);

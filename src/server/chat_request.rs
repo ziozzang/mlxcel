@@ -146,8 +146,12 @@ fn raw_messages_built() {
 #[cfg(not(test))]
 fn raw_messages_built() {}
 
+#[derive(Clone)]
 pub(crate) struct PreparedChatRequest {
     pub(crate) prompt: String,
+    /// Request used to render this prompt after compaction or reasoning-echo fill.
+    pub(crate) render_request: Option<Box<ChatCompletionRequest>>,
+    pub(crate) expanded_prompt_check: Option<super::model_provider::ExpandedPromptCheck>,
     /// Token ids a native (non-Jinja) chat renderer produced for this prompt
     /// (#1338).
     ///
@@ -565,6 +569,8 @@ pub(crate) async fn expand_video_parts_to_frames(
     allowlist: &[PathBuf],
     cancel: &CancellationToken,
 ) -> std::result::Result<usize, VideoFramesError> {
+    // One budget for every clip of the request (#3879).
+    let budget = super::media::request_video_decode_budget();
     expand_video_parts_with(
         request,
         support,
@@ -572,7 +578,14 @@ pub(crate) async fn expand_video_parts_to_frames(
         model_id,
         cancel,
         move |video_url, max_frames| {
-            decode_video_part(video_url, settings, max_frames, allowlist, cancel)
+            decode_video_part(
+                video_url,
+                settings,
+                max_frames,
+                allowlist,
+                cancel,
+                budget.clone(),
+            )
         },
     )
     .await
@@ -701,6 +714,7 @@ async fn decode_video_part(
     max_frames: usize,
     allowlist: &[PathBuf],
     cancel: &CancellationToken,
+    budget: crate::multimodal::video::VideoDecodeBudget,
 ) -> std::result::Result<DecodedVideoPart, VideoFramesError> {
     if !crate::multimodal::video::ffmpeg_available() {
         return Err(VideoFramesError::Rejected(
@@ -733,6 +747,7 @@ async fn decode_video_part(
             settings.target_nframes,
             settings.min_frames,
             &cancel,
+            &budget,
         )
     })
     .await
@@ -763,16 +778,23 @@ fn decode_video_frames_blocking(
     target_nframes: Option<usize>,
     min_frames: Option<usize>,
     cancel: &CancellationToken,
+    budget: &crate::multimodal::video::VideoDecodeBudget,
 ) -> std::result::Result<Option<(Vec<Vec<u8>>, usize)>, crate::multimodal::video::VideoError> {
     if cancel.is_cancelled() {
         return Ok(None);
     }
+    // The frames become still images that the image path resizes, so they
+    // decode at source size under the request's decoded-video budget (#3879).
     let (frames, sampled) = crate::multimodal::video::load_video_source_frames_fallback(
         source,
         fps,
         max_frames,
         target_nframes,
         min_frames,
+        crate::multimodal::video::DecodeControl::new(
+            budget,
+            crate::multimodal::video::FramePixelTarget::NONE,
+        ),
     )?;
     let kept = crate::multimodal::video::subsample_evenly(frames, max_frames);
     crate::multimodal::video::frames_to_png(&kept).map(|png| Some((png, sampled)))
@@ -1425,6 +1447,8 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
     };
 
     Ok(PreparedChatRequest {
+        render_request: None,
+        expanded_prompt_check: None,
         prompt,
         prompt_token_ids: native_tokens,
         model_reasoning_effort,
@@ -1544,6 +1568,8 @@ fn prepare_kimi_k3_chat_request(
     let rendered = renderer.render(&request.messages, effective_tools, &options)?;
 
     Ok(PreparedChatRequest {
+        render_request: None,
+        expanded_prompt_check: None,
         prompt: rendered.text,
         prompt_token_ids: Some(rendered.ids),
         model_reasoning_effort: None,

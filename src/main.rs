@@ -773,9 +773,9 @@ pub(crate) struct GenerationOptions {
     #[arg(long, value_name = "PATH")]
     pub(crate) audio: Option<PathBuf>,
 
-    /// Video file paths. Families with a native video path (Gemma 4, Inkling,
-    /// Kimi-VL, Qwen-VL) consume the clip through their own temporal
-    /// processor; every other VLM with a vision tower decodes the clip and
+    /// Video file paths. Families with a native video path (Gemma 4,
+    /// GLM-5 Next, Inkling, Kimi-VL, Qwen-VL) consume the clip through their
+    /// own temporal processor; every other VLM with a vision tower decodes the clip and
     /// sends the sampled frames as ordered images (see `--video-max-frames`).
     /// Pass the flag multiple times for multiple videos: `--video clip1.mp4
     /// --video clip2.mp4`. Frame extraction requires `ffmpeg` on PATH.
@@ -2251,6 +2251,10 @@ pub(crate) struct ServeArgs {
     )]
     enable_vlm_prefix_cache: bool,
 
+    /// External prefix KV tier flags (`--external-prefix-*`, issue #3699).
+    #[command(flatten)]
+    external_prefix: mlxcel::distributed::external_prefix::config::ExternalPrefixArgs,
+
     /// Comma-separated list of allowed CORS origins (e.g.
     /// `https://app.example.com,https://admin.example.com`). When set,
     /// the server restricts cross-origin requests to exactly these origins
@@ -3253,6 +3257,20 @@ pub(crate) struct ServeArgs {
         value_name = "BYTES"
     )]
     max_image_decode_alloc_bytes: u64,
+
+    /// Per-request budget for decoded video frames, in bytes (issue #3879).
+    ///
+    /// Summed over every clip in one request at the decoded size, after each
+    /// native-video family downscales frames larger than its processor uses.
+    /// A request over the budget is refused with a 400 before ffmpeg starts.
+    /// Also reads `MLXCEL_VIDEO_MAX_DECODE_BYTES`.
+    #[arg(
+        long = "max-video-decode-bytes",
+        env = "MLXCEL_VIDEO_MAX_DECODE_BYTES",
+        default_value_t = mlxcel::server::DEFAULT_MAX_VIDEO_DECODE_BYTES,
+        value_name = "BYTES"
+    )]
+    max_video_decode_bytes: u64,
 
     /// Enable experimental elastic pipeline-parallel repartitioning.
     #[arg(long = "enable-elastic-pp", default_value_t = false)]

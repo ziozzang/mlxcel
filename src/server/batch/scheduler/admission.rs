@@ -115,6 +115,11 @@ impl BatchScheduler {
         cancelled: Arc<AtomicBool>,
         use_worker_token_bias: bool,
     ) {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let expanded_prompt_check =
+            crate::server::model_provider::AdmissionNotification::take_expanded_check(&mut options);
         // Prefer the ids tokenized on the request-dispatch thread (issue #633);
         // fall back to scheduler-side tokenization when the dispatcher had no
         // pre-tokenizer. `tokenize_prompt_for_generation` is the shared
@@ -503,6 +508,19 @@ impl BatchScheduler {
             },
         };
 
+        if let Some(mut check) = expanded_prompt_check
+            && !check.check(prompt_tokens.len())
+        {
+            self.engine
+                .model()
+                .discard_prepared_vlm_embeddings(vlm_embeddings);
+            self.prompt_cache_seq_ctx.remove(&seq_id);
+            self.release_sequence_caches(seq_id);
+            self.engine.model().clear_vlm_fallback_state();
+            let _ = response_tx.send(GenerateEvent::Error(check.message(prompt_tokens.len())));
+            return;
+        }
+
         // The unsigned server default represents full history with i32::MAX.
         // Once a visual-prefix request is bounded, use the sampler's incremental
         // full-history path instead of sorting the entire OCR output on each step.
@@ -736,13 +754,13 @@ impl BatchScheduler {
             structured: options.structured.clone(),
         };
 
-        if let Err(rejected) = self.prefill_queue.enqueue(seq) {
-            self.prompt_cache_seq_ctx.remove(&rejected.seq_id);
-            self.release_sequence_caches(rejected.seq_id);
-            let _ = rejected.response_tx.send(GenerateEvent::Error(
-                "Server busy: prefill queue full".to_string(),
-            ));
-        }
+        // External prefix tier (issue #3699): a request the store might
+        // extend past its local hit waits for the restore off the queue. With
+        // the tier off this returns the sequence untouched.
+        let Some(seq) = self.park_for_external_prefix(seq) else {
+            return;
+        };
+        self.enqueue_built_sequence(seq);
     }
 
     // ------------------------------------------------------------------

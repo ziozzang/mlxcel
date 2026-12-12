@@ -458,6 +458,7 @@ pub struct BatchScheduler {
     /// [`super::tick_policy::plan_budgeted_step`]. `None` (the default on
     /// every backend) keeps `decide_tick` unchanged.
     max_num_batched_tokens: Option<usize>,
+    budget_inactive_warned: Arc<AtomicBool>,
 
     /// The budgeted step [`Self::decide_action`] planned for this tick, taken
     /// by the run loop's `BudgetedStep` arm (issue #3670).
@@ -722,6 +723,11 @@ pub struct BatchScheduler {
     /// request layer again. Dropped automatically when the sequence is
     /// removed from the map on finish / error.
     prompt_cache_seq_ctx: std::collections::HashMap<SequenceId, PromptCacheRequestContext>,
+
+    /// External prefix tier (issue #3699): the shared runtime and the
+    /// requests parked on a restore. `None` (the default) leaves every hook
+    /// a single untaken branch.
+    external_prefix: Option<external_prefix::ExternalPrefixState>,
 
     /// Sequences whose completion snapshot was taken at the prompt boundary
     /// when their prefill finished (issue #3040), so the finish stores no
@@ -1199,6 +1205,10 @@ mod burst_donation;
 mod config;
 mod decode_graphs;
 mod decode_tick;
+pub(crate) mod external_prefix;
+mod external_prefix_attach;
+mod external_prefix_publish;
+mod external_prefix_restore;
 mod graph_pipeline;
 mod handoff;
 #[path = "../scheduler.rs"]
