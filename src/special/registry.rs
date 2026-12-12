@@ -765,6 +765,8 @@ fn compute_adapter_cache_salt(
         if let Some(ref p) = m.path {
             hash_file_sig(&mut hasher, p);
         }
+        m.intrinsic.hash(&mut hasher);
+        m.polarity.hash(&mut hasher);
         for pe in &m.params {
             pe.id.hash(&mut hasher);
             pe.weight.to_bits().hash(&mut hasher);
@@ -938,7 +940,7 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
 
         let mut resolved_monitors = Vec::new();
         for mb in &spec.monitors {
-            let path = if mb.params.is_empty() {
+            let path = if mb.params.is_empty() && mb.intrinsic.is_none() {
                 let lookup_key = mb.adapter.as_deref().unwrap_or(&mb.name);
                 Some(if let Some(entry) = config.adapters.get(lookup_key) {
                     PathBuf::from(&entry.path)
@@ -955,6 +957,8 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             resolved_monitors.push(super::monitor::ResolvedMonitorBinding {
                 label,
                 path,
+                intrinsic: mb.intrinsic.clone(),
+                polarity: mb.polarity.clone(),
                 params: mb.params.clone(),
                 sites: mb.sites.clone(),
                 threshold: mb.threshold,

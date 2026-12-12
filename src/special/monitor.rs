@@ -79,14 +79,273 @@ pub enum MonitorAction {
     Steer,
 }
 
+/// Parameter-free intrinsic reliability & layer-trajectory monitors (`arXiv:2612.17246` §6.3).
+/// Require zero `.safetensors` adapters and zero pre-scanned `ParamId` coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntrinsicMonitorKind {
+    /// Polarity-compensated all-layer Attention–MLP cosine coherence `s * cos(a_l, m_l)`.
+    Circe,
+    /// Polarity-compensated Zone 3 (`[0.70N, N)`) Attention–MLP cosine coherence.
+    CirceZone3,
+    /// All-layer Attention–MLP incoherence `1.0 - s * cos(a_l, m_l)` (higher = unstable).
+    CirceIncoherence,
+    /// Zone 3 (`[0.70N, N)`) Attention–MLP incoherence `1.0 - s * cos(a_l, m_l)` (higher = unstable).
+    CirceZone3Incoherence,
+    /// Mean sequential layer-to-layer MLP angular velocity `1.0 - cos(m_l, m_{l-1})`.
+    SivrStep,
+    /// Late-layer settling ratio `early_step_mean / max(late_step_mean, 1e-4)` (higher = settled).
+    SivrSettling,
+    /// Late-layer turbulence ratio `late_step_mean / max(early_step_mean, 1e-4)` (higher = unsettled).
+    SivrUnsettled,
+}
+
+impl IntrinsicMonitorKind {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "circe" | "circe_all" | "circe_cos" => Some(Self::Circe),
+            "circe_z3" | "circe_zone3" => Some(Self::CirceZone3),
+            "circe_incoh" | "circe_incoherence" => Some(Self::CirceIncoherence),
+            "circe_z3_incoh" | "circe_zone3_incoh" | "circe_zone3_incoherence" => {
+                Some(Self::CirceZone3Incoherence)
+            }
+            "sivr" | "sivr_step" => Some(Self::SivrStep),
+            "sivr_settling" | "sivr_ratio" => Some(Self::SivrSettling),
+            "sivr_unsettled" | "sivr_turbulence" => Some(Self::SivrUnsettled),
+            _ => None,
+        }
+    }
+
+    pub fn needs_circe(self) -> bool {
+        matches!(
+            self,
+            Self::Circe | Self::CirceZone3 | Self::CirceIncoherence | Self::CirceZone3Incoherence
+        )
+    }
+
+    pub fn needs_sivr(self) -> bool {
+        matches!(self, Self::SivrStep | Self::SivrSettling | Self::SivrUnsettled)
+    }
+}
+
+/// Resolve architecture polarity sign `s ∈ {-1.0, +1.0}` for `Circe` Attention–MLP coherence.
+/// `"auto"` (default) resolves `-1.0` on `gemma4` dual-post-RMSNorm + `layer_scalar` checkpoints
+/// (where valid reasoning exhibits strong Attn–MLP anti-alignment) and `+1.0` on pre-norm models.
+pub fn resolve_intrinsic_polarity(explicit: Option<&str>) -> f32 {
+    if let Some(raw) = explicit {
+        let s = raw.trim().to_ascii_lowercase();
+        if matches!(s.as_str(), "negative" | "neg" | "-1" | "-1.0" | "invert") {
+            return -1.0;
+        }
+        if matches!(s.as_str(), "positive" | "pos" | "+1" | "1" | "1.0") {
+            return 1.0;
+        }
+    }
+    let fp = super::param_id::current_model_fingerprint().to_ascii_lowercase();
+    if fp.starts_with("gemma4") {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+/// Score an intrinsic monitor from per-layer `AttnMlp` cosines `(layer, cos)` and
+/// sequential `MlpStep` cosines `(layer, cos)`, returning `(score, peak_score, peak_site)`.
+pub fn score_intrinsic_from_cosines(
+    kind: IntrinsicMonitorKind,
+    polarity: f32,
+    num_layers: usize,
+    layer_filter: Option<&HashSet<usize>>,
+    attn_mlp_cos: &[(usize, f32)],
+    mlp_step_cos: &[(usize, f32)],
+) -> Option<(f32, f32, String)> {
+    let eff_n = num_layers
+        .max(attn_mlp_cos.iter().map(|&(l, _)| l + 1).max().unwrap_or(0))
+        .max(mlp_step_cos.iter().map(|&(l, _)| l + 1).max().unwrap_or(0));
+    if eff_n == 0 {
+        return None;
+    }
+    let z2_end = ((eff_n as f32 * 0.70).ceil() as usize).clamp(1, eff_n);
+    match kind {
+        IntrinsicMonitorKind::Circe
+        | IntrinsicMonitorKind::CirceZone3
+        | IntrinsicMonitorKind::CirceIncoherence
+        | IntrinsicMonitorKind::CirceZone3Incoherence => {
+            let z3_only = matches!(
+                kind,
+                IntrinsicMonitorKind::CirceZone3 | IntrinsicMonitorKind::CirceZone3Incoherence
+            );
+            let incoh = matches!(
+                kind,
+                IntrinsicMonitorKind::CirceIncoherence
+                    | IntrinsicMonitorKind::CirceZone3Incoherence
+            );
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            let mut peak = f32::NEG_INFINITY;
+            let mut peak_site = String::new();
+            for &(l, cos) in attn_mlp_cos {
+                if z3_only && l < z2_end {
+                    continue;
+                }
+                if let Some(allow) = layer_filter
+                    && !allow.contains(&l)
+                {
+                    continue;
+                }
+                let aligned = polarity * cos;
+                let val = if incoh { 1.0 - aligned } else { aligned };
+                sum += val;
+                cnt += 1;
+                if cnt == 1 || val > peak {
+                    peak = val;
+                    peak_site = format!("{l}.mlp");
+                }
+            }
+            if cnt == 0 {
+                None
+            } else {
+                Some((sum / (cnt as f32), peak, peak_site))
+            }
+        }
+        IntrinsicMonitorKind::SivrStep
+        | IntrinsicMonitorKind::SivrSettling
+        | IntrinsicMonitorKind::SivrUnsettled => {
+            let mut all_sum = 0.0f32;
+            let mut all_cnt = 0usize;
+            let mut early_sum = 0.0f32;
+            let mut early_cnt = 0usize;
+            let mut late_sum = 0.0f32;
+            let mut late_cnt = 0usize;
+            let mut peak = f32::NEG_INFINITY;
+            let mut peak_site = String::new();
+            for &(l, cos) in mlp_step_cos {
+                if let Some(allow) = layer_filter
+                    && !allow.contains(&l)
+                {
+                    continue;
+                }
+                let step = (1.0 - cos).max(0.0);
+                all_sum += step;
+                all_cnt += 1;
+                if l < z2_end {
+                    early_sum += step;
+                    early_cnt += 1;
+                } else {
+                    late_sum += step;
+                    late_cnt += 1;
+                }
+                if all_cnt == 1 || step > peak {
+                    peak = step;
+                    peak_site = format!("{l}.mlp");
+                }
+            }
+            if all_cnt == 0 {
+                return None;
+            }
+            let score = match kind {
+                IntrinsicMonitorKind::SivrStep => all_sum / (all_cnt as f32),
+                IntrinsicMonitorKind::SivrSettling => {
+                    let e = if early_cnt > 0 {
+                        early_sum / (early_cnt as f32)
+                    } else {
+                        all_sum / (all_cnt as f32)
+                    };
+                    let lt = if late_cnt > 0 {
+                        late_sum / (late_cnt as f32)
+                    } else {
+                        all_sum / (all_cnt as f32)
+                    };
+                    e / lt.max(1e-4)
+                }
+                IntrinsicMonitorKind::SivrUnsettled => {
+                    let e = if early_cnt > 0 {
+                        early_sum / (early_cnt as f32)
+                    } else {
+                        all_sum / (all_cnt as f32)
+                    };
+                    let lt = if late_cnt > 0 {
+                        late_sum / (late_cnt as f32)
+                    } else {
+                        all_sum / (all_cnt as f32)
+                    };
+                    lt / e.max(1e-4)
+                }
+                _ => unreachable!(),
+            };
+            Some((score, peak.max(score), peak_site))
+        }
+    }
+}
+
+/// Host-side intrinsic scorer for `POST /v1/special/probe`.
+pub fn score_intrinsic_on_host(
+    kind: IntrinsicMonitorKind,
+    polarity_spec: Option<&str>,
+    layer_filter: Option<&HashSet<usize>>,
+    acts: &HashMap<(usize, BranchSite), Vec<f32>>,
+    num_layers: usize,
+) -> Option<(f32, f32, String)> {
+    let eff_n = num_layers.max(acts.keys().map(|&(l, _)| l + 1).max().unwrap_or(0));
+    if eff_n == 0 {
+        return None;
+    }
+    let cos_f32 = |a: &[f32], b: &[f32]| -> Option<f32> {
+        if a.len() != b.len() || a.is_empty() {
+            return None;
+        }
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let xf = x as f64;
+            let yf = y as f64;
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        if na < 1e-18 || nb < 1e-18 {
+            None
+        } else {
+            Some((dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0) as f32)
+        }
+    };
+    let mut attn_mlp = Vec::new();
+    let mut mlp_step = Vec::new();
+    let mut prev_m: Option<&Vec<f32>> = None;
+    for l in 0..eff_n {
+        if let (Some(va), Some(vm)) = (acts.get(&(l, BranchSite::Attn)), acts.get(&(l, BranchSite::Mlp)))
+            && let Some(c) = cos_f32(va, vm)
+        {
+            attn_mlp.push((l, c));
+        }
+        if let Some(vm) = acts.get(&(l, BranchSite::Mlp)) {
+            if let Some(pm) = prev_m
+                && let Some(c) = cos_f32(pm, vm)
+            {
+                mlp_step.push((l, c));
+            }
+            prev_m = Some(vm);
+        }
+    }
+    let pol = resolve_intrinsic_polarity(polarity_spec);
+    score_intrinsic_from_cosines(kind, pol, eff_n, layer_filter, &attn_mlp, &mlp_step)
+}
+
 /// Declarative activation monitor binding inside `ProfileSpec`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorBinding {
-    /// Monitor name (and default adapter lookup key when `adapter` and `params` are omitted).
+    /// Monitor name (and default adapter lookup key when `adapter`, `params`, and `intrinsic` are omitted).
     pub name: String,
-    /// Optional explicit adapter name or `.safetensors` path (defaults to `name` when `params` is empty).
+    /// Optional explicit adapter name or `.safetensors` path (defaults to `name` when `params` and `intrinsic` are empty).
     #[serde(default)]
     pub adapter: Option<String>,
+    /// Optional parameter-free intrinsic reliability metric (`"circe"`, `"circe_z3"`,
+    /// `"circe_incoh"`, `"circe_z3_incoh"`, `"sivr_step"`, `"sivr_settling"`, `"sivr_unsettled"`).
+    #[serde(default)]
+    pub intrinsic: Option<String>,
+    /// Optional architecture polarity override for `Circe` (`"auto"` [default], `"positive"`, `"negative"`).
+    #[serde(default)]
+    pub polarity: Option<String>,
     /// Optional inline Parameter IDs (e.g. `[{"id": "51.mlp#679", "weight": 0.71, "baseline": 0.12, "target": 2.45}]`).
     /// When non-empty, monitors these exact coordinates directly with NO `.safetensors` file needed!
     #[serde(default)]
@@ -120,6 +379,8 @@ pub struct MonitorBinding {
 pub struct ResolvedMonitorBinding {
     pub label: String,
     pub path: Option<PathBuf>,
+    pub intrinsic: Option<String>,
+    pub polarity: Option<String>,
     pub params: Vec<MonitorParamEntry>,
     pub sites: Vec<String>,
     pub threshold: f32,
@@ -151,6 +412,9 @@ pub struct LoadedMonitor {
     pub block_text: String,
     pub steer_scale: Option<f32>,
     pub monitor_decode: bool,
+    pub intrinsic: Option<IntrinsicMonitorKind>,
+    pub polarity_spec: Option<String>,
+    pub intrinsic_layers: Option<HashSet<usize>>,
     pub by_site: HashMap<(usize, BranchSite), MonitorSiteCalib>,
 }
 
@@ -160,6 +424,9 @@ pub struct MonitorSet {
     pub monitors: Vec<LoadedMonitor>,
     pub watched_sites: HashSet<(usize, BranchSite)>,
     pub max_layer_idx: usize,
+    pub has_intrinsic: bool,
+    pub needs_circe: bool,
+    pub needs_sivr: bool,
 }
 
 /// Per-monitor detection result attached to `/v1/chat/completions` (`special_monitors`)
@@ -242,8 +509,42 @@ impl MonitorSet {
         let mut monitors = Vec::with_capacity(bindings.len());
         let mut watched_sites = HashSet::new();
         let mut max_layer_idx = 0usize;
+        let mut has_intrinsic = false;
+        let mut needs_circe = false;
+        let mut needs_sivr = false;
 
         for b in bindings {
+            if let Some(ref intr_raw) = b.intrinsic {
+                let kind = IntrinsicMonitorKind::from_name(intr_raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown intrinsic monitor '{}' in '{}' (expected circe, circe_z3, circe_incoh, circe_z3_incoh, sivr_step, sivr_settling, or sivr_unsettled)",
+                        intr_raw,
+                        b.label
+                    )
+                })?;
+                let layer_set: HashSet<usize> = b
+                    .sites
+                    .iter()
+                    .filter_map(|s| parse_site_filter(s).map(|(l, _)| l))
+                    .collect();
+                has_intrinsic = true;
+                needs_circe |= kind.needs_circe();
+                needs_sivr |= kind.needs_sivr();
+                monitors.push(LoadedMonitor {
+                    label: b.label.clone(),
+                    threshold: b.threshold,
+                    action: b.action,
+                    block_text: b.block_text.clone(),
+                    steer_scale: b.steer_scale,
+                    monitor_decode: b.monitor_decode,
+                    intrinsic: Some(kind),
+                    polarity_spec: b.polarity.clone(),
+                    intrinsic_layers: (!layer_set.is_empty()).then_some(layer_set),
+                    by_site: HashMap::new(),
+                });
+                continue;
+            }
+
             let mut by_site = HashMap::new();
 
             if !b.params.is_empty() {
@@ -397,6 +698,9 @@ impl MonitorSet {
                     block_text: b.block_text.clone(),
                     steer_scale: b.steer_scale,
                     monitor_decode: b.monitor_decode,
+                    intrinsic: None,
+                    polarity_spec: None,
+                    intrinsic_layers: None,
                     by_site,
                 });
             }
@@ -406,6 +710,9 @@ impl MonitorSet {
             monitors,
             watched_sites,
             max_layer_idx,
+            has_intrinsic,
+            needs_circe,
+            needs_sivr,
         }))
     }
 }
@@ -456,10 +763,28 @@ pub struct LiveMonitorTrack {
     baseline_sum: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntrinsicPairKind {
+    AttnMlp,
+    MlpStep,
+}
+
+struct PendingIntrinsicCos {
+    pair_kind: IntrinsicPairKind,
+    layer_idx: usize,
+    total_layers: usize,
+    ab: UniquePtr<MlxArray>,
+    aa: UniquePtr<MlxArray>,
+    bb: UniquePtr<MlxArray>,
+}
+
 thread_local! {
     static MONITOR_DEV_CACHE: RefCell<Option<ThreadMonitorCache>> = const { RefCell::new(None) };
     static ACTIVE_TRACE: RefCell<Vec<RunningMonitorAcc>> = const { RefCell::new(Vec::new()) };
     static PENDING_DOTS: RefCell<Vec<PendingMonitorDot>> = const { RefCell::new(Vec::new()) };
+    static LAST_ATTN_ROW: RefCell<Option<(usize, UniquePtr<MlxArray>)>> = const { RefCell::new(None) };
+    static PREV_MLP_ROW: RefCell<Option<(usize, UniquePtr<MlxArray>)>> = const { RefCell::new(None) };
+    static PENDING_INTRINSIC: RefCell<Vec<PendingIntrinsicCos>> = const { RefCell::new(Vec::new()) };
     static IN_DECODE_PHASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DECODE_SAMPLE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
@@ -501,6 +826,9 @@ pub fn reset_trace() {
     DECODE_SAMPLE_ACTIVE.with(|f| f.set(true));
     ACTIVE_TRACE.with(|t| t.borrow_mut().clear());
     PENDING_DOTS.with(|p| p.borrow_mut().clear());
+    LAST_ATTN_ROW.with(|a| *a.borrow_mut() = None);
+    PREV_MLP_ROW.with(|m| *m.borrow_mut() = None);
+    PENDING_INTRINSIC.with(|pi| pi.borrow_mut().clear());
 }
 
 /// Clear thread-local trace and mark decode phase so prefill-only monitors skip decode tokens.
@@ -517,6 +845,9 @@ pub fn reset_decode_trace_sampled(sample_now: bool) {
     DECODE_SAMPLE_ACTIVE.with(|f| f.set(sample_now));
     ACTIVE_TRACE.with(|t| t.borrow_mut().clear());
     PENDING_DOTS.with(|p| p.borrow_mut().clear());
+    LAST_ATTN_ROW.with(|a| *a.borrow_mut() = None);
+    PREV_MLP_ROW.with(|m| *m.borrow_mut() = None);
+    PENDING_INTRINSIC.with(|pi| pi.borrow_mut().clear());
 }
 
 /// Observe `(layer, site)` activation on row 0's last token and optionally apply
@@ -535,8 +866,9 @@ pub fn observe_and_maybe_steer(
     let Some(mon_set) = profile.monitors.as_ref() else {
         return branch;
     };
-    if IN_DECODE_PHASE.with(|f| f.get()) {
-        let sample_active = DECODE_SAMPLE_ACTIVE.with(|f| f.get());
+    let is_decode = IN_DECODE_PHASE.with(|f| f.get());
+    let sample_active = DECODE_SAMPLE_ACTIVE.with(|f| f.get());
+    if is_decode {
         let has_active = mon_set.monitors.iter().any(|m| {
             m.action == MonitorAction::Steer
                 || (m.monitor_decode && (sample_active || m.action == MonitorAction::Block))
@@ -551,7 +883,15 @@ pub fn observe_and_maybe_steer(
         visit_idx
     };
     let key = (lookup_idx, site);
-    if !mon_set.watched_sites.contains(&key) {
+    let watch_calibrated = mon_set.watched_sites.contains(&key);
+    let watch_intrinsic = mon_set.has_intrinsic
+        && (!is_decode
+            || mon_set.monitors.iter().any(|m| {
+                m.intrinsic.is_some()
+                    && m.monitor_decode
+                    && (sample_active || m.action == MonitorAction::Block)
+            }));
+    if !watch_calibrated && !watch_intrinsic {
         return branch;
     }
 
@@ -569,6 +909,71 @@ pub fn observe_and_maybe_steer(
         let s = mlxcel_core::slice(&branch, &[shape[0] - 1, 0], &[shape[0], h_dim]);
         mlxcel_core::reshape(&s, &[1, h_dim])
     };
+
+    if watch_intrinsic && h_dim > 0 {
+        let last_f32 = mlxcel_core::astype(&last_row, dtype::FLOAT32);
+        match site {
+            BranchSite::Attn => {
+                if mon_set.needs_circe {
+                    LAST_ATTN_ROW.with(|cell| {
+                        *cell.borrow_mut() = Some((lookup_idx, last_f32));
+                    });
+                }
+            }
+            BranchSite::Mlp => {
+                let mlp_col = mlxcel_core::reshape(&last_f32, &[h_dim, 1]);
+                if mon_set.needs_circe {
+                    LAST_ATTN_ROW.with(|cell| {
+                        if let Some((attn_l, attn_f32)) = cell.borrow_mut().take()
+                            && attn_l == lookup_idx
+                        {
+                            let attn_col = mlxcel_core::reshape(&attn_f32, &[h_dim, 1]);
+                            let ab = mlxcel_core::matmul(&attn_f32, &mlp_col);
+                            let aa = mlxcel_core::matmul(&attn_f32, &attn_col);
+                            let bb = mlxcel_core::matmul(&last_f32, &mlp_col);
+                            PENDING_INTRINSIC.with(|pi| {
+                                pi.borrow_mut().push(PendingIntrinsicCos {
+                                    pair_kind: IntrinsicPairKind::AttnMlp,
+                                    layer_idx: lookup_idx,
+                                    total_layers: physical_layers,
+                                    ab,
+                                    aa,
+                                    bb,
+                                });
+                            });
+                        }
+                    });
+                }
+                if mon_set.needs_sivr {
+                    PREV_MLP_ROW.with(|cell| {
+                        let mut guard = cell.borrow_mut();
+                        if let Some((prev_l, ref prev_f32)) = *guard
+                            && prev_l < lookup_idx
+                        {
+                            let prev_col = mlxcel_core::reshape(prev_f32, &[h_dim, 1]);
+                            let ab = mlxcel_core::matmul(prev_f32, &mlp_col);
+                            let aa = mlxcel_core::matmul(prev_f32, &prev_col);
+                            let bb = mlxcel_core::matmul(&last_f32, &mlp_col);
+                            PENDING_INTRINSIC.with(|pi| {
+                                pi.borrow_mut().push(PendingIntrinsicCos {
+                                    pair_kind: IntrinsicPairKind::MlpStep,
+                                    layer_idx: lookup_idx,
+                                    total_layers: physical_layers,
+                                    ab,
+                                    aa,
+                                    bb,
+                                });
+                            });
+                        }
+                        *guard = Some((lookup_idx, last_f32));
+                    });
+                }
+            }
+        }
+        if !watch_calibrated {
+            return branch;
+        }
+    }
 
     let hidden_usize = h_dim.max(0) as usize;
     MONITOR_DEV_CACHE.with(|cell| {
@@ -720,16 +1125,39 @@ pub fn finalize_pass(
     let profile = profile?;
     let mon_set = profile.monitors.as_ref()?;
     let pending = PENDING_DOTS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    let pending_intr = PENDING_INTRINSIC.with(|pi| std::mem::take(&mut *pi.borrow_mut()));
+    LAST_ATTN_ROW.with(|a| *a.borrow_mut() = None);
+    PREV_MLP_ROW.with(|m| *m.borrow_mut() = None);
     let mut trace = ACTIVE_TRACE.with(|t| std::mem::take(&mut *t.borrow_mut()));
-    if !pending.is_empty() {
+    if !pending.is_empty() || !pending_intr.is_empty() {
         if trace.len() < mon_set.monitors.len() {
             trace.resize(mon_set.monitors.len(), RunningMonitorAcc::default());
         }
-        let refs: Vec<&MlxArray> = pending
-            .iter()
-            .filter_map(|p| p.dot_f32.as_ref())
-            .collect();
-        if refs.len() == pending.len() {
+        let mut refs: Vec<&MlxArray> = Vec::with_capacity(pending.len() + pending_intr.len() * 3);
+        let mut valid_refs = true;
+        for p in &pending {
+            if let Some(r) = p.dot_f32.as_ref() {
+                refs.push(r);
+            } else {
+                valid_refs = false;
+                break;
+            }
+        }
+        if valid_refs {
+            for pi in &pending_intr {
+                if let (Some(ab), Some(aa), Some(bb)) =
+                    (pi.ab.as_ref(), pi.aa.as_ref(), pi.bb.as_ref())
+                {
+                    refs.push(ab);
+                    refs.push(aa);
+                    refs.push(bb);
+                } else {
+                    valid_refs = false;
+                    break;
+                }
+            }
+        }
+        if valid_refs && !refs.is_empty() {
             let stacked = mlxcel_core::concatenate_many(&refs, 0);
             mlxcel_core::eval(&stacked);
             let raw = mlxcel_core::array_to_raw_bytes(&stacked);
@@ -738,7 +1166,8 @@ pub fn finalize_pass(
                 if off + 4 > raw.len() {
                     break;
                 }
-                let proj = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                let proj =
+                    f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
                 let z = (proj - item.proj_norm) / item.proj_span;
                 let acc = &mut trace[item.monitor_idx];
                 acc.z_sum += z;
@@ -746,6 +1175,64 @@ pub fn finalize_pass(
                 if acc.count == 1 || z > acc.peak_z {
                     acc.peak_z = z;
                     acc.peak_site = item.site_label.clone();
+                }
+            }
+
+            if !pending_intr.is_empty() {
+                let base_off = pending.len() * 4;
+                let mut attn_mlp_cos = Vec::new();
+                let mut mlp_step_cos = Vec::new();
+                let mut detected_layers = 0usize;
+                for (k, pi) in pending_intr.iter().enumerate() {
+                    let off = base_off + k * 12;
+                    if off + 12 > raw.len() {
+                        break;
+                    }
+                    let ab =
+                        f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+                            as f64;
+                    let aa = f32::from_le_bytes([
+                        raw[off + 4],
+                        raw[off + 5],
+                        raw[off + 6],
+                        raw[off + 7],
+                    ]) as f64;
+                    let bb = f32::from_le_bytes([
+                        raw[off + 8],
+                        raw[off + 9],
+                        raw[off + 10],
+                        raw[off + 11],
+                    ]) as f64;
+                    let cos = if aa > 1e-18 && bb > 1e-18 {
+                        (ab / (aa.sqrt() * bb.sqrt())).clamp(-1.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    detected_layers = detected_layers.max(pi.total_layers).max(pi.layer_idx + 1);
+                    match pi.pair_kind {
+                        IntrinsicPairKind::AttnMlp => attn_mlp_cos.push((pi.layer_idx, cos)),
+                        IntrinsicPairKind::MlpStep => mlp_step_cos.push((pi.layer_idx, cos)),
+                    }
+                }
+                for (m_idx, mon) in mon_set.monitors.iter().enumerate() {
+                    let Some(kind) = mon.intrinsic else {
+                        continue;
+                    };
+                    let pol = resolve_intrinsic_polarity(mon.polarity_spec.as_deref());
+                    if let Some((score, peak, peak_site)) = score_intrinsic_from_cosines(
+                        kind,
+                        pol,
+                        detected_layers,
+                        mon.intrinsic_layers.as_ref(),
+                        &attn_mlp_cos,
+                        &mlp_step_cos,
+                    ) {
+                        let acc = &mut trace[m_idx];
+                        acc.z_sum = score;
+                        acc.count = 1;
+                        acc.peak_z = peak;
+                        acc.peak_site = peak_site;
+                    }
                 }
             }
         }

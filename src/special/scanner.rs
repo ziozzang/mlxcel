@@ -133,6 +133,17 @@ pub struct ScanRequest {
     /// so the discovered concept is orthogonal (zero cross-talk).
     #[serde(default)]
     pub orthogonalize_against: Vec<String>,
+    /// Optional preservation anchor prompts (`arXiv:2612.17246` §4.3/§5.4 Runtime Null-Space
+    /// Projection): projects discovered site directions onto `Null(U_{ℓ,s}^T)` without mutating
+    /// base model weights.
+    #[serde(default)]
+    pub nullspace_preserve_prompts: Vec<String>,
+    /// Basis mode for `nullspace_preserve_prompts`: `"raw"` (default), `"contrast_pairs"`, or `"centered"`.
+    #[serde(default)]
+    pub nullspace_mode: Option<String>,
+    /// Optional rank cap on the per-site null-space basis `U_{ℓ,s}`.
+    #[serde(default)]
+    pub nullspace_max_rank: Option<usize>,
     /// Fraction of contrast prompts held out for automatic AUROC/gap validation (default `0.25`).
     #[serde(default = "default_holdout_ratio")]
     pub holdout_ratio: f32,
@@ -508,6 +519,8 @@ pub struct ScanDiagnosis {
     pub heldout_inline_auroc: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heldout_inline_gap: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nullspace_rank_mean: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1959,6 +1972,181 @@ pub(crate) fn collect_audio_activations_full(
     })
 }
 
+pub(crate) struct ImageActivationBundle {
+    pub total_tokens: usize,
+    pub num_image_tokens: usize,
+    pub last_token_acts: HashMap<(usize, BranchSite), Vec<f32>>,
+    pub image_span_acts: HashMap<(usize, BranchSite), Vec<f32>>,
+}
+
+pub(crate) fn decode_image_source(src: &str) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    let trimmed = src.trim();
+    if trimmed.is_empty() {
+        bail!("empty image source string");
+    }
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (_, b64_part) = rest
+            .split_once(',')
+            .ok_or_else(|| anyhow::anyhow!("malformed data: image URI"))?;
+        return base64::engine::general_purpose::STANDARD
+            .decode(b64_part.trim())
+            .context("failed to decode base64 data URI image");
+    }
+    if let Some(p) = trimmed.strip_prefix("file://") {
+        return std::fs::read(p).with_context(|| format!("failed to read image file '{p}'"));
+    }
+    if (trimmed.starts_with('/')
+        || trimmed.ends_with(".png")
+        || trimmed.ends_with(".jpg")
+        || trimmed.ends_with(".jpeg")
+        || trimmed.ends_with(".webp"))
+        && std::path::Path::new(trimmed).exists()
+    {
+        return std::fs::read(trimmed)
+            .with_context(|| format!("failed to read image file '{trimmed}'"));
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .context("failed to decode base64 image")
+}
+
+pub(crate) fn collect_image_activations_full(
+    model: &LoadedModel,
+    tokenizer: &MlxcelTokenizer,
+    prompt: &str,
+    image_src: &str,
+    no_think: bool,
+    prompt_template: Option<&str>,
+    raw_mode: bool,
+    image_soft_tokens: Option<usize>,
+) -> Result<ImageActivationBundle> {
+    use mlxcel_core::cache::LayerStateForward;
+    use mlxcel_core::generate::LanguageModel;
+
+    if !model.is_vlm() {
+        bail!("white-box image probing requires a loaded VLM checkpoint");
+    }
+    let img_bytes = decode_image_source(image_src)?;
+    let mut img = image::ImageReader::new(std::io::Cursor::new(&img_bytes))
+        .with_guessed_format()
+        .context("failed to guess image format")?
+        .decode()
+        .context("failed to decode image bytes")?;
+    crate::multimodal::image_orientation::turn_upright(&mut img, &img_bytes);
+    let decoded_images = vec![img];
+    let mut prompt_tokens = encode_prompt(tokenizer, prompt, no_think, prompt_template, raw_mode)?;
+
+    // For Gemma-4 VLM / Unified chat prompts without an explicit `<|image|>` token, insert a
+    // single `image_token_id` right after the user-turn header (`<bos><|turn>user\n`) so
+    // `expand_gemma4_image_tokens` places `<boi><image>*N<eoi>` inside the user turn identically
+    // to the checkpoint's Jinja chat template.
+    let gemma4_img_ids = match model {
+        LoadedModel::Gemma4VLM(vl) => Some((vl.image_token_id, vl.boi_token_id)),
+        LoadedModel::Gemma4Unified(u) => Some((u.image_token_id, u.boi_token_id)),
+        _ => None,
+    };
+    if !raw_mode
+        && let Some((img_tok, boi_tok)) = gemma4_img_ids
+        && !prompt_tokens.contains(&img_tok)
+        && !prompt_tokens.contains(&boi_tok)
+    {
+        let hdr_a = encode_prompt(tokenizer, "ALPHA_IMG_ANCHOR", no_think, prompt_template, false)?;
+        let hdr_b = encode_prompt(tokenizer, "BETA_IMG_ANCHOR", no_think, prompt_template, false)?;
+        let user_hdr_len = hdr_a
+            .iter()
+            .zip(hdr_b.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let insert_pos = if user_hdr_len > 0 && user_hdr_len <= prompt_tokens.len() {
+            user_hdr_len
+        } else {
+            1.min(prompt_tokens.len())
+        };
+        prompt_tokens.insert(insert_pos, img_tok);
+    }
+
+    let pre_expand_len = prompt_tokens.len();
+    let prepared = crate::vlm_runtime::prepare_vlm_embeddings_with_budget(
+        model,
+        &mut prompt_tokens,
+        prompt,
+        &decoded_images,
+        image_soft_tokens,
+        |text, add_special| {
+            tokenizer
+                .encode(text, add_special)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| t as i32)
+                .collect()
+        },
+    )?
+    .ok_or_else(|| anyhow::anyhow!("VLM runtime returned None for image input"))?;
+
+    let image_span = if let Some((img_tok, _)) = gemma4_img_ids {
+        let s = prompt_tokens.iter().position(|&t| t == img_tok);
+        let e = prompt_tokens.iter().rposition(|&t| t == img_tok).map(|p| p + 1);
+        s.zip(e)
+    } else if let Some(qwen) = crate::vlm_runtime::qwen_video_runtime(model) {
+        let img_tok = qwen.prompt_info().image_token_id;
+        let s = prompt_tokens.iter().position(|&t| t == img_tok);
+        let e = prompt_tokens.iter().rposition(|&t| t == img_tok).map(|p| p + 1);
+        s.zip(e)
+    } else {
+        None
+    };
+    let num_image_tokens = image_span
+        .map(|(s, e)| e.saturating_sub(s))
+        .unwrap_or_else(|| prompt_tokens.len().saturating_sub(pre_expand_len))
+        .max(1);
+
+    let total_tokens = prompt_tokens.len();
+    let input_ids_arr = mlxcel_core::from_slice_i32(&prompt_tokens, &[1, total_tokens as i32]);
+    let _guard = enter_collect_hook_with_span(image_span);
+    let mut layers = model
+        .make_layer_state()
+        .ok_or_else(|| anyhow::anyhow!("VLM missing LayerState for image probing"))?;
+    let req_fwd = LayerStateForward {
+        input_ids: &input_ids_arr,
+        input_embeddings: Some(&prepared.embeddings.inputs_embeds),
+        mask: prepared
+            .embeddings
+            .attention_mask_4d
+            .as_ref()
+            .and_then(|v| v.as_ref()),
+        last_pos: None,
+        seq_ids: None,
+    };
+    let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;
+    let logits = model
+        .forward_layer_state(&req_fwd, std::slice::from_mut(&mut slice))
+        .map_err(|e| anyhow::anyhow!("image probe forward_layer_state failed: {e}"))?;
+    mlxcel_core::eval(&logits);
+    let (last_token_acts, image_span_acts) = take_collected_both_activations();
+
+    if let Some((max_l, h)) = last_token_acts
+        .iter()
+        .fold(None::<(usize, usize)>, |acc, ((l, _), v)| {
+            let nl = l + 1;
+            let nh = v.len();
+            match acc {
+                Some((al, ah)) => Some((al.max(nl), ah.max(nh))),
+                None => Some((nl, nh)),
+            }
+        })
+    {
+        observe_runtime_geometry(max_l, h);
+    }
+
+    Ok(ImageActivationBundle {
+        total_tokens,
+        num_image_tokens,
+        last_token_acts,
+        image_span_acts,
+    })
+}
+
 pub(crate) fn log_softmax_f32(logits: &[f32]) -> Vec<f32> {
     let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let sum_exp: f64 = logits.iter().map(|&x| ((x - max_v) as f64).exp()).sum();
@@ -2557,6 +2745,51 @@ fn execute_contrast_scan(
         .filter_map(|name| load_adapter_directions(name))
         .collect();
 
+    // Optional runtime Null-Space Projection basis `U_{ℓ,s}` (`arXiv:2612.17246` §4.3/§5.4)
+    let mut nullspace_by_site: HashMap<(usize, BranchSite), Vec<Vec<f64>>> = HashMap::new();
+    let mut nullspace_rank_mean: Option<f32> = None;
+    if !req.nullspace_preserve_prompts.is_empty() && hidden_size > 0 {
+        let mut raw_ns: HashMap<(usize, BranchSite), Vec<Vec<f32>>> = HashMap::new();
+        for pp in &req.nullspace_preserve_prompts {
+            let pt = pp.trim();
+            if pt.is_empty() {
+                continue;
+            }
+            let ptoks = encode_prompt(
+                tokenizer,
+                pt,
+                req.no_think,
+                req.prompt_template.as_deref(),
+                req.raw_mode,
+            )?;
+            let pacts = collect_prompt_activations(model, &ptoks)?;
+            for (k, v) in pacts {
+                if v.len() == hidden_size {
+                    raw_ns.entry(k).or_default().push(v);
+                }
+            }
+        }
+        let ns_mode = req.nullspace_mode.as_deref().unwrap_or("raw");
+        let mut rank_sum = 0usize;
+        let mut site_cnt = 0usize;
+        for (k, vecs) in &raw_ns {
+            let basis = super::virtual_engram::build_mgs_orthonormal_basis(
+                vecs,
+                hidden_size,
+                ns_mode,
+                req.nullspace_max_rank,
+            );
+            rank_sum += basis.len();
+            site_cnt += 1;
+            if !basis.is_empty() {
+                nullspace_by_site.insert(*k, basis);
+            }
+        }
+        if site_cnt > 0 {
+            nullspace_rank_mean = Some((rank_sum as f32) / (site_cnt as f32));
+        }
+    }
+
     let pc = pos_count as f64;
     let nc = neg_count as f64;
     let fp = current_model_fingerprint();
@@ -2618,6 +2851,9 @@ fn execute_contrast_scan(
                     diff[i] -= dot * (u[i] as f64);
                 }
             }
+        }
+        if let Some(ns_basis) = nullspace_by_site.get(key) {
+            let _ = super::virtual_engram::project_vec_f64_nullspace(&mut diff, ns_basis);
         }
 
         // Per-channel SNR + site energy concentration
@@ -2935,6 +3171,8 @@ fn execute_contrast_scan(
         monitor: MonitorBinding {
             name: mon_name,
             adapter: None,
+            intrinsic: None,
+            polarity: None,
             params: ready_monitor_params,
             label: None,
             sites: Vec::new(),
@@ -3001,6 +3239,7 @@ fn execute_contrast_scan(
             heldout_gap,
             heldout_inline_auroc,
             heldout_inline_gap,
+            nullspace_rank_mean,
         },
         top_params,
         top_sites,
@@ -3198,6 +3437,8 @@ fn execute_xray_scan(
             monitor: MonitorBinding {
                 name: "xray_outlier_watch".to_string(),
                 adapter: None,
+                intrinsic: None,
+                polarity: None,
                 params: top_params
                     .iter()
                     .take(inline_n)
@@ -3261,6 +3502,7 @@ fn execute_xray_scan(
             heldout_gap: None,
             heldout_inline_auroc: None,
             heldout_inline_gap: None,
+            nullspace_rank_mean: None,
         },
         top_params,
         top_sites: Vec::new(),

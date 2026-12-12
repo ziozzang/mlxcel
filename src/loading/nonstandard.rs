@@ -41,6 +41,9 @@ pub(crate) fn try_load_nonstandard_model_from_dir(
         ModelType::MuseGlimmer => Some(LoadedModel::MuseGlimmer(super::load_muse_glimmer_text(
             model_path,
         )?)),
+        ModelType::Kanana2O => Some(LoadedModel::Kanana2O(
+            models::Kanana2OTextModel::load_wrapper(model_path).map_err(anyhow::Error::msg)?,
+        )),
         ModelType::Qwen35 => Some(
             super::load_pair_from_dir(path_str, models::Qwen35Model::load)
                 .map(LoadedModel::Qwen35)?,

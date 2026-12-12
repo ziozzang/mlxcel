@@ -318,6 +318,8 @@ pub fn execute_compile_profile(
             monitors.push(MonitorBinding {
                 name: name.to_string(),
                 adapter: Some(name.to_string()),
+                intrinsic: None,
+                polarity: None,
                 label: Some(name.to_string()),
                 params: Vec::new(),
                 sites: Vec::new(),

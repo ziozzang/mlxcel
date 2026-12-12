@@ -100,6 +100,24 @@ pub struct VirtualEngramSpec {
     /// Whether to also watch and inject on single-token decode steps (default `true`).
     #[serde(default = "default_true")]
     pub inject_on_decode: bool,
+    /// Optional preservation anchor prompts (`arXiv:2612.17246` §4.3 & §5.4 Runtime Null-Space
+    /// Projection / `AlphaEdit`-without-weight-mutation). When non-empty, each site's runtime
+    /// residual vector `δ_{ℓ,s}` is projected onto the orthogonal complement of the Modified
+    /// Gram-Schmidt basis `U_{ℓ,s}` spanned by these prompts (`U_{ℓ,s}^T δ_{ℓ,s}^⊥ = 0`),
+    /// guaranteeing exact zero linear interference along preserved directions without modifying
+    /// a single base-model weight parameter.
+    #[serde(default)]
+    pub nullspace_preserve_prompts: Vec<String>,
+    /// Basis construction mode for `nullspace_preserve_prompts`:
+    /// - `"raw"` (default): orthonormalize raw activation vectors `h_{ℓ,s}(p_i)` (`h(p_i) · δ^⊥ = 0`).
+    /// - `"contrast_pairs"`: orthonormalize consecutive prompt differences `h(p_{2k}) - h(p_{2k+1})`
+    ///   so preserved domain contrast axes experience exact `0.0` cross-talk.
+    /// - `"centered"`: orthonormalize mean-centered vectors `h(p_i) - μ`.
+    #[serde(default)]
+    pub nullspace_mode: Option<String>,
+    /// Optional rank cap `r` on the per-site preservation basis `U_{ℓ,s}`.
+    #[serde(default)]
+    pub nullspace_max_rank: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +184,8 @@ pub struct CompiledVirtualEngram {
     pub target_site_labels: Vec<String>,
     pub num_layers_detected: usize,
     pub hidden_size_detected: usize,
+    pub nullspace_rank_mean: f32,
+    pub nullspace_retained_norm_ratio: f32,
     pub compile_ms: u64,
     pub hits_checked: AtomicU64,
     pub hits_fired: AtomicU64,
@@ -185,6 +205,8 @@ pub struct VirtualEngramSummary {
     pub target_sites: Vec<String>,
     pub num_layers_detected: usize,
     pub hidden_size_detected: usize,
+    pub nullspace_rank_mean: f32,
+    pub nullspace_retained_norm_ratio: f32,
     pub compile_ms: u64,
     pub hits_checked: u64,
     pub hits_fired: u64,
@@ -219,6 +241,119 @@ fn vec_l2(v: &[f32]) -> f32 {
 fn unit_vec(v: &[f32]) -> Vec<f32> {
     let n = (vec_l2(v) as f64).max(1e-12);
     v.iter().map(|&x| ((x as f64) / n) as f32).collect()
+}
+
+/// Construct a double-precision orthonormal basis `U ∈ R^{H × r}` (`U^T U = I_r`) via
+/// two-pass Modified Gram-Schmidt for runtime null-space projection (`arXiv:2612.17246` §4.3/§5.4).
+pub(crate) fn build_mgs_orthonormal_basis(
+    raw_vecs: &[Vec<f32>],
+    hidden: usize,
+    mode: &str,
+    max_rank: Option<usize>,
+) -> Vec<Vec<f64>> {
+    if raw_vecs.is_empty() || hidden == 0 {
+        return Vec::new();
+    }
+    let valid: Vec<&Vec<f32>> = raw_vecs.iter().filter(|v| v.len() == hidden).collect();
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    let mode_lc = mode.trim().to_ascii_lowercase();
+    let mut candidates: Vec<Vec<f64>> = Vec::new();
+    if matches!(mode_lc.as_str(), "contrast_pairs" | "pairs") && valid.len() >= 2 {
+        let mut k = 0;
+        while k + 1 < valid.len() {
+            let diff: Vec<f64> = valid[k]
+                .iter()
+                .zip(valid[k + 1].iter())
+                .map(|(&a, &b)| (a as f64) - (b as f64))
+                .collect();
+            candidates.push(diff);
+            k += 2;
+        }
+    } else if mode_lc == "centered" && valid.len() >= 2 {
+        let mut mu = vec![0.0f64; hidden];
+        let inv_n = 1.0 / (valid.len() as f64);
+        for v in &valid {
+            for (i, &x) in v.iter().enumerate() {
+                mu[i] += (x as f64) * inv_n;
+            }
+        }
+        for v in &valid {
+            candidates.push(
+                v.iter()
+                    .enumerate()
+                    .map(|(i, &x)| (x as f64) - mu[i])
+                    .collect(),
+            );
+        }
+    } else {
+        for v in &valid {
+            candidates.push(v.iter().map(|&x| x as f64).collect());
+        }
+    }
+
+    let cap = max_rank.unwrap_or(usize::MAX).min(hidden);
+    let mut basis: Vec<Vec<f64>> = Vec::new();
+    for mut cand in candidates {
+        if basis.len() >= cap {
+            break;
+        }
+        // Two-pass Modified Gram-Schmidt ensures `|u_i · u_j| < 1e-15` in IEEE-754 f64.
+        for _pass in 0..2 {
+            for u in &basis {
+                let dot: f64 = cand.iter().zip(u.iter()).map(|(&a, &b)| a * b).sum();
+                for (a, &b) in cand.iter_mut().zip(u.iter()) {
+                    *a -= dot * b;
+                }
+            }
+        }
+        let norm = cand.iter().map(|&a| a * a).sum::<f64>().sqrt();
+        if norm > 1e-8 {
+            for a in &mut cand {
+                *a /= norm;
+            }
+            basis.push(cand);
+        }
+    }
+    basis
+}
+
+/// Project `v` onto `Null(U^T)` (`v <- (I - U U^T) v`) in `f64`, returning retained L2 norm ratio.
+pub(crate) fn project_vec_f64_nullspace(v: &mut [f64], basis: &[Vec<f64>]) -> f32 {
+    if basis.is_empty() || v.is_empty() {
+        return 1.0;
+    }
+    let orig_norm = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
+    if orig_norm < 1e-12 {
+        return 1.0;
+    }
+    for _pass in 0..2 {
+        for u in basis {
+            if u.len() != v.len() {
+                continue;
+            }
+            let dot: f64 = v.iter().zip(u.iter()).map(|(&a, &b)| a * b).sum();
+            for (a, &b) in v.iter_mut().zip(u.iter()) {
+                *a -= dot * b;
+            }
+        }
+    }
+    let new_norm = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
+    (new_norm / orig_norm).clamp(0.0, 1.0) as f32
+}
+
+/// Project `v` (`f32`) onto `Null(U^T)` via double-precision projection, returning retained norm ratio.
+pub(crate) fn project_vec_f32_nullspace(v: &mut [f32], basis: &[Vec<f64>]) -> f32 {
+    if basis.is_empty() || v.is_empty() {
+        return 1.0;
+    }
+    let mut tmp: Vec<f64> = v.iter().map(|&x| x as f64).collect();
+    let ratio = project_vec_f64_nullspace(&mut tmp, basis);
+    for (dst, &src) in v.iter_mut().zip(tmp.iter()) {
+        *dst = src as f32;
+    }
+    ratio
 }
 
 fn encode_raw_no_bos(tokenizer: &MlxcelTokenizer, text: &str) -> Result<Vec<i32>> {
@@ -287,6 +422,8 @@ impl CompiledVirtualEngram {
             target_sites: self.target_site_labels.clone(),
             num_layers_detected: self.num_layers_detected,
             hidden_size_detected: self.hidden_size_detected,
+            nullspace_rank_mean: self.nullspace_rank_mean,
+            nullspace_retained_norm_ratio: self.nullspace_retained_norm_ratio,
             compile_ms: self.compile_ms,
             hits_checked: self.hits_checked.load(Ordering::Relaxed),
             hits_fired: self.hits_fired.load(Ordering::Relaxed),
@@ -409,10 +546,60 @@ impl CompiledVirtualEngram {
             .map(|&(l, s)| format_site_label(l, s))
             .collect();
 
+        // Optional runtime Null-Space Projection basis `U_{ℓ,s}` (`arXiv:2612.17246` §4.3/§5.4):
+        // Collect preservation prompt activations once and orthonormalize per site in f64.
+        let mut nullspace_by_site: HashMap<(usize, BranchSite), Vec<Vec<f64>>> = HashMap::new();
+        let mut nullspace_rank_mean = 0.0f32;
+        if !spec.nullspace_preserve_prompts.is_empty() && !is_kv_prefix {
+            let mut raw_by_site: HashMap<(usize, BranchSite), Vec<Vec<f32>>> = HashMap::new();
+            for pp in &spec.nullspace_preserve_prompts {
+                let pt = pp.trim();
+                if pt.is_empty() {
+                    continue;
+                }
+                let ptoks = if is_query_bridge {
+                    encode_prompt(tokenizer, pt, true, None, false)?
+                } else {
+                    encode_for_forward(tokenizer, pt)?
+                };
+                let pacts = collect_prompt_activations(model, &ptoks)?;
+                for &sk in &target_sites_vec {
+                    if let Some(v) = pacts.get(&sk)
+                        && v.len() == hidden_size
+                    {
+                        raw_by_site.entry(sk).or_default().push(v.clone());
+                    }
+                }
+            }
+            let ns_mode = spec.nullspace_mode.as_deref().unwrap_or("raw");
+            let mut rank_sum = 0usize;
+            let mut site_cnt = 0usize;
+            for &sk in &target_sites_vec {
+                if let Some(vecs) = raw_by_site.get(&sk) {
+                    let basis = build_mgs_orthonormal_basis(
+                        vecs,
+                        hidden_size,
+                        ns_mode,
+                        spec.nullspace_max_rank,
+                    );
+                    rank_sum += basis.len();
+                    site_cnt += 1;
+                    if !basis.is_empty() {
+                        nullspace_by_site.insert(sk, basis);
+                    }
+                }
+            }
+            if site_cnt > 0 {
+                nullspace_rank_mean = (rank_sum as f32) / (site_cnt as f32);
+            }
+        }
+
         let mut compiled_entries = Vec::with_capacity(spec.entries.len());
         let mut suffix_map: HashMap<Vec<i32>, usize> = HashMap::new();
         let mut min_ngram_len = usize::MAX;
         let mut max_ngram_len = 0usize;
+        let mut retained_ratio_sum = 0.0f64;
+        let mut retained_ratio_cnt = 0usize;
 
         for (e_idx, entry) in spec.entries.iter().enumerate() {
             let trig = entry.trigger.trim();
@@ -514,6 +701,11 @@ impl CompiledVirtualEngram {
                 } else {
                     vp.iter().zip(vb.iter()).map(|(&a, &b)| a - b).collect()
                 };
+                if let Some(basis) = nullspace_by_site.get(&site_key) {
+                    let r = project_vec_f32_nullspace(&mut delta, basis);
+                    retained_ratio_sum += r as f64;
+                    retained_ratio_cnt += 1;
+                }
                 let ref_l2 = vec_l2(vb).max(1e-4);
                 let delta_l2 = vec_l2(&delta);
                 let cap_l2 = spec.max_rms_ratio * ref_l2;
@@ -578,6 +770,11 @@ impl CompiledVirtualEngram {
         if min_ngram_len == usize::MAX {
             min_ngram_len = 1;
         }
+        let nullspace_retained_norm_ratio = if retained_ratio_cnt > 0 {
+            (retained_ratio_sum / (retained_ratio_cnt as f64)) as f32
+        } else {
+            1.0
+        };
 
         Ok(Arc::new(Self {
             spec,
@@ -592,6 +789,8 @@ impl CompiledVirtualEngram {
             target_site_labels,
             num_layers_detected: num_layers,
             hidden_size_detected: hidden_size,
+            nullspace_rank_mean,
+            nullspace_retained_norm_ratio,
             compile_ms: t0.elapsed().as_millis() as u64,
             hits_checked: AtomicU64::new(0),
             hits_fired: AtomicU64::new(0),

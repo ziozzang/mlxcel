@@ -265,6 +265,7 @@ pub mod iquestloopcoder_model;
 pub mod jamba;
 pub mod jina_vlm;
 pub mod k2_horizon;
+pub mod kanana2_o;
 pub mod kimi_k3;
 pub mod kimi_linear;
 pub mod klear;
@@ -504,6 +505,7 @@ pub use internlm3::InternLM3Model;
 pub use iquestloopcoder_model::{IQuestLoopCoderModel, IQuestLoopCoderWrapper};
 pub use jamba::JambaModel;
 pub use jina_vlm::{JinaVlmTextConfig, JinaVlmTextModel};
+pub use kanana2_o::{Kanana2OTextModel, Kanana2OTextWrapper};
 pub use kimi_k3::KimiK3Model;
 pub use kimi_linear::KimiLinearModel;
 pub use klear::KlearModel;
@@ -867,6 +869,7 @@ pub enum ModelType {
     ExaOne4,
     ExaOneMoe,
     SolarOpen,
+    Kanana2O,
 
     // OLMo family
     Olmo,
@@ -1189,6 +1192,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::ExaOne4,
     ModelType::ExaOneMoe,
     ModelType::SolarOpen,
+    ModelType::Kanana2O,
     // OLMo family
     ModelType::Olmo,
     ModelType::Olmo2,
@@ -1496,6 +1500,7 @@ impl ModelType {
 
             // ----- Solar -----
             ModelType::SolarOpen => ("Solar Open", "Solar"),
+            ModelType::Kanana2O => ("Kanana-2-O (3:1 sliding/YaRN-full hybrid)", "Kanana"),
 
             // ----- OLMo -----
             ModelType::Olmo => ("OLMo 1", "OLMo"),
@@ -2020,6 +2025,7 @@ mod metadata_tests {
             ExaOne4,
             ExaOneMoe,
             SolarOpen,
+            Kanana2O,
             Olmo,
             Olmo2,
             Olmo3,

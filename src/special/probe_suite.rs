@@ -25,13 +25,13 @@ use crate::LoadedModel;
 use crate::tokenizer::MlxcelTokenizer;
 
 use super::analyze::{AnalyzeAdaptersReport, AnalyzeAdaptersRequest, analyze_adapters};
-use super::monitor::{MonitorBinding, MonitorSet, ResolvedMonitorBinding};
+use super::monitor::{MonitorBinding, MonitorSet, ResolvedMonitorBinding, score_intrinsic_on_host};
 use super::param_id::{ParamId, ParamPatchOp, ParamPatchSet, ParamPatchSpec, current_model_fingerprint, parse_param_ids};
 use super::rank2_adapter::{BranchSite, Rank2AdapterSet};
 use super::registry::{LayerLoopSpec, ProfileSpec, Rank2Binding, ResolvedProfile, ResolvedRank2Binding};
 use super::scanner::{
-    ScanRequest, ScanResult, collect_audio_activations_full, collect_prompt_activations,
-    encode_prompt, execute_scan, log_softmax_f32,
+    ScanRequest, ScanResult, collect_audio_activations_full, collect_image_activations_full,
+    collect_prompt_activations, encode_prompt, execute_scan, log_softmax_f32,
 };
 use super::stats::{PairedStatsSummary, compute_paired_stats, synthesize_random_null_adapter};
 
@@ -63,7 +63,7 @@ fn resolve_monitor_bindings(bindings: &[MonitorBinding]) -> Result<Arc<MonitorSe
     let mut resolved = Vec::with_capacity(bindings.len());
     for b in bindings {
         let label = b.label.clone().unwrap_or_else(|| b.name.clone());
-        let path = if b.params.is_empty() {
+        let path = if b.params.is_empty() && b.intrinsic.is_none() {
             let key = b.adapter.as_deref().unwrap_or(&b.name);
             let p = cfg
                 .adapters
@@ -77,6 +77,8 @@ fn resolve_monitor_bindings(bindings: &[MonitorBinding]) -> Result<Arc<MonitorSe
         resolved.push(ResolvedMonitorBinding {
             label,
             path,
+            intrinsic: b.intrinsic.clone(),
+            polarity: b.polarity.clone(),
             params: b.params.clone(),
             sites: b.sites.clone(),
             threshold: b.threshold,
@@ -118,6 +120,18 @@ fn score_activations_against_monitors(
 ) -> Vec<(String, f32, f32, String)> {
     let mut out = Vec::with_capacity(mon_set.monitors.len());
     for mon in &mon_set.monitors {
+        if let Some(kind) = mon.intrinsic {
+            let (sc, pk, ps) = score_intrinsic_on_host(
+                kind,
+                mon.polarity_spec.as_deref(),
+                mon.intrinsic_layers.as_ref(),
+                acts,
+                0,
+            )
+            .unwrap_or((0.0, 0.0, String::new()));
+            out.push((mon.label.clone(), sc, pk, ps));
+            continue;
+        }
         let mut sum_z = 0.0f64;
         let mut cnt = 0usize;
         let mut peak_z = f32::NEG_INFINITY;
@@ -238,6 +252,19 @@ pub struct ProbeRequest {
     /// Return white-box multi-zone acoustic & transformer residual unit fingerprints per audio clip.
     #[serde(default)]
     pub return_audio_fingerprints: bool,
+    /// Optional per-row VLM image inputs (base64, `data:image/...`, `file://...`, or local path;
+    /// empty string `""` denotes a pure text row, enabling mixed `Image ↔ Text` cross-modal `LSS`/`KTS`).
+    #[serde(default)]
+    pub images_b64: Vec<String>,
+    /// Optional baseline image inputs for Z-score calibration.
+    #[serde(default)]
+    pub baseline_images_b64: Vec<String>,
+    /// Image activation pooling mode: `"last_token"` (default) or `"image_span_mean"`.
+    #[serde(default)]
+    pub image_pool_mode: Option<String>,
+    /// Optional Gemma-4 image soft-token budget (`None` = checkpoint default).
+    #[serde(default)]
+    pub image_soft_tokens: Option<usize>,
     #[serde(default)]
     pub monitors: Vec<MonitorBinding>,
     /// Optional registered profile name whose monitors should be used.
@@ -353,11 +380,15 @@ pub struct InternalReliabilitySignals {
 #[derive(Debug, Clone, Serialize)]
 pub struct LatentStabilityReport {
     pub num_pairs: usize,
+    pub lss_zone1: f32,
     pub lss_zone2: f32,
     pub lss_zone3: f32,
     pub median_norm_disp_zone3: f32,
+    pub kts_spearman_zone1: f32,
     pub kts_spearman_zone2: f32,
     pub kts_spearman_zone3: f32,
+    pub mean_raw_cosine_zone1: f32,
+    pub mean_raw_cosine_zone2: f32,
     pub mean_raw_cosine_zone3: f32,
 }
 
@@ -759,17 +790,21 @@ pub fn execute_probe(
     use mlxcel_core::generate::LanguageModel;
 
     let t0 = std::time::Instant::now();
-    let has_audio = !req.audio_wavs_b64.is_empty();
-    let target_len = if has_audio {
-        req.audio_wavs_b64.len()
-    } else {
-        req.prompts.len()
-    };
+    let has_any_audio = req.audio_wavs_b64.iter().any(|s| !s.trim().is_empty());
+    let has_any_image = req.images_b64.iter().any(|s| !s.trim().is_empty());
+    let target_len = req
+        .prompts
+        .len()
+        .max(req.audio_wavs_b64.len())
+        .max(req.images_b64.len());
     if target_len == 0 {
-        bail!("probe requires at least one prompt or audio_wavs_b64 entry");
+        bail!("probe requires at least one prompt, audio_wavs_b64, or images_b64 entry");
     }
     let use_span_pool = req.audio_pool_mode.as_deref().is_some_and(|m| {
         m.eq_ignore_ascii_case("audio_span_mean") || m.eq_ignore_ascii_case("span")
+    });
+    let use_img_span_pool = req.image_pool_mode.as_deref().is_some_and(|m| {
+        m.eq_ignore_ascii_case("image_span_mean") || m.eq_ignore_ascii_case("span")
     });
 
     let mon_set = if !req.monitors.is_empty() {
@@ -779,11 +814,17 @@ pub fn execute_probe(
             .resolve(prof_name)
             .and_then(|p| p.monitors.clone())
             .ok_or_else(|| anyhow::anyhow!("profile '{prof_name}' not found or has no monitors"))?
-    } else if (has_audio && req.return_audio_fingerprints) || req.compute_internal_signals {
+    } else if (has_any_audio && req.return_audio_fingerprints)
+        || has_any_image
+        || req.compute_internal_signals
+    {
         Arc::new(MonitorSet {
             monitors: Vec::new(),
             watched_sites: std::collections::HashSet::new(),
             max_layer_idx: 0,
+            has_intrinsic: false,
+            needs_circe: false,
+            needs_sivr: false,
         })
     } else {
         bail!("probe requires `monitors`, `profile`, `compute_internal_signals: true`, or `return_audio_fingerprints: true`");
@@ -791,11 +832,37 @@ pub fn execute_probe(
 
     // Baseline pass for Z-score calibration
     let mut base_vals: HashMap<String, Vec<f32>> = HashMap::new();
-    if !req.baseline_audio_wavs_b64.is_empty() {
-        for (bi, bwav) in req.baseline_audio_wavs_b64.iter().enumerate() {
-            let bp = req.baseline_prompts.get(bi).map(String::as_str).unwrap_or("");
-            let bundle =
-                collect_audio_activations_full(model, tokenizer, bp, bwav, req.no_think, None, req.raw_mode)?;
+    let base_len = req
+        .baseline_prompts
+        .len()
+        .max(req.baseline_audio_wavs_b64.len())
+        .max(req.baseline_images_b64.len());
+    for bi in 0..base_len {
+        let bp = req
+            .baseline_prompts
+            .get(bi)
+            .map(String::as_str)
+            .unwrap_or("");
+        let bwav = req
+            .baseline_audio_wavs_b64
+            .get(bi)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let bimg = req
+            .baseline_images_b64
+            .get(bi)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        if let Some(wav_src) = bwav {
+            let bundle = collect_audio_activations_full(
+                model,
+                tokenizer,
+                bp,
+                wav_src,
+                req.no_think,
+                None,
+                req.raw_mode,
+            )?;
             let acts = if use_span_pool && !bundle.audio_span_acts.is_empty() {
                 &bundle.audio_span_acts
             } else {
@@ -804,9 +871,26 @@ pub fn execute_probe(
             for (name, sc, _, _) in score_activations_against_monitors(acts, &mon_set) {
                 base_vals.entry(name).or_default().push(sc);
             }
-        }
-    } else {
-        for bp in &req.baseline_prompts {
+        } else if let Some(img_src) = bimg {
+            let bundle = collect_image_activations_full(
+                model,
+                tokenizer,
+                bp,
+                img_src,
+                req.no_think,
+                None,
+                req.raw_mode,
+                req.image_soft_tokens,
+            )?;
+            let acts = if use_img_span_pool && !bundle.image_span_acts.is_empty() {
+                &bundle.image_span_acts
+            } else {
+                &bundle.last_token_acts
+            };
+            for (name, sc, _, _) in score_activations_against_monitors(acts, &mon_set) {
+                base_vals.entry(name).or_default().push(sc);
+            }
+        } else if !bp.is_empty() {
             let toks = encode_prompt(tokenizer, bp, req.no_think, None, req.raw_mode)?;
             let acts = collect_prompt_activations(model, &toks)?;
             for (name, sc, _, _) in score_activations_against_monitors(&acts, &mon_set) {
@@ -823,7 +907,8 @@ pub fn execute_probe(
         super::set_active_profile(Some(resolved_p));
     }
 
-    // Target prompts / audio utterances pass (0 decoded tokens!)
+    // Target prompts / audio utterances / VLM images pass (0 decoded tokens! Supports mixed rows!)
+    let mut zone1_units: Vec<Vec<f32>> = Vec::new();
     let mut zone2_units: Vec<Vec<f32>> = Vec::new();
     let mut zone3_units: Vec<Vec<f32>> = Vec::new();
     let mut raw_rows: Vec<(
@@ -837,8 +922,17 @@ pub fn execute_probe(
     )> = Vec::with_capacity(target_len);
     for idx in 0..target_len {
         let p = req.prompts.get(idx).map(String::as_str).unwrap_or("");
-        if has_audio {
-            let wav_src = &req.audio_wavs_b64[idx];
+        let row_wav = req
+            .audio_wavs_b64
+            .get(idx)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let row_img = req
+            .images_b64
+            .get(idx)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        if let Some(wav_src) = row_wav {
             let bundle = collect_audio_activations_full(
                 model,
                 tokenizer,
@@ -860,10 +954,10 @@ pub fn execute_probe(
                     embed_audio_l2: bundle.embed_audio_l2,
                     embed_audio_dispersion_std: bundle.embed_audio_dispersion_std,
                     embed_audio_unit: l2_normalize_vec(&bundle.embed_audio_mean),
-                    zone1_span_unit: pool_zone_unit(&bundle.audio_span_acts, num_layers, 0.0, 0.22),
+                    zone1_span_unit: pool_zone_unit(&bundle.audio_span_acts, num_layers, 0.0, 0.25),
                     zone2_span_unit: pool_zone_unit(&bundle.audio_span_acts, num_layers, 0.30, 0.70),
                     zone3_span_unit: pool_zone_unit(&bundle.audio_span_acts, num_layers, 0.75, 1.00),
-                    zone1_last_unit: pool_zone_unit(&bundle.last_token_acts, num_layers, 0.0, 0.22),
+                    zone1_last_unit: pool_zone_unit(&bundle.last_token_acts, num_layers, 0.0, 0.25),
                     zone2_last_unit: pool_zone_unit(&bundle.last_token_acts, num_layers, 0.30, 0.70),
                     zone3_last_unit: pool_zone_unit(&bundle.last_token_acts, num_layers, 0.75, 1.00),
                 })
@@ -877,6 +971,7 @@ pub fn execute_probe(
             };
             let isig = if req.compute_internal_signals {
                 if !req.paired_eval.is_empty() {
+                    zone1_units.push(pool_zone_unit(acts_for_mon, num_layers, 0.0, 0.25));
                     zone2_units.push(pool_zone_unit(acts_for_mon, num_layers, 0.30, 0.70));
                     zone3_units.push(pool_zone_unit(acts_for_mon, num_layers, 0.75, 1.00));
                 }
@@ -885,6 +980,48 @@ pub fn execute_probe(
                 None
             };
             raw_rows.push((idx, preview, bundle.total_tokens, None, scored, fp, isig));
+        } else if let Some(img_src) = row_img {
+            let bundle = collect_image_activations_full(
+                model,
+                tokenizer,
+                p,
+                img_src,
+                req.no_think,
+                None,
+                req.raw_mode,
+                req.image_soft_tokens,
+            )?;
+            let acts_for_mon = if use_img_span_pool && !bundle.image_span_acts.is_empty() {
+                &bundle.image_span_acts
+            } else {
+                &bundle.last_token_acts
+            };
+            let eff_layers = acts_for_mon
+                .keys()
+                .map(|&(l, _)| l + 1)
+                .max()
+                .unwrap_or(num_layers);
+            let scored = score_activations_against_monitors(acts_for_mon, &mon_set);
+            let preview: String = if !p.is_empty() {
+                format!(
+                    "<image:{idx}:{}tok> {}",
+                    bundle.num_image_tokens,
+                    p.chars().take(100).collect::<String>()
+                )
+            } else {
+                format!("<image:{idx}:{}tok>", bundle.num_image_tokens)
+            };
+            let isig = if req.compute_internal_signals {
+                if !req.paired_eval.is_empty() {
+                    zone1_units.push(pool_zone_unit(acts_for_mon, eff_layers, 0.0, 0.25));
+                    zone2_units.push(pool_zone_unit(acts_for_mon, eff_layers, 0.30, 0.70));
+                    zone3_units.push(pool_zone_unit(acts_for_mon, eff_layers, 0.75, 1.00));
+                }
+                compute_prompt_internal_signals(acts_for_mon, eff_layers)
+            } else {
+                None
+            };
+            raw_rows.push((idx, preview, bundle.total_tokens, None, scored, None, isig));
         } else {
             let toks = encode_prompt(tokenizer, p, req.no_think, None, req.raw_mode)?;
             let acts = collect_prompt_activations(model, &toks)?;
@@ -895,6 +1032,7 @@ pub fn execute_probe(
                 .unwrap_or(num_layers);
             let isig = if req.compute_internal_signals {
                 if !req.paired_eval.is_empty() {
+                    zone1_units.push(pool_zone_unit(&acts, eff_layers, 0.0, 0.25));
                     zone2_units.push(pool_zone_unit(&acts, eff_layers, 0.30, 0.70));
                     zone3_units.push(pool_zone_unit(&acts, eff_layers, 0.75, 1.00));
                 }
@@ -1049,24 +1187,35 @@ pub fn execute_probe(
     }
 
     let latent_stability = if req.compute_internal_signals && req.paired_eval.len() >= 3 {
+        let mut z1_pairs = Vec::new();
         let mut z2_pairs = Vec::new();
         let mut z3_pairs = Vec::new();
         for &[a, b] in &req.paired_eval {
-            if a < zone3_units.len() && b < zone3_units.len() {
+            if a < zone3_units.len()
+                && b < zone3_units.len()
+                && a < zone1_units.len()
+                && b < zone1_units.len()
+            {
+                z1_pairs.push((zone1_units[a].clone(), zone1_units[b].clone()));
                 z2_pairs.push((zone2_units[a].clone(), zone2_units[b].clone()));
                 z3_pairs.push((zone3_units[a].clone(), zone3_units[b].clone()));
             }
         }
         if z3_pairs.len() >= 3 {
-            let (lss2, _, kts2, _) = compute_zone_lss_and_kts(&z2_pairs);
+            let (lss1, _, kts1, cos1) = compute_zone_lss_and_kts(&z1_pairs);
+            let (lss2, _, kts2, cos2) = compute_zone_lss_and_kts(&z2_pairs);
             let (lss3, disp3, kts3, cos3) = compute_zone_lss_and_kts(&z3_pairs);
             Some(LatentStabilityReport {
                 num_pairs: z3_pairs.len(),
+                lss_zone1: lss1,
                 lss_zone2: lss2,
                 lss_zone3: lss3,
                 median_norm_disp_zone3: disp3,
+                kts_spearman_zone1: kts1,
                 kts_spearman_zone2: kts2,
                 kts_spearman_zone3: kts3,
+                mean_raw_cosine_zone1: cos1,
+                mean_raw_cosine_zone2: cos2,
                 mean_raw_cosine_zone3: cos3,
             })
         } else {

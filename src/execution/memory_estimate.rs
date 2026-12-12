@@ -1364,6 +1364,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::ExaOne4 => "exaone4",
         ModelType::ExaOneMoe => "exaone_moe",
         ModelType::SolarOpen => "solar_open",
+        ModelType::Kanana2O => "kanana2_o",
         ModelType::Olmo => "olmo",
         ModelType::Olmo2 => "olmo2",
         ModelType::Olmo3 => "olmo3",
