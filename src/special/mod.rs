@@ -32,6 +32,7 @@ pub mod registry;
 pub mod routes;
 pub mod scanner;
 pub mod stats;
+pub mod virtual_engram;
 pub mod vision_tap;
 
 use std::cell::RefCell;

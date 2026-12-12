@@ -230,6 +230,11 @@ impl BatchScheduler {
     ) -> Result<UniquePtr<mlxcel_core::MlxArray>, PieceFailure> {
         let _span = self.announce_prefill_span(seq);
         let tokens = &seq.prompt_tokens[piece.range.clone()];
+        let _ve_guard = crate::special::virtual_engram::enter_prefill_piece(
+            &seq.prompt_tokens,
+            piece.range.start,
+            tokens.len(),
+        );
         let upcoming = plan
             .piece_starting_at(piece.range.end)
             .and_then(|next| seq.prompt_tokens.get(next.range.clone()))

@@ -292,6 +292,7 @@ impl BatchScheduler {
                 || p.needs_moe_prefill_capture()
                 || !p.spec.moe_overrides.is_empty()
                 || p.spec.ngram_bank.is_some()
+                || p.spec.virtual_engram.is_some()
         });
         let seq = if bypass_speculative {
             seq

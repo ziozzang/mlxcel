@@ -355,6 +355,17 @@ pub struct ProfileSpec {
     /// profile (e.g. `.ple` overlay or specialist `moe_overrides`) at prefill completion with 0ms re-prefill.
     #[serde(default)]
     pub router_profile_map: BTreeMap<String, String>,
+    /// Optional inference-engine Virtual Engram sidecar (`POST /v1/special/virtual_engrams`)
+    /// injecting context-gated N-gram residual memory into intermediate layers of non-N-gram-native models.
+    #[serde(default)]
+    pub virtual_engram: Option<String>,
+    /// Optional per-profile scale multiplier on the attached `virtual_engram` (default `1.0`).
+    #[serde(default)]
+    pub virtual_engram_scale: Option<f32>,
+    /// Optional TIES-Mingling (`arXiv:2612.17246` §5.4) density `(0.0, 1.0]` resolving sign
+    /// conflicts and trimming small coordinates across co-mounted `rank2_adapters`.
+    #[serde(default)]
+    pub ties_density: Option<f32>,
     /// Optional named decoding policy from top-level `policies` (merged over `defaults`).
     #[serde(default)]
     pub policy: Option<String>,
@@ -696,6 +707,9 @@ fn compute_adapter_cache_salt(
     param_patches: &[super::param_id::ParamPatchSpec],
     moe_overrides: &[super::moe_router::MoeExpertOverrideSpec],
     needs_router_capture: bool,
+    virtual_engram: Option<&str>,
+    virtual_engram_scale: Option<f32>,
+    ties_density: Option<f32>,
 ) -> Option<String> {
     let has_loops = layer_loops.iter().any(|s| s.start < s.end && s.repeats > 1);
     if ple_paths.is_empty()
@@ -706,6 +720,7 @@ fn compute_adapter_cache_salt(
         && param_patches.is_empty()
         && moe_overrides.is_empty()
         && !needs_router_capture
+        && virtual_engram.is_none()
     {
         return None;
     }
@@ -774,6 +789,15 @@ fn compute_adapter_cache_salt(
     }
     if needs_router_capture {
         "moe_router_capture".hash(&mut hasher);
+    }
+    if let Some(ve) = virtual_engram {
+        "virtual_engram".hash(&mut hasher);
+        ve.hash(&mut hasher);
+        virtual_engram_scale.map(f32::to_bits).hash(&mut hasher);
+    }
+    if let Some(td) = ties_density {
+        "ties_density".hash(&mut hasher);
+        td.to_bits().hash(&mut hasher);
     }
     Some(format!("adapters:{:016x}", hasher.finish()))
 }
@@ -873,7 +897,10 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
         let rank2_adapters = if rank2.is_empty() {
             None
         } else {
-            match super::rank2_adapter::Rank2AdapterSet::load_mingled(&rank2) {
+            match super::rank2_adapter::Rank2AdapterSet::load_mingled_with_ties(
+                &rank2,
+                spec.ties_density,
+            ) {
                 Ok(set) if !set.by_site.is_empty() => {
                     tracing::info!(
                         profile = %name,
@@ -1007,7 +1034,10 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             let merged_rank2 = if rule.rank2_adapters.is_empty() {
                 None
             } else {
-                match super::rank2_adapter::Rank2AdapterSet::load_mingled(&merged_r2_bindings) {
+                match super::rank2_adapter::Rank2AdapterSet::load_mingled_with_ties(
+                    &merged_r2_bindings,
+                    spec.ties_density,
+                ) {
                     Ok(set) if !set.by_site.is_empty() => Some(set),
                     Ok(_) => None,
                     Err(err) => {
@@ -1113,6 +1143,9 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             &spec.param_patches,
             &spec.moe_overrides,
             spec.auto_router_ngram || !spec.router_profile_map.is_empty(),
+            spec.virtual_engram.as_deref(),
+            spec.virtual_engram_scale,
+            spec.ties_density,
         );
         out.insert(
             name.clone(),

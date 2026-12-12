@@ -256,6 +256,11 @@ pub struct ProbeRequest {
     /// Compute prefill mean NLL & Perplexity (`PPL`) per prompt for `PPL × Circuit` 2×2 profiling.
     #[serde(default)]
     pub compute_surprisal: bool,
+    /// Compute zero-sampling internal reliability & representation stability signals
+    /// (`arXiv:2612.17246` §6.2–6.3: `Circe` Attention–MLP coherence, `SIVR` layer trajectory
+    /// variance, plus LOPO Procrustes `LSS` & Spearman `KTS` when `paired_eval` is supplied).
+    #[serde(default)]
+    pub compute_internal_signals: bool,
     #[serde(default = "default_top_k")]
     pub top_k: usize,
     #[serde(default = "default_true")]
@@ -335,6 +340,381 @@ fn pool_zone_unit(
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct InternalReliabilitySignals {
+    pub circe_attn_mlp_cos_all: f32,
+    pub circe_attn_mlp_cos_zone1: f32,
+    pub circe_attn_mlp_cos_zone2: f32,
+    pub circe_attn_mlp_cos_zone3: f32,
+    pub sivr_step_angular_mean: f32,
+    pub sivr_step_angular_var: f32,
+    pub sivr_late_settling_ratio: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LatentStabilityReport {
+    pub num_pairs: usize,
+    pub lss_zone2: f32,
+    pub lss_zone3: f32,
+    pub median_norm_disp_zone3: f32,
+    pub kts_spearman_zone2: f32,
+    pub kts_spearman_zone3: f32,
+    pub mean_raw_cosine_zone3: f32,
+}
+
+fn vec_cos_f32(a: &[f32], b: &[f32]) -> Option<f32> {
+    if a.len() != b.len() || a.is_empty() {
+        return None;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = x as f64;
+        let yf = y as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    let denom = (na.sqrt() * nb.sqrt()).max(1e-12);
+    if na < 1e-18 || nb < 1e-18 {
+        None
+    } else {
+        Some((dot / denom).clamp(-1.0, 1.0) as f32)
+    }
+}
+
+fn compute_prompt_internal_signals(
+    acts: &HashMap<(usize, BranchSite), Vec<f32>>,
+    num_layers: usize,
+) -> Option<InternalReliabilitySignals> {
+    if num_layers < 3 {
+        return None;
+    }
+    let z1_end = ((num_layers as f32 * 0.25).ceil() as usize).clamp(1, num_layers);
+    let z2_end = ((num_layers as f32 * 0.70).ceil() as usize).clamp(z1_end, num_layers);
+
+    let mut c_all = Vec::new();
+    let mut c_z1 = Vec::new();
+    let mut c_z2 = Vec::new();
+    let mut c_z3 = Vec::new();
+    for l in 0..num_layers {
+        if let (Some(va), Some(vm)) = (acts.get(&(l, BranchSite::Attn)), acts.get(&(l, BranchSite::Mlp)))
+            && let Some(c) = vec_cos_f32(va, vm)
+        {
+            c_all.push(c);
+            if l < z1_end {
+                c_z1.push(c);
+            } else if l < z2_end {
+                c_z2.push(c);
+            } else {
+                c_z3.push(c);
+            }
+        }
+    }
+    let avg = |xs: &[f32]| -> f32 {
+        if xs.is_empty() {
+            0.0
+        } else {
+            xs.iter().sum::<f32>() / (xs.len() as f32)
+        }
+    };
+
+    // SIVR: sequential layer-to-layer angular velocity `1 - cos(m_l, m_{l-1})`
+    let mut steps = Vec::new();
+    let mut early_steps = Vec::new();
+    let mut late_steps = Vec::new();
+    let mut prev_mlp: Option<&Vec<f32>> = None;
+    for l in 0..num_layers {
+        if let Some(vm) = acts.get(&(l, BranchSite::Mlp)) {
+            if let Some(pm) = prev_mlp
+                && let Some(c) = vec_cos_f32(pm, vm)
+            {
+                let d = (1.0 - c).max(0.0);
+                steps.push(d);
+                if l < z2_end {
+                    early_steps.push(d);
+                } else {
+                    late_steps.push(d);
+                }
+            }
+            prev_mlp = Some(vm);
+        }
+    }
+    let s_mean = avg(&steps);
+    let s_var = if steps.len() > 1 {
+        steps.iter().map(|&x| (x - s_mean) * (x - s_mean)).sum::<f32>() / ((steps.len() - 1) as f32)
+    } else {
+        0.0
+    };
+    let ratio = avg(&early_steps) / avg(&late_steps).max(1e-4);
+
+    Some(InternalReliabilitySignals {
+        circe_attn_mlp_cos_all: avg(&c_all),
+        circe_attn_mlp_cos_zone1: avg(&c_z1),
+        circe_attn_mlp_cos_zone2: avg(&c_z2),
+        circe_attn_mlp_cos_zone3: avg(&c_z3),
+        sivr_step_angular_mean: s_mean,
+        sivr_step_angular_var: s_var,
+        sivr_late_settling_ratio: ratio,
+    })
+}
+
+fn median_f64(mut xs: Vec<f64>) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = xs.len() / 2;
+    if xs.len().is_multiple_of(2) {
+        0.5 * (xs[mid - 1] + xs[mid])
+    } else {
+        xs[mid]
+    }
+}
+
+fn spearman_f64(xs: &[f64], ys: &[f64]) -> f32 {
+    let n = xs.len();
+    if n < 2 || ys.len() != n {
+        return 0.0;
+    }
+    let rank_of = |vals: &[f64]| -> Vec<f64> {
+        let mut idx: Vec<usize> = (0..n).collect();
+        idx.sort_by(|&i, &j| vals[i].partial_cmp(&vals[j]).unwrap_or(std::cmp::Ordering::Equal));
+        let mut r = vec![0.0f64; n];
+        let mut i = 0;
+        while i < n {
+            let mut j = i + 1;
+            while j < n && (vals[idx[j]] - vals[idx[i]]).abs() <= 1e-12 {
+                j += 1;
+            }
+            let avg_r = 0.5 * ((i + j - 1) as f64);
+            for k in i..j {
+                r[idx[k]] = avg_r;
+            }
+            i = j;
+        }
+        r
+    };
+    let rx = rank_of(xs);
+    let ry = rank_of(ys);
+    let mx = rx.iter().sum::<f64>() / (n as f64);
+    let my = ry.iter().sum::<f64>() / (n as f64);
+    let mut num = 0.0f64;
+    let mut dx = 0.0f64;
+    let mut dy = 0.0f64;
+    for i in 0..n {
+        let a = rx[i] - mx;
+        let b = ry[i] - my;
+        num += a * b;
+        dx += a * a;
+        dy += b * b;
+    }
+    let den = (dx.sqrt() * dy.sqrt()).max(1e-12);
+    (num / den).clamp(-1.0, 1.0) as f32
+}
+
+/// Exact Subspace Orthogonal Procrustes LOPO Latent State Stability (`LSS = 1 / (1 + d_bar)`)
+/// and Knowledge Topology Stability (`KTS` Spearman rank correlation) (`arXiv:2612.17246` §6.2).
+fn compute_zone_lss_and_kts(pairs_ab: &[(Vec<f32>, Vec<f32>)]) -> (f32, f32, f32, f32) {
+    let m = pairs_ab.len();
+    if m < 3 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let h = pairs_ab[0].0.len();
+    if h == 0 || pairs_ab.iter().any(|(a, b)| a.len() != h || b.len() != h) {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let euclid = |u: &[f32], v: &[f32]| -> f64 {
+        u.iter()
+            .zip(v.iter())
+            .map(|(&x, &y)| {
+                let d = (x as f64) - (y as f64);
+                d * d
+            })
+            .sum::<f64>()
+            .sqrt()
+    };
+
+    // 1. KTS: Spearman rank correlation of all M*(M-1)/2 pairwise distances
+    let mut dists_a = Vec::with_capacity(m * (m - 1) / 2);
+    let mut dists_b = Vec::with_capacity(m * (m - 1) / 2);
+    for i in 0..m {
+        for j in (i + 1)..m {
+            dists_a.push(euclid(&pairs_ab[i].0, &pairs_ab[j].0));
+            dists_b.push(euclid(&pairs_ab[i].1, &pairs_ab[j].1));
+        }
+    }
+    let kts = spearman_f64(&dists_a, &dists_b);
+    let ref_spacing = median_f64(dists_b).max(1e-6);
+    let mean_cos = pairs_ab
+        .iter()
+        .filter_map(|(a, b)| vec_cos_f32(a, b))
+        .sum::<f32>()
+        / (m as f32);
+
+    // 2. LOPO Subspace Orthogonal Procrustes via two-sided Jacobi SVD on active basis Q (dim <= 2*(M-1))
+    let mut norm_disps = Vec::with_capacity(m);
+    for hold in 0..m {
+        let tr_n = m - 1;
+        let mut mu_a = vec![0.0f64; h];
+        let mut mu_b = vec![0.0f64; h];
+        for (i, (a, b)) in pairs_ab.iter().enumerate() {
+            if i == hold {
+                continue;
+            }
+            for c in 0..h {
+                mu_a[c] += (a[c] as f64) / (tr_n as f64);
+                mu_b[c] += (b[c] as f64) / (tr_n as f64);
+            }
+        }
+        // Build orthonormal basis Q spanning centered A_tr and B_tr rows
+        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(2 * tr_n);
+        let add_to_basis = |vec_in: Vec<f64>, bas: &mut Vec<Vec<f64>>| {
+            let mut v = vec_in;
+            for q in bas.iter() {
+                let dot: f64 = v.iter().zip(q.iter()).map(|(&x, &y)| x * y).sum();
+                for (vx, &qx) in v.iter_mut().zip(q.iter()) {
+                    *vx -= dot * qx;
+                }
+            }
+            let nrm = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
+            if nrm > 1e-8 {
+                for vx in &mut v {
+                    *vx /= nrm;
+                }
+                bas.push(v);
+            }
+        };
+        let mut ca_rows = Vec::with_capacity(tr_n);
+        let mut cb_rows = Vec::with_capacity(tr_n);
+        for (i, (a, b)) in pairs_ab.iter().enumerate() {
+            if i == hold {
+                continue;
+            }
+            let ca: Vec<f64> = (0..h).map(|c| (a[c] as f64) - mu_a[c]).collect();
+            let cb: Vec<f64> = (0..h).map(|c| (b[c] as f64) - mu_b[c]).collect();
+            add_to_basis(ca.clone(), &mut basis);
+            add_to_basis(cb.clone(), &mut basis);
+            ca_rows.push(ca);
+            cb_rows.push(cb);
+        }
+        let d = basis.len();
+        if d == 0 {
+            norm_disps.push(0.0);
+            continue;
+        }
+        // Project training rows into Q (`tr_n x d`) and form `C = A_Q^T B_Q` (`d x d`)
+        let proj = |v: &[f64]| -> Vec<f64> {
+            basis
+                .iter()
+                .map(|q| v.iter().zip(q.iter()).map(|(&x, &y)| x * y).sum())
+                .collect()
+        };
+        let mut c_mat = vec![vec![0.0f64; d]; d];
+        for (ca, cb) in ca_rows.iter().zip(cb_rows.iter()) {
+            let pa = proj(ca);
+            let pb = proj(cb);
+            for r in 0..d {
+                for col in 0..d {
+                    c_mat[r][col] += pa[r] * pb[col];
+                }
+            }
+        }
+        // Compute Orthogonal Procrustes `R_d = U V^T` of `C` via Polar Iteration `X_{t+1} = 0.5 * (X_t + X_t^{-T})`
+        // or One-Sided Jacobi SVD `C V = U Σ`:
+        let mut w = c_mat;
+        let mut v_mat = vec![vec![0.0f64; d]; d];
+        for i in 0..d {
+            v_mat[i][i] = 1.0;
+        }
+        for _sweep in 0..24 {
+            let mut max_off = 0.0f64;
+            for p in 0..d {
+                for q in (p + 1)..d {
+                    let mut alpha = 0.0f64;
+                    let mut beta = 0.0f64;
+                    let mut gamma = 0.0f64;
+                    for r in 0..d {
+                        alpha += w[r][p] * w[r][p];
+                        beta += w[r][q] * w[r][q];
+                        gamma += w[r][p] * w[r][q];
+                    }
+                    max_off = max_off.max(gamma.abs());
+                    if gamma.abs() <= 1e-12 * (alpha * beta).sqrt().max(1e-15) {
+                        continue;
+                    }
+                    let zeta = (beta - alpha) / (2.0 * gamma);
+                    let t = if zeta >= 0.0 {
+                        1.0 / (zeta + (1.0 + zeta * zeta).sqrt())
+                    } else {
+                        -1.0 / (-zeta + (1.0 + zeta * zeta).sqrt())
+                    };
+                    let cs = 1.0 / (1.0 + t * t).sqrt();
+                    let sn = cs * t;
+                    for r in 0..d {
+                        let wp = w[r][p];
+                        let wq = w[r][q];
+                        w[r][p] = cs * wp - sn * wq;
+                        w[r][q] = sn * wp + cs * wq;
+                        let vp = v_mat[r][p];
+                        let vq = v_mat[r][q];
+                        v_mat[r][p] = cs * vp - sn * vq;
+                        v_mat[r][q] = sn * vp + cs * vq;
+                    }
+                }
+            }
+            if max_off < 1e-11 {
+                break;
+            }
+        }
+        // Normalize non-zero columns of W to form U, then `R_d = U V^T`
+        let mut u_mat = vec![vec![0.0f64; d]; d];
+        for col in 0..d {
+            let nrm = (0..d).map(|r| w[r][col] * w[r][col]).sum::<f64>().sqrt();
+            if nrm > 1e-10 {
+                for r in 0..d {
+                    u_mat[r][col] = w[r][col] / nrm;
+                }
+            } else {
+                u_mat[col][col] = 1.0;
+            }
+        }
+        let mut r_d = vec![vec![0.0f64; d]; d];
+        for i in 0..d {
+            for j in 0..d {
+                r_d[i][j] = (0..d).map(|k| u_mat[i][k] * v_mat[j][k]).sum();
+            }
+        }
+        // Apply full H-dim transformation `(u_hold_A - mu_A) R` where `R = I + Q (R_d - I) Q^T`
+        let ca_h: Vec<f64> = (0..h).map(|c| (pairs_ab[hold].0[c] as f64) - mu_a[c]).collect();
+        let cb_h: Vec<f64> = (0..h).map(|c| (pairs_ab[hold].1[c] as f64) - mu_b[c]).collect();
+        let pa_h = proj(&ca_h);
+        let mut rot_pa = vec![0.0f64; d];
+        for j in 0..d {
+            rot_pa[j] = (0..d).map(|i| pa_h[i] * r_d[i][j]).sum();
+        }
+        let mut aligned_a = ca_h;
+        for j in 0..d {
+            let diff_coeff = rot_pa[j] - pa_h[j];
+            for c in 0..h {
+                aligned_a[c] += diff_coeff * basis[j][c];
+            }
+        }
+        let err = aligned_a
+            .iter()
+            .zip(cb_h.iter())
+            .map(|(&x, &y)| (x - y) * (x - y))
+            .sum::<f64>()
+            .sqrt();
+        norm_disps.push(err / ref_spacing);
+    }
+
+    let med_disp = median_f64(norm_disps);
+    let lss = (1.0 / (1.0 + med_disp)) as f32;
+    (lss, med_disp as f32, kts, mean_cos)
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ProbePromptResult {
     pub index: usize,
     pub prompt_preview: String,
@@ -347,6 +727,8 @@ pub struct ProbePromptResult {
     pub z_scores: BTreeMap<String, f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_fingerprint: Option<AudioUtteranceFingerprint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub internal_signals: Option<InternalReliabilitySignals>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -364,6 +746,8 @@ pub struct ProbeReport {
     pub counterfactual_deltas: Vec<CounterfactualDeltaResult>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paired_stats: Vec<PairedStatsSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latent_stability: Option<LatentStabilityReport>,
     pub elapsed_ms: u64,
 }
 
@@ -395,14 +779,14 @@ pub fn execute_probe(
             .resolve(prof_name)
             .and_then(|p| p.monitors.clone())
             .ok_or_else(|| anyhow::anyhow!("profile '{prof_name}' not found or has no monitors"))?
-    } else if has_audio && req.return_audio_fingerprints {
+    } else if (has_audio && req.return_audio_fingerprints) || req.compute_internal_signals {
         Arc::new(MonitorSet {
             monitors: Vec::new(),
             watched_sites: std::collections::HashSet::new(),
             max_layer_idx: 0,
         })
     } else {
-        bail!("probe requires either `monitors` or `profile` (or `return_audio_fingerprints: true` with `audio_wavs_b64`)");
+        bail!("probe requires `monitors`, `profile`, `compute_internal_signals: true`, or `return_audio_fingerprints: true`");
     };
 
     // Baseline pass for Z-score calibration
@@ -432,8 +816,16 @@ pub fn execute_probe(
     }
 
     let num_layers = model.num_layers();
+    let prev_active_prof = super::current_profile();
+    if let Some(ref prof_name) = req.profile
+        && let Some(resolved_p) = super::global_registry().resolve(prof_name)
+    {
+        super::set_active_profile(Some(resolved_p));
+    }
 
     // Target prompts / audio utterances pass (0 decoded tokens!)
+    let mut zone2_units: Vec<Vec<f32>> = Vec::new();
+    let mut zone3_units: Vec<Vec<f32>> = Vec::new();
     let mut raw_rows: Vec<(
         usize,
         String,
@@ -441,6 +833,7 @@ pub fn execute_probe(
         Option<(f32, f32)>,
         Vec<(String, f32, f32, String)>,
         Option<AudioUtteranceFingerprint>,
+        Option<InternalReliabilitySignals>,
     )> = Vec::with_capacity(target_len);
     for idx in 0..target_len {
         let p = req.prompts.get(idx).map(String::as_str).unwrap_or("");
@@ -482,10 +875,33 @@ pub fn execute_probe(
             } else {
                 format!("<audio:{idx}>")
             };
-            raw_rows.push((idx, preview, bundle.total_tokens, None, scored, fp));
+            let isig = if req.compute_internal_signals {
+                if !req.paired_eval.is_empty() {
+                    zone2_units.push(pool_zone_unit(acts_for_mon, num_layers, 0.30, 0.70));
+                    zone3_units.push(pool_zone_unit(acts_for_mon, num_layers, 0.75, 1.00));
+                }
+                compute_prompt_internal_signals(acts_for_mon, num_layers)
+            } else {
+                None
+            };
+            raw_rows.push((idx, preview, bundle.total_tokens, None, scored, fp, isig));
         } else {
             let toks = encode_prompt(tokenizer, p, req.no_think, None, req.raw_mode)?;
             let acts = collect_prompt_activations(model, &toks)?;
+            let eff_layers = acts
+                .keys()
+                .map(|&(l, _)| l + 1)
+                .max()
+                .unwrap_or(num_layers);
+            let isig = if req.compute_internal_signals {
+                if !req.paired_eval.is_empty() {
+                    zone2_units.push(pool_zone_unit(&acts, eff_layers, 0.30, 0.70));
+                    zone3_units.push(pool_zone_unit(&acts, eff_layers, 0.75, 1.00));
+                }
+                compute_prompt_internal_signals(&acts, eff_layers)
+            } else {
+                None
+            };
             let scored = score_activations_against_monitors(&acts, &mon_set);
             let surp = if req.compute_surprisal {
                 Some(compute_prefill_surprisal(model, &toks)?)
@@ -493,9 +909,10 @@ pub fn execute_probe(
                 None
             };
             let preview: String = p.chars().take(120).collect();
-            raw_rows.push((idx, preview, toks.len(), surp, scored, None));
+            raw_rows.push((idx, preview, toks.len(), surp, scored, None, isig));
         }
     }
+    super::set_active_profile(prev_active_prof);
 
     // Compute per-monitor mean/std from baseline_prompts if provided, else across target prompts
     let mut stats: HashMap<String, (f32, f32)> = HashMap::new();
@@ -507,7 +924,7 @@ pub fn execute_probe(
         } else {
             raw_rows
                 .iter()
-                .filter_map(|(_, _, _, _, scs, _)| {
+                .filter_map(|(_, _, _, _, scs, _, _)| {
                     scs.iter().find(|(n, _, _, _)| n == &mon.label).map(|x| x.1)
                 })
                 .collect()
@@ -519,7 +936,7 @@ pub fn execute_probe(
     }
 
     let mut results = Vec::with_capacity(raw_rows.len());
-    for (idx, preview, tok_cnt, surp, scored, audio_fp) in raw_rows {
+    for (idx, preview, tok_cnt, surp, scored, audio_fp, isig) in raw_rows {
         let mut scores = BTreeMap::new();
         let mut z_scores = BTreeMap::new();
         let mut ranked = Vec::with_capacity(scored.len());
@@ -573,6 +990,7 @@ pub fn execute_probe(
             scores,
             z_scores,
             audio_fingerprint: audio_fp,
+            internal_signals: isig,
         });
     }
 
@@ -630,12 +1048,41 @@ pub fn execute_probe(
         }
     }
 
+    let latent_stability = if req.compute_internal_signals && req.paired_eval.len() >= 3 {
+        let mut z2_pairs = Vec::new();
+        let mut z3_pairs = Vec::new();
+        for &[a, b] in &req.paired_eval {
+            if a < zone3_units.len() && b < zone3_units.len() {
+                z2_pairs.push((zone2_units[a].clone(), zone2_units[b].clone()));
+                z3_pairs.push((zone3_units[a].clone(), zone3_units[b].clone()));
+            }
+        }
+        if z3_pairs.len() >= 3 {
+            let (lss2, _, kts2, _) = compute_zone_lss_and_kts(&z2_pairs);
+            let (lss3, disp3, kts3, cos3) = compute_zone_lss_and_kts(&z3_pairs);
+            Some(LatentStabilityReport {
+                num_pairs: z3_pairs.len(),
+                lss_zone2: lss2,
+                lss_zone3: lss3,
+                median_norm_disp_zone3: disp3,
+                kts_spearman_zone2: kts2,
+                kts_spearman_zone3: kts3,
+                mean_raw_cosine_zone3: cos3,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(ProbeReport {
         model_fingerprint: current_model_fingerprint(),
         monitor_count: mon_set.monitors.len(),
         results,
         counterfactual_deltas,
         paired_stats,
+        latent_stability,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
 }

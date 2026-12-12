@@ -713,3 +713,49 @@ pub async fn delete_ngram_bank(Path(name): Path<String>) -> Response {
             .into_response()
     }
 }
+
+/// GET /v1/special/virtual_engrams
+pub async fn get_virtual_engrams() -> Json<serde_json::Value> {
+    Json(super::virtual_engram::list_engrams_json())
+}
+
+/// POST /v1/special/virtual_engrams
+pub async fn post_virtual_engram(
+    Json(req): Json<super::virtual_engram::VirtualEngramSpec>,
+) -> Response {
+    let rx = super::scanner::submit_upsert_virtual_engram(req);
+    match tokio::time::timeout(std::time::Duration::from_secs(180), rx).await {
+        Ok(Ok(Ok(summary))) => Json(serde_json::json!({
+            "status": "ok",
+            "virtual_engram": summary,
+        }))
+        .into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "virtual_engram compile timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+/// DELETE /v1/special/virtual_engrams/{name}
+pub async fn delete_virtual_engram(Path(name): Path<String>) -> Response {
+    if super::virtual_engram::delete_engram(&name) {
+        Json(serde_json::json!({
+            "status": "deleted",
+            "name": name,
+        }))
+        .into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("virtual_engram '{name}' not found") })),
+        )
+            .into_response()
+    }
+}

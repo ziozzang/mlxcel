@@ -263,6 +263,16 @@ impl Rank2AdapterSet {
     /// Supports both site-specific keys (`layers.{L}.attn.{B,s,A,bias,rms}`,
     /// `layers.{L}.mlp.{B,s,A,bias,rms}`) and legacy shared keys (`layers.{L}.{B,s,A,bias}`).
     pub fn load_mingled(bindings: &[super::registry::ResolvedRank2Binding]) -> Result<Arc<Self>> {
+        Self::load_mingled_with_ties(bindings, None)
+    }
+
+    /// Load and mingle Rank-2 / steering adapters with optional **TIES-Mingling** (`arXiv:2612.17246` §5.4):
+    /// trims bottom `(1 - density)` small-magnitude coordinates per adapter, elects the coordinate-wise
+    /// aggregate consensus sign, and zeroes conflicting-sign coordinates across co-mounted adapters.
+    pub fn load_mingled_with_ties(
+        bindings: &[super::registry::ResolvedRank2Binding],
+        ties_density: Option<f32>,
+    ) -> Result<Arc<Self>> {
         let mut by_site: HashMap<(usize, BranchSite), Vec<Rank2LayerHostTerm>> = HashMap::new();
         let mut loaded_count = 0usize;
 
@@ -351,6 +361,63 @@ impl Rank2AdapterSet {
                 }
             }
             loaded_count += 1;
+        }
+
+        if let Some(raw_d) = ties_density.filter(|d| d.is_finite() && *d > 0.0) {
+            let density = raw_d.clamp(0.05, 1.0);
+            for terms in by_site.values_mut() {
+                let bias_cnt = terms.iter().filter(|t| t.steering_bias.is_some()).count();
+                if bias_cnt < 2 {
+                    continue;
+                }
+                let h = terms
+                    .iter()
+                    .find_map(|t| t.steering_bias.as_ref().map(Vec::len))
+                    .unwrap_or(0);
+                if h == 0 {
+                    continue;
+                }
+                // Step 1: Trim bottom `(1 - density)` coordinates per adapter bias
+                if density < 0.9999 {
+                    let keep_k = ((h as f32 * density).ceil() as usize).clamp(1, h);
+                    for term in terms.iter_mut() {
+                        if let Some(ref mut bv) = term.steering_bias
+                            && bv.len() == h
+                        {
+                            let mut mags: Vec<f32> = bv.iter().map(|x| x.abs()).collect();
+                            mags.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+                            let thr = mags[keep_k - 1];
+                            for x in bv.iter_mut() {
+                                if x.abs() < thr {
+                                    *x = 0.0;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Step 2 & 3: Elect coordinate-wise consensus sign & zero conflicting signs
+                let mut sum_vec = vec![0.0f32; h];
+                for term in terms.iter() {
+                    if let Some(ref bv) = term.steering_bias
+                        && bv.len() == h
+                    {
+                        for (s, &x) in sum_vec.iter_mut().zip(bv.iter()) {
+                            *s += x;
+                        }
+                    }
+                }
+                for term in terms.iter_mut() {
+                    if let Some(ref mut bv) = term.steering_bias
+                        && bv.len() == h
+                    {
+                        for (x, &s) in bv.iter_mut().zip(sum_vec.iter()) {
+                            if (*x * s) <= 0.0 {
+                                *x = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let max_layer_idx = by_site.keys().map(|&(l, _)| l).max().unwrap_or(0);
@@ -724,6 +791,15 @@ fn apply_active_rank2_visit(
     } else {
         branch
     };
+
+    // Inference-engine Virtual Engram sidecar (non-N-gram-native residual N-gram memory).
+    let branch = super::virtual_engram::apply_active_virtual_engram(
+        visit_idx,
+        phys_idx,
+        physical_layers,
+        site,
+        branch,
+    );
 
     // Direct surgical Parameter-ID patches (`zero` / `scale` / `add` / `clamp`).
     if profile.param_patches.is_some() {

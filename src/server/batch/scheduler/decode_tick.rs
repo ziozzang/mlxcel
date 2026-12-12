@@ -1235,6 +1235,35 @@ impl BatchScheduler {
         };
         let input = mlxcel_core::step_inputs::stage_i32(&last_tokens, &[b as i32, 1]);
 
+        let _ve_decode_guard = if let Some(max_k) =
+            crate::special::virtual_engram::active_profile_needs_decode_tail()
+        {
+            let mut tails = Vec::with_capacity(b);
+            for &seq_id in seq_ids {
+                if let Some(s) = self.active_batch.get(seq_id) {
+                    let p_len = s.prompt_tokens.len();
+                    let g_len = s.generated_tokens.len();
+                    let total = p_len + g_len;
+                    let keep = max_k.min(total);
+                    let mut row_tail = Vec::with_capacity(keep);
+                    let start = total - keep;
+                    for idx in start..total {
+                        if idx < p_len {
+                            row_tail.push(s.prompt_tokens[idx]);
+                        } else {
+                            row_tail.push(s.generated_tokens[idx - p_len]);
+                        }
+                    }
+                    tails.push(row_tail);
+                } else {
+                    tails.push(Vec::new());
+                }
+            }
+            Some(crate::special::virtual_engram::enter_decode_batch(&tails))
+        } else {
+            None
+        };
+
         debug_assert!(
             {
                 let unique: HashSet<_> = seq_ids.iter().collect();

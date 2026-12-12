@@ -681,6 +681,17 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         axum::routing::delete(crate::special::routes::delete_ngram_bank),
     ));
     inventory.push(reg(
+        "/v1/special/virtual_engrams",
+        Method::POST,
+        get(crate::special::routes::get_virtual_engrams)
+            .post(crate::special::routes::post_virtual_engram),
+    ));
+    inventory.push(reg(
+        "/v1/special/virtual_engrams/{name}",
+        Method::DELETE,
+        axum::routing::delete(crate::special::routes::delete_virtual_engram),
+    ));
+    inventory.push(reg(
         "/v1/special/reload",
         Method::POST,
         post(crate::special::routes::post_reload),

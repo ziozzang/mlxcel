@@ -935,6 +935,10 @@ enum PendingScannerTask {
         req: super::ngram_bank::NgramBankSpec,
         notify: oneshot::Sender<Result<super::ngram_bank::NgramBankSummary, String>>,
     },
+    UpsertVirtualEngram {
+        req: super::virtual_engram::VirtualEngramSpec,
+        notify: oneshot::Sender<Result<super::virtual_engram::VirtualEngramSummary, String>>,
+    },
 }
 
 struct ScannerManager {
@@ -1244,6 +1248,12 @@ pub fn run_one_tick(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
                 .map_err(|e| e.to_string());
             let _ = notify.send(res);
         }
+        PendingScannerTask::UpsertVirtualEngram { req, notify } => {
+            let res = super::virtual_engram::CompiledVirtualEngram::compile(model, tokenizer, req)
+                .map(super::virtual_engram::upsert_compiled_engram)
+                .map_err(|e| e.to_string());
+            let _ = notify.send(res);
+        }
     }
 }
 
@@ -1358,6 +1368,19 @@ pub fn submit_upsert_ngram_bank(
         let mut mgr = manager().lock().unwrap();
         mgr.queue
             .push_back(PendingScannerTask::UpsertNgramBank { req, notify: tx });
+        SCANNER_PENDING.store(true, Ordering::Release);
+    }
+    rx
+}
+
+pub fn submit_upsert_virtual_engram(
+    req: super::virtual_engram::VirtualEngramSpec,
+) -> oneshot::Receiver<Result<super::virtual_engram::VirtualEngramSummary, String>> {
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut mgr = manager().lock().unwrap();
+        mgr.queue
+            .push_back(PendingScannerTask::UpsertVirtualEngram { req, notify: tx });
         SCANNER_PENDING.store(true, Ordering::Release);
     }
     rx
@@ -1685,6 +1708,7 @@ pub(crate) fn collect_prompt_activations(
     model: &LoadedModel,
     tokens: &[i32],
 ) -> Result<HashMap<(usize, BranchSite), Vec<f32>>> {
+    let _ve_guard = super::virtual_engram::enter_prefill_piece(tokens, 0, tokens.len());
     let _guard = enter_collect_hook();
     let _ = forward_last_logits_f32(model, tokens)?;
     let acts = take_collected_activations();

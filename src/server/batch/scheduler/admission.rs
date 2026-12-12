@@ -174,6 +174,14 @@ impl BatchScheduler {
             return;
         }
 
+        if images.is_empty() && audio.is_empty() && videos.is_empty() {
+            crate::special::virtual_engram::maybe_augment_kv_prefix_tokens(
+                self.engine.model(),
+                options.special_profile.as_deref(),
+                &mut prompt_tokens,
+            );
+        }
+
         // b10621 context admission (#1472): a prompt that does not fit the
         // per-slot KV bound is refused with upstream's own wording
         // (server-context.cpp, ERROR_TYPE_EXCEED_CONTEXT_SIZE), whether or
@@ -395,7 +403,7 @@ impl BatchScheduler {
         let has_layer_loops = options
             .special_profile
             .as_deref()
-            .is_some_and(|p| p.has_layer_loops());
+            .is_some_and(|p| p.has_layer_loops() || p.spec.virtual_engram.is_some());
         let ctx_ref = if (is_multimodal && !vlm_sharing_ok)
             || (!is_multimodal && self.request_memory_policy_enabled())
             || has_layer_loops
