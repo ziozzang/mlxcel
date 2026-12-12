@@ -380,12 +380,14 @@ struct LayerVisitContext {
     visit_idx: usize,
     phys_idx: usize,
     physical_layers: usize,
+    rep_idx: usize,
 }
 
 thread_local! {
     static DEVICE_CACHE: RefCell<Option<ThreadRank2Cache>> = const { RefCell::new(None) };
     static EXTRA_DEVICE_CACHE: RefCell<HashMap<(usize, i32), HashMap<(usize, BranchSite), Vec<CachedDeviceTerm>>>> = RefCell::new(HashMap::new());
     static CURRENT_LAYER_VISIT: std::cell::Cell<Option<LayerVisitContext>> = const { std::cell::Cell::new(None) };
+    static FORWARD_PHYS_COUNTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Scoped RAII guard binding the current decoder layer execution context (both
@@ -405,27 +407,45 @@ pub fn enter_layer(layer_idx: usize) -> LayerScopeGuard {
     enter_layer_visit(layer_idx, layer_idx, 0)
 }
 
-/// Bind `(visit_idx, phys_idx, physical_layers)` for a looped layer pass.
-///
-/// - During Heretic contrast training, taps and trial overrides key on `visit_idx`
-///   so looped passes learn distinct per-pass directions and scales.
-/// - During serving, adapters trained on an unlooped model (`max_layer_idx < physical_layers`)
-///   automatically resolve via `phys_idx`, while adapters trained on a looped schedule
-///   (`max_layer_idx >= physical_layers`) resolve via `visit_idx`.
+/// Bind `(visit_idx, phys_idx, physical_layers)` for a looped layer pass, also
+/// tracking the per-forward physical-layer repetition count `rep_idx` (`0` on Pass 1,
+/// `1` on Pass 2, `2` on Pass 3, etc.).
 #[inline]
 pub fn enter_layer_visit(
     visit_idx: usize,
     phys_idx: usize,
     physical_layers: usize,
 ) -> LayerScopeGuard {
+    let rep_idx = FORWARD_PHYS_COUNTS.with(|cell| {
+        let mut counts = cell.borrow_mut();
+        if visit_idx == 0 {
+            counts.clear();
+        }
+        if counts.len() <= phys_idx {
+            counts.resize(phys_idx + 1, 0);
+        }
+        let r = counts[phys_idx];
+        counts[phys_idx] = r + 1;
+        r
+    });
     let prev = CURRENT_LAYER_VISIT.with(|c| {
         c.replace(Some(LayerVisitContext {
             visit_idx,
             phys_idx,
             physical_layers,
+            rep_idx,
         }))
     });
     LayerScopeGuard { prev }
+}
+
+/// Return the current worker thread's `(visit_idx, phys_idx, physical_layers, rep_idx)`
+/// decoder layer execution scope, if inside a layer forward pass.
+#[inline]
+pub fn current_layer_visit_info() -> Option<(usize, usize, usize, usize)> {
+    CURRENT_LAYER_VISIT
+        .with(|c| c.get())
+        .map(|ctx| (ctx.visit_idx, ctx.phys_idx, ctx.physical_layers, ctx.rep_idx))
 }
 
 /// Apply active Rank-2 / Heretic directional terms using the thread-local

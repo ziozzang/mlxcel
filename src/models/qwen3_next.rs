@@ -1729,12 +1729,18 @@ impl SparseMoeBlock {
 
         // Router logits
         let logits = self.router.forward(&x_flat);
+        let logits_shape = mlxcel_core::array_shape(&logits);
+        let n_experts = logits_shape[1];
+        let moe_hook = crate::special::moe_router::is_moe_hook_active();
+        let logits = if moe_hook {
+            crate::special::moe_router::apply_pre_router_overrides(logits, n_experts as usize)
+        } else {
+            logits
+        };
         let gates = mlxcel_core::softmax(&logits, -1);
 
         // Top-k selection
         let k = self.num_experts_per_tok as i32;
-        let logits_shape = mlxcel_core::array_shape(&logits);
-        let n_experts = logits_shape[1];
         let kth = n_experts - k;
 
         let indices = mlxcel_core::argpartition(&logits, kth, -1);
@@ -1746,6 +1752,13 @@ impl SparseMoeBlock {
         if self.norm_topk_prob {
             let sum = mlxcel_core::sum_axis(&scores, -1, true);
             scores = mlxcel_core::divide(&scores, &sum);
+        }
+        if moe_hook {
+            scores = crate::special::moe_router::apply_post_topk_overrides(
+                &topk_indices,
+                scores,
+                n_experts as usize,
+            );
         }
 
         // Expert computation. Fused single-token decode kernel (#268) on by
@@ -1777,6 +1790,18 @@ impl SparseMoeBlock {
         // Shared expert
         let shared_y = self.shared_expert.forward(&x_flat);
         let shared_gate = mlxcel_core::sigmoid(&self.shared_expert_gate.forward(&x_flat));
+        let shared_gate = if moe_hook {
+            let sg = crate::special::moe_router::apply_shared_gate_override(shared_gate);
+            crate::special::moe_router::observe_router_probabilities(
+                &gates,
+                self.num_experts_per_tok,
+                true,
+                Some(&sg),
+            );
+            sg
+        } else {
+            shared_gate
+        };
         let shared_y = mlxcel_core::multiply(&shared_y, &shared_gate);
 
         let result = mlxcel_core::add(&y, &shared_y);

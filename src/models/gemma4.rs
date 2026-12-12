@@ -514,7 +514,7 @@ impl TextConfig {
 
 pub type RootQuantization = QuantizationArgs;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ModelArgs {
     pub model_type: String,
     pub text_config: serde_json::Value,
@@ -524,6 +524,48 @@ pub struct ModelArgs {
     pub quantization: Option<RootQuantization>,
     #[serde(default)]
     pub quantization_config: Option<serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for ModelArgs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let root = serde_json::Value::deserialize(deserializer)?;
+        let Some(obj) = root.as_object() else {
+            return Err(serde::de::Error::custom("expected JSON object for Gemma4 ModelArgs"));
+        };
+        let model_type = obj
+            .get("model_type")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("model_type"))?
+            .to_string();
+        // Support both nested VLM configs (`{"text_config": {...}}`) and flat HuggingFace
+        // `Gemma4ForCausalLM` / `gemma4_text` configs (`google/cellgemma-e4b`, etc.)!
+        let text_config = match obj.get("text_config") {
+            Some(tc) if !tc.is_null() => tc.clone(),
+            _ => root.clone(),
+        };
+        let eos_token_id = obj.get("eos_token_id").cloned();
+        let quantization = match obj.get("quantization") {
+            Some(v) if !v.is_null() => Some(
+                serde_json::from_value::<RootQuantization>(v.clone())
+                    .map_err(serde::de::Error::custom)?,
+            ),
+            _ => None,
+        };
+        let quantization_config = obj
+            .get("quantization_config")
+            .filter(|v| !v.is_null())
+            .cloned();
+        Ok(Self {
+            model_type,
+            text_config,
+            eos_token_id,
+            quantization,
+            quantization_config,
+        })
+    }
 }
 
 impl ModelArgs {
@@ -1181,6 +1223,19 @@ impl Router {
     pub fn forward(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let x = mlxcel_core::fast_rms_norm(x, &self.scale_with_root, self.rms_eps);
         let expert_scores = self.proj.forward(&x);
+        let moe_hook = crate::special::moe_router::is_moe_hook_active();
+        let n_experts = *mlxcel_core::array_shape(&expert_scores).last().unwrap_or(&0) as usize;
+        let expert_scores = if moe_hook {
+            let modified =
+                crate::special::moe_router::apply_pre_router_overrides(expert_scores, n_experts);
+            crate::special::moe_router::observe_router_raw_logits(
+                &modified,
+                self.top_k_experts as usize,
+            );
+            modified
+        } else {
+            expert_scores
+        };
 
         // Pick top-k before softmax so softmax runs over k=8 values,
         // not the full num_experts=128. Use the same negative-kth
@@ -1191,7 +1246,14 @@ impl Router {
         let top_k_weights = mlxcel_core::take_along_axis(&expert_scores, &top_k_indices, -1);
         let top_k_weights = mlxcel_core::softmax(&top_k_weights, -1);
         let expert_scale = mlxcel_core::take(&self.per_expert_scale, &top_k_indices, 0);
-        let top_k_weights = mlxcel_core::multiply(&top_k_weights, &expert_scale);
+        let mut top_k_weights = mlxcel_core::multiply(&top_k_weights, &expert_scale);
+        if moe_hook {
+            top_k_weights = crate::special::moe_router::apply_post_topk_overrides(
+                &top_k_indices,
+                top_k_weights,
+                n_experts,
+            );
+        }
 
         (top_k_indices, top_k_weights)
     }
@@ -3177,11 +3239,23 @@ impl SubopTimer {
         }
         mlxcel_core::eval(tensor);
         let dt = self.last.elapsed();
+        let f32_v = mlxcel_core::utils::array_to_vec_f32(&mlxcel_core::astype(
+            tensor,
+            mlxcel_core::dtype::FLOAT32,
+        ));
+        let non_fin = f32_v.iter().filter(|v| !v.is_finite()).count();
+        let max_abs = f32_v
+            .iter()
+            .filter(|v| v.is_finite())
+            .fold(0.0f32, |acc, &v| acc.max(v.abs()));
         eprintln!(
-            "[SUBOP] layer={:02} name={} ms={:.4}",
+            "[SUBOP] layer={:02} name={} ms={:.4} non_finite={}/{} max_abs={:.4e}",
             self.layer_idx,
             name,
-            dt.as_secs_f64() * 1000.0
+            dt.as_secs_f64() * 1000.0,
+            non_fin,
+            f32_v.len(),
+            max_abs
         );
         self.last = std::time::Instant::now();
     }
@@ -5281,14 +5355,8 @@ impl Gemma4Model {
         validate_quantization_scheme(&config_value)?;
 
         let is_quantized = super::sanitize::config_has_quantization_metadata(&config_value);
-        let (mut weights, weight_backing) = if is_quantized {
-            super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?
-        } else {
-            (
-                crate::models::load_text_weights(model_dir, None)?,
-                super::sanitize::Gemma4WeightBacking::default(),
-            )
-        };
+        let (mut weights, weight_backing) =
+            super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?;
         if is_quantized {
             super::sanitize::sanitize_gemma4_nvfp4_weights(&mut weights, Some(&config_value))?;
         }
@@ -5590,14 +5658,8 @@ impl Gemma4StageModel {
         validate_quantization_scheme(&config_value)?;
 
         let is_quantized = super::sanitize::config_has_quantization_metadata(&config_value);
-        let (mut weights, weight_backing) = if is_quantized {
-            super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?
-        } else {
-            (
-                crate::models::load_text_weights(model_dir, None)?,
-                super::sanitize::Gemma4WeightBacking::default(),
-            )
-        };
+        let (mut weights, weight_backing) =
+            super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?;
         if is_quantized {
             super::sanitize::sanitize_gemma4_nvfp4_weights(&mut weights, Some(&config_value))?;
         }

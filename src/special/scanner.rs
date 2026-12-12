@@ -927,6 +927,14 @@ enum PendingScannerTask {
         req: super::compiler::CompileProfileRequest,
         notify: oneshot::Sender<Result<super::compiler::CompileProfileReport, String>>,
     },
+    MoeProbe {
+        req: super::moe_router::MoeProbeRequest,
+        notify: oneshot::Sender<Result<super::moe_router::MoeProbeReport, String>>,
+    },
+    UpsertNgramBank {
+        req: super::ngram_bank::NgramBankSpec,
+        notify: oneshot::Sender<Result<super::ngram_bank::NgramBankSummary, String>>,
+    },
 }
 
 struct ScannerManager {
@@ -1225,6 +1233,17 @@ pub fn run_one_tick(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
                 .map_err(|e| e.to_string());
             let _ = notify.send(res);
         }
+        PendingScannerTask::MoeProbe { req, notify } => {
+            let res = super::moe_router::execute_moe_probe(model, tokenizer, &req)
+                .map_err(|e| e.to_string());
+            let _ = notify.send(res);
+        }
+        PendingScannerTask::UpsertNgramBank { req, notify } => {
+            let res = super::ngram_bank::CompiledNgramBank::compile(tokenizer, req)
+                .map(super::ngram_bank::upsert_compiled_bank)
+                .map_err(|e| e.to_string());
+            let _ = notify.send(res);
+        }
     }
 }
 
@@ -1313,6 +1332,32 @@ pub fn submit_compile_profile(
         let mut mgr = manager().lock().unwrap();
         mgr.queue
             .push_back(PendingScannerTask::CompileProfile { req, notify: tx });
+        SCANNER_PENDING.store(true, Ordering::Release);
+    }
+    rx
+}
+
+pub fn submit_moe_probe(
+    req: super::moe_router::MoeProbeRequest,
+) -> oneshot::Receiver<Result<super::moe_router::MoeProbeReport, String>> {
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut mgr = manager().lock().unwrap();
+        mgr.queue
+            .push_back(PendingScannerTask::MoeProbe { req, notify: tx });
+        SCANNER_PENDING.store(true, Ordering::Release);
+    }
+    rx
+}
+
+pub fn submit_upsert_ngram_bank(
+    req: super::ngram_bank::NgramBankSpec,
+) -> oneshot::Receiver<Result<super::ngram_bank::NgramBankSummary, String>> {
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut mgr = manager().lock().unwrap();
+        mgr.queue
+            .push_back(PendingScannerTask::UpsertNgramBank { req, notify: tx });
         SCANNER_PENDING.store(true, Ordering::Release);
     }
     rx

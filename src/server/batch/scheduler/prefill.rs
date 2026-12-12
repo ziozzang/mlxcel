@@ -289,6 +289,9 @@ impl BatchScheduler {
                 || p.has_layer_loops()
                 || p.has_adaptive_loops()
                 || p.has_monitors()
+                || p.needs_moe_prefill_capture()
+                || !p.spec.moe_overrides.is_empty()
+                || p.spec.ngram_bank.is_some()
         });
         let seq = if bypass_speculative {
             seq
@@ -684,6 +687,16 @@ impl BatchScheduler {
         let b = seqs.len();
         let max_len = seqs.iter().map(|s| s.prompt_tokens.len()).max().unwrap();
         let can_pad_prefill = self.engine.model().supports_padded_prefill();
+        if seqs.iter().any(|s| {
+            s.special_profile
+                .as_ref()
+                .is_some_and(|p| p.needs_moe_prefill_capture())
+        }) {
+            for seq in seqs {
+                self.execute_full_prefill(seq);
+            }
+            return;
+        }
         if !can_pad_prefill && seqs.iter().any(|s| s.prompt_tokens.len() != max_len) {
             // Should not happen for a planner-approved cohort (it only batches
             // equal-length rows on equal-length-only models), but stay safe.
@@ -888,6 +901,12 @@ impl BatchScheduler {
         let needs_history = seq.sampling.needs_token_history();
         let token_history = initial_token_history(&seq.prompt_tokens, needs_history);
         seq.prefill_offset = plan.adopted();
+
+        let _moe_cap = seq
+            .special_profile
+            .as_ref()
+            .is_some_and(|p| p.needs_moe_prefill_capture())
+            .then(crate::special::moe_router::enter_moe_capture);
 
         let logits = if seq.vlm_embeddings.is_some() {
             match self.run_embedding_prefill(&mut seq, &plan) {
@@ -1237,6 +1256,13 @@ impl BatchScheduler {
                 }
             }
         }
+        // MoE-router 0ms task/format dispatch (`auto_router_ngram` / `router_profile_map` / static `ngram_bank`):
+        // binds the winning `CompiledNgramBank` (and optional decode-only special profile) BEFORE
+        // `step_row(..., first_token = true)` so token #0 and `prime_prompt_lookup` both see it!
+        crate::special::ngram_bank::bind_sequence_at_prefill_end(
+            seq.seq_id,
+            &mut seq.special_profile,
+        );
         let context = self.context_bound();
         let outcome = {
             let mut row = step_rows::step_row(&mut seq, &self.tokenizer, context, true);

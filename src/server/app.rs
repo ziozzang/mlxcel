@@ -650,6 +650,37 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         post(crate::special::routes::post_compile_profile),
     ));
     inventory.push(reg(
+        "/v1/special/moe/probe",
+        Method::POST,
+        post(crate::special::routes::post_moe_probe),
+    ));
+    inventory.push(reg(
+        "/v1/special/moe/prototypes",
+        Method::GET,
+        get(crate::special::routes::get_moe_prototypes)
+            .delete(crate::special::routes::delete_moe_prototypes),
+    ));
+    inventory.push(reg(
+        "/v1/special/moe/last_dispatch",
+        Method::GET,
+        get(crate::special::routes::get_moe_last_dispatch),
+    ));
+    inventory.push(reg(
+        "/v1/special/moe/last_dispatch/clear",
+        Method::POST,
+        post(crate::special::routes::post_moe_dispatch_clear),
+    ));
+    inventory.push(reg(
+        "/v1/special/ngram_banks",
+        Method::POST,
+        get(crate::special::routes::get_ngram_banks).post(crate::special::routes::post_ngram_bank),
+    ));
+    inventory.push(reg(
+        "/v1/special/ngram_banks/{name}",
+        Method::DELETE,
+        axum::routing::delete(crate::special::routes::delete_ngram_bank),
+    ));
+    inventory.push(reg(
         "/v1/special/reload",
         Method::POST,
         post(crate::special::routes::post_reload),

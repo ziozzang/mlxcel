@@ -201,7 +201,12 @@ impl BatchScheduler {
     ///
     /// Used by: `execute_prefill`, the prefill-role handoff.
     pub(super) fn run_planned_prefill(&mut self, seq: SequenceInfo) {
-        if self.prefill_plan_for(&seq).is_single_pass() {
+        if self.prefill_plan_for(&seq).is_single_pass()
+            || seq
+                .special_profile
+                .as_ref()
+                .is_some_and(|p| p.needs_moe_prefill_capture())
+        {
             self.execute_full_prefill(seq);
         } else {
             self.start_chunked_prefill(seq);

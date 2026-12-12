@@ -336,6 +336,25 @@ pub struct ProfileSpec {
     /// Optional native token-level decode dynamics (`lif` and/or `dual_branch`).
     #[serde(default)]
     pub decode_dynamics: Option<super::dynamics::DecodeDynamicsSpec>,
+    /// Optional per-layer and per-loop-pass (`"all"`, `"pass1_only"`, `"loop_refine_only"`)
+    /// MoE expert routing & weight overrides (`router_temp`, `expert_logit_biases`, `expert_weight_scales`).
+    #[serde(default)]
+    pub moe_overrides: Vec<super::moe_router::MoeExpertOverrideSpec>,
+    /// Optional static N-gram / few-shot response-format bank name attached to every request on this profile.
+    #[serde(default)]
+    pub ngram_bank: Option<String>,
+    /// When `true`, captures the prompt's MoE router signature during prefill and automatically
+    /// switches to the matching domain's `CompiledNgramBank` before sampling token #0 (`0` extra forward pass).
+    #[serde(default)]
+    pub auto_router_ngram: bool,
+    /// Optional explicit map `moe_domain_label -> ngram_bank_name` used when `auto_router_ngram` is `true`
+    /// (falls back to matching `NgramBankSpec.domain_label` or `name`).
+    #[serde(default)]
+    pub router_ngram_map: BTreeMap<String, String>,
+    /// Optional map `moe_domain_label -> target_profile_name` promoting decode to a domain-specialized
+    /// profile (e.g. `.ple` overlay or specialist `moe_overrides`) at prefill completion with 0ms re-prefill.
+    #[serde(default)]
+    pub router_profile_map: BTreeMap<String, String>,
     /// Optional named decoding policy from top-level `policies` (merged over `defaults`).
     #[serde(default)]
     pub policy: Option<String>,
@@ -416,6 +435,13 @@ impl ResolvedProfile {
     #[inline]
     pub fn has_adaptive_loops(&self) -> bool {
         self.adaptive_loops.iter().any(|r| r.rule.has_action())
+    }
+
+    /// Returns `true` when prefill must capture MoE router distributions to dispatch an N-gram bank
+    /// or domain-specific decode profile before token #0.
+    #[inline]
+    pub fn needs_moe_prefill_capture(&self) -> bool {
+        self.spec.auto_router_ngram || !self.spec.router_profile_map.is_empty()
     }
 
     /// Build a per-request promoted profile with optional dynamic `layer_loops`,
@@ -668,6 +694,8 @@ fn compute_adapter_cache_salt(
     layer_loops: &[LayerLoopSpec],
     monitors: &[super::monitor::ResolvedMonitorBinding],
     param_patches: &[super::param_id::ParamPatchSpec],
+    moe_overrides: &[super::moe_router::MoeExpertOverrideSpec],
+    needs_router_capture: bool,
 ) -> Option<String> {
     let has_loops = layer_loops.iter().any(|s| s.start < s.end && s.repeats > 1);
     if ple_paths.is_empty()
@@ -676,6 +704,8 @@ fn compute_adapter_cache_salt(
         && !has_loops
         && monitors.is_empty()
         && param_patches.is_empty()
+        && moe_overrides.is_empty()
+        && !needs_router_capture
     {
         return None;
     }
@@ -735,6 +765,15 @@ fn compute_adapter_cache_salt(
     "param_patches".hash(&mut hasher);
     for pp in param_patches {
         pp.hash_into(&mut hasher);
+    }
+    if !moe_overrides.is_empty() {
+        "moe_overrides".hash(&mut hasher);
+        for mo in moe_overrides {
+            mo.hash_into(&mut hasher);
+        }
+    }
+    if needs_router_capture {
+        "moe_router_capture".hash(&mut hasher);
     }
     Some(format!("adapters:{:016x}", hasher.finish()))
 }
@@ -1072,6 +1111,8 @@ fn resolve_all(config: &SpecialConfigFile, revision: u64) -> BTreeMap<String, Ar
             &layer_loops,
             &resolved_monitors,
             &spec.param_patches,
+            &spec.moe_overrides,
+            spec.auto_router_ngram || !spec.router_profile_map.is_empty(),
         );
         out.insert(
             name.clone(),

@@ -1455,6 +1455,14 @@ impl BatchScheduler {
                     .token_only
                     .as_ref()
                     .and_then(|row| row.speculative_stats());
+                if let Some(ref sp) = speculative {
+                    crate::special::moe_router::update_dispatch_speculative(
+                        seq.seq_id.as_u64(),
+                        sp.draft_rounds,
+                        sp.draft_n,
+                        sp.draft_n_accepted,
+                    );
+                }
                 if let Some(routed) = seq.routed.take() {
                     // Streaming on the output thread (#3669): it holds the
                     // detokenizer, so it streams the held tail, builds the

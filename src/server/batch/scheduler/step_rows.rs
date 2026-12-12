@@ -142,7 +142,8 @@ pub(crate) fn fused_gate(seq: &SequenceInfo) -> FusedRowGate<'_> {
     FusedRowGate {
         sampling: &seq.sampling,
         needs_mask: seq.structured.is_some(),
-        needs_override: !seq.thinking.is_disabled(),
+        needs_override: !seq.thinking.is_disabled()
+            || crate::special::ngram_bank::has_active_logit_guidance(seq.seq_id),
         logprobs_enabled: seq.logprobs_config.enabled,
     }
 }
@@ -170,6 +171,12 @@ pub(crate) fn step_row<'s>(
             &mut seq.sampling,
         );
     }
+    crate::special::ngram_bank::apply_step_ngram_bias(
+        seq.seq_id,
+        &seq.prompt_tokens,
+        &seq.generated_tokens,
+        &mut seq.sampling.token_bias,
+    );
 
     let SequenceInfo {
         seq_id,

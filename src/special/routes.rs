@@ -56,6 +56,11 @@ pub async fn get_profiles() -> Json<serde_json::Value> {
                 "monitors": p.spec.monitors,
                 "param_patches": p.spec.param_patches,
                 "decode_dynamics": p.spec.decode_dynamics,
+                "moe_overrides": p.spec.moe_overrides,
+                "ngram_bank": p.spec.ngram_bank,
+                "auto_router_ngram": p.spec.auto_router_ngram,
+                "router_ngram_map": p.spec.router_ngram_map,
+                "router_profile_map": p.spec.router_profile_map,
                 "policy": p.spec.policy,
                 "effective_decoding_policy": *p.decoding_policy,
                 "description": p.spec.description,
@@ -620,5 +625,91 @@ pub async fn post_compile_profile(
             Json(serde_json::json!({ "error": "compile_profile request timed out" })),
         )
             .into_response(),
+    }
+}
+
+/// POST /v1/special/moe/probe
+/// 0-token prefill MoE router tomography, specialist `ExpertId` discovery, LOOCV task classifier,
+/// pass-by-pass loop sharpening audit, and live domain prototype enrollment.
+pub async fn post_moe_probe(Json(req): Json<super::moe_router::MoeProbeRequest>) -> Response {
+    let rx = super::scanner::submit_moe_probe(req);
+    match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+        Ok(Ok(Ok(report))) => Json(serde_json::json!(report)).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "moe probe request timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /v1/special/moe/prototypes
+pub async fn get_moe_prototypes() -> Json<serde_json::Value> {
+    Json(super::moe_router::prototypes_status_json())
+}
+
+/// DELETE /v1/special/moe/prototypes
+pub async fn delete_moe_prototypes() -> Json<serde_json::Value> {
+    super::moe_router::clear_prototypes();
+    Json(serde_json::json!({ "status": "cleared" }))
+}
+
+/// GET /v1/special/moe/last_dispatch
+pub async fn get_moe_last_dispatch() -> Json<serde_json::Value> {
+    Json(super::moe_router::last_dispatch_json())
+}
+
+/// POST /v1/special/moe/last_dispatch/clear
+pub async fn post_moe_dispatch_clear() -> Json<serde_json::Value> {
+    super::moe_router::clear_dispatch_history();
+    Json(serde_json::json!({ "status": "cleared" }))
+}
+
+/// GET /v1/special/ngram_banks
+pub async fn get_ngram_banks() -> Json<serde_json::Value> {
+    Json(super::ngram_bank::list_banks_json())
+}
+
+/// POST /v1/special/ngram_banks
+pub async fn post_ngram_bank(Json(req): Json<super::ngram_bank::NgramBankSpec>) -> Response {
+    let rx = super::scanner::submit_upsert_ngram_bank(req);
+    match tokio::time::timeout(std::time::Duration::from_secs(60), rx).await {
+        Ok(Ok(Ok(summary))) => Json(serde_json::json!({
+            "status": "ok",
+            "bank": summary,
+        }))
+        .into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "ngram_bank compile timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+/// DELETE /v1/special/ngram_banks/{name}
+pub async fn delete_ngram_bank(Path(name): Path<String>) -> Response {
+    if super::ngram_bank::delete_bank(&name) {
+        Json(serde_json::json!({
+            "status": "deleted",
+            "name": name,
+        }))
+        .into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("ngram bank '{name}' not found") })),
+        )
+            .into_response()
     }
 }

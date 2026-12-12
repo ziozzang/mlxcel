@@ -229,13 +229,27 @@ impl SparseMoeBlock {
 
         // Get router logits
         let logits = self.router.forward(&x_flat);
+        let n_experts = mlxcel_core::array_shape(&logits)[1];
+        let moe_hook = crate::special::moe_router::is_moe_hook_active();
+        let logits = if moe_hook {
+            crate::special::moe_router::apply_pre_router_overrides(logits, n_experts as usize)
+        } else {
+            logits
+        };
 
         // Apply softmax to get routing probabilities
         let gates = mlxcel_core::softmax(&logits, -1);
+        if moe_hook {
+            crate::special::moe_router::observe_router_probabilities(
+                &gates,
+                self.num_experts_per_tok,
+                true,
+                None,
+            );
+        }
 
         // Top-k selection using argpartition
         let k = self.num_experts_per_tok as i32;
-        let n_experts = mlxcel_core::array_shape(&logits)[1];
         let kth = n_experts - k;
 
         let indices = mlxcel_core::argpartition(&logits, kth, -1);
@@ -252,6 +266,13 @@ impl SparseMoeBlock {
         if self.norm_topk_prob {
             let sum = mlxcel_core::sum_axis(&scores, -1, true);
             scores = mlxcel_core::divide(&scores, &sum);
+        }
+        if moe_hook {
+            scores = crate::special::moe_router::apply_post_topk_overrides(
+                &topk_indices,
+                scores,
+                n_experts as usize,
+            );
         }
 
         // Apply experts and weighted-sum. Fused single-token decode kernel

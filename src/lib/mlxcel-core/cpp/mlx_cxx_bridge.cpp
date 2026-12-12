@@ -2296,8 +2296,9 @@ namespace {
         auto fn = [](const std::vector<array>& inputs) -> std::vector<array> {
             const auto& scores = inputs[0];
             const auto& cap = inputs[1];
-            auto result = mlx::core::multiply(
-                mlx::core::tanh(mlx::core::divide(scores, cap)), cap);
+            auto scaled = mlx::core::clip(
+                mlx::core::divide(scores, cap), array(-20.0f), array(20.0f));
+            auto result = mlx::core::multiply(mlx::core::tanh(scaled), cap);
             return {mlx::core::astype(result, scores.dtype())};
         };
         return compile_shapeless_audited("compiled_softcap", fn);
