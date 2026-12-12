@@ -905,6 +905,8 @@ pub fn execute_probe(
         && let Some(resolved_p) = super::global_registry().resolve(prof_name)
     {
         super::set_active_profile(Some(resolved_p));
+    } else {
+        super::set_active_profile(None);
     }
 
     // Target prompts / audio utterances / VLM images pass (0 decoded tokens! Supports mixed rows!)
