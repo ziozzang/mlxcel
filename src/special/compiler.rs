@@ -281,6 +281,7 @@ pub fn execute_compile_profile(
             monitors: Vec::new(),
             margin_tests: Vec::new(),
             adapters_dir: Some(req.adapter_dir.clone()),
+            layer_loops: Vec::new(),
             reference_path: Some(fp_path.clone()),
             reference_inline: None,
             no_think: true,

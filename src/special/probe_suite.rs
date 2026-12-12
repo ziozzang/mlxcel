@@ -1124,6 +1124,10 @@ pub struct ReferenceFingerprint {
     pub circuit_margins: Vec<CircuitMarginStats>,
     pub global_com: Option<f32>,
     pub global_dhr: Option<f32>,
+    #[serde(default)]
+    pub per_site_max_abs: BTreeMap<String, f32>,
+    #[serde(default)]
+    pub per_site_nonfinite_count: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1147,6 +1151,9 @@ pub struct DiffMriRequest {
     pub margin_tests: Vec<DiffMriPairPrompt>,
     #[serde(default)]
     pub adapters_dir: Option<String>,
+    /// Optional `layer_loops` active during activation telemetry (e.g. for FP16 >65,504 vs BF16 overflow profiling).
+    #[serde(default)]
+    pub layer_loops: Vec<LayerLoopSpec>,
     /// Path to save (`action="fingerprint"`) or load (`action="compare"`) the ReferenceFingerprint JSON.
     #[serde(default)]
     pub reference_path: Option<String>,
@@ -1191,9 +1198,28 @@ fn measure_fingerprint(
     }
 
     let mut hub_vals: HashMap<String, Vec<f32>> = HashMap::new();
+    let mut per_site_max_abs: BTreeMap<String, f32> = BTreeMap::new();
+    let mut per_site_nonfinite_count: BTreeMap<String, usize> = BTreeMap::new();
     for p in prompts {
         let toks = encode_prompt(tokenizer, p, no_think, None, false)?;
         let acts = collect_prompt_activations(model, &toks)?;
+        for (&(layer, site), vec) in &acts {
+            let skey = format!("L{layer:02}.{}", site.as_str());
+            let mut m_abs = per_site_max_abs.get(&skey).copied().unwrap_or(0.0f32);
+            let mut nf = 0usize;
+            for &v in vec {
+                if v.is_finite() {
+                    let av = v.abs();
+                    if av > m_abs {
+                        m_abs = av;
+                    }
+                } else {
+                    nf += 1;
+                }
+            }
+            per_site_max_abs.insert(skey.clone(), m_abs);
+            *per_site_nonfinite_count.entry(skey).or_insert(0) += nf;
+        }
         for (raw, pid) in &parsed_hubs {
             if let Some(ch) = pid.channel
                 && let Some(vec) = acts.get(&(pid.layer, pid.site))
@@ -1283,6 +1309,8 @@ fn measure_fingerprint(
         circuit_margins,
         global_com,
         global_dhr,
+        per_site_max_abs,
+        per_site_nonfinite_count,
     })
 }
 
@@ -1292,6 +1320,11 @@ pub fn execute_diff_mri(
     req: &DiffMriRequest,
 ) -> Result<serde_json::Value> {
     let t0 = std::time::Instant::now();
+    let _loops_guard = if req.layer_loops.is_empty() {
+        None
+    } else {
+        Some(super::enter_layer_loops_override(Some(Arc::new(req.layer_loops.clone()))))
+    };
     match req.action.as_str() {
         "fingerprint" => {
             if req.calibration_prompts.is_empty() {
