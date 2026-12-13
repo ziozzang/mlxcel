@@ -67,6 +67,10 @@ pub struct LayerEmbedRequest {
     /// (defaults to `stop_after_visit` if set).
     #[serde(default)]
     pub target_visit: Option<usize>,
+    /// Optional list of specific layer visit indices (e.g. `[l_syn, l_uni]`) to capture in a
+    /// single early-exited forward pass when `capture_all_layers == false` (`2-Tap Blending`).
+    #[serde(default)]
+    pub target_visits: Option<Vec<usize>>,
     /// Physical early-exit: break out of the decoder layer loop immediately after
     /// `visit_idx == stop_after_visit`, skipping all deeper layers.
     #[serde(default)]
@@ -120,6 +124,7 @@ struct ActiveCaptureState {
     capture_hidden_stages: bool,
     capture_all_layers: bool,
     target_visit: Option<usize>,
+    target_visits: Vec<usize>,
     stop_after_visit: Option<usize>,
     skip_lm_head: bool,
     non_bos_start: usize,
@@ -149,6 +154,7 @@ fn enter_prompt_capture(
     capture_hidden_stages: bool,
     capture_all_layers: bool,
     target_visit: Option<usize>,
+    target_visits: Vec<usize>,
     stop_after_visit: Option<usize>,
     skip_lm_head: bool,
     non_bos_start: usize,
@@ -160,6 +166,7 @@ fn enter_prompt_capture(
             capture_hidden_stages,
             capture_all_layers,
             target_visit,
+            target_visits,
             stop_after_visit,
             skip_lm_head,
             non_bos_start,
@@ -308,7 +315,9 @@ pub fn after_layer_visit(visit_idx: usize, h: &MlxArray) -> bool {
     }
     CAPTURE_STATE.with(|s| {
         if let Some(st) = s.borrow_mut().as_mut() {
-            let want = st.capture_all_layers || st.target_visit == Some(visit_idx);
+            let want = st.capture_all_layers
+                || st.target_visit == Some(visit_idx)
+                || st.target_visits.contains(&visit_idx);
             if st.capture_hidden_stages
                 && want
                 && let Some(pools) = slice_pools_f32(h, st.non_bos_start, st.span_start)
@@ -598,7 +607,11 @@ pub fn execute_layer_embeddings(
         bail!("compute_rerank_logits=true requires skip_lm_head=false and stop_after_visit=None");
     }
 
-    let eff_target = req.target_visit.or(req.stop_after_visit);
+    let multi_targets: Vec<usize> = req.target_visits.clone().unwrap_or_default();
+    let eff_target = req
+        .target_visit
+        .or_else(|| multi_targets.last().copied())
+        .or(req.stop_after_visit);
     let want_tok_seq = req
         .output_token_seq_bin_path
         .as_deref()
@@ -613,8 +626,8 @@ pub fn execute_layer_embeddings(
     // Capture hidden stages unless this is a pure `compute_rerank_logits` throughput/scoring call
     // with no `output_bin_path`.
     let capture_hidden_stages = want_bin_stages || !req.compute_rerank_logits;
-    if capture_hidden_stages && !req.capture_all_layers && eff_target.is_none() {
-        bail!("capture_all_layers=false requires target_visit or stop_after_visit");
+    if capture_hidden_stages && !req.capture_all_layers && eff_target.is_none() && multi_targets.is_empty() {
+        bail!("capture_all_layers=false requires target_visit, target_visits, or stop_after_visit");
     }
 
     let mode_str = req.rerank_logit_mode.as_deref().unwrap_or("both");
@@ -663,7 +676,8 @@ pub fn execute_layer_embeddings(
         let _g = enter_prompt_capture(
             capture_hidden_stages,
             req.capture_all_layers,
-            eff_target,
+            if multi_targets.is_empty() { eff_target } else { None },
+            multi_targets.clone(),
             req.stop_after_visit,
             req.skip_lm_head,
             w_beg,
@@ -733,7 +747,8 @@ pub fn execute_layer_embeddings(
         let _g = enter_prompt_capture(
             capture_hidden_stages,
             req.capture_all_layers,
-            eff_target,
+            if multi_targets.is_empty() { eff_target } else { None },
+            multi_targets.clone(),
             req.stop_after_visit,
             req.skip_lm_head,
             *non_bos_start,
@@ -838,5 +853,14 @@ mod tests {
         let row = [-1.0f32, -1.0f32, -3.0f32];
         let v = logaddexp_slice(&row, &[0, 1]);
         assert!((v - (-1.0f32 + 2.0f32.ln())).abs() < 1e-5);
+    }
+
+    #[test]
+    fn multi_tap_request_deserializes_cleanly() {
+        let js = r#"{"prompts":["hello"],"capture_all_layers":false,"target_visits":[7,15],"stop_after_visit":15}"#;
+        let req: LayerEmbedRequest = serde_json::from_str(js).unwrap();
+        assert_eq!(req.target_visits, Some(vec![7, 15]));
+        assert_eq!(req.stop_after_visit, Some(15));
+        assert!(req.skip_lm_head);
     }
 }
