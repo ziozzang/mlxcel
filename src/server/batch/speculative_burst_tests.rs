@@ -335,6 +335,8 @@ fn make_test_sequence() -> (SequenceInfo, mpsc::Receiver<GenerateEvent>) {
         merged_eos: Vec::new(),
         thinking: ThinkingState::disabled(),
         structured: None,
+        special_profile: None,
+        decoding_policy: None,
     };
 
     (seq, rx)

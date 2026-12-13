@@ -176,7 +176,12 @@ fn compute_prefill_surprisal(model: &LoadedModel, tokens: &[i32]) -> Result<(f32
     }
     let l = tokens.len();
     let input_ids = mlxcel_core::from_slice_i32(tokens, &[1, l as i32]);
-    let logits = if let Some(mut layers) = model.make_layer_state() {
+    let active_schedule = super::active_layer_schedule(model.num_layers());
+    let layer_state = match active_schedule.as_deref() {
+        Some(sched) => model.make_layer_state_for_schedule(sched),
+        None => model.make_layer_state(),
+    };
+    let logits = if let Some(mut layers) = layer_state {
         let req = LayerStateForward {
             input_ids: &input_ids,
             input_embeddings: None,
@@ -189,7 +194,12 @@ fn compute_prefill_surprisal(model: &LoadedModel, tokens: &[i32]) -> Result<(f32
             .forward_layer_state(&req, std::slice::from_mut(&mut slice))
             .map_err(|e| anyhow::anyhow!("probe surprisal forward_layer_state failed: {e}"))?
     } else {
-        let mut caches = model.make_caches();
+        let mut caches = match active_schedule.as_deref() {
+            Some(sched) => (0..sched.len())
+                .map(|_| mlxcel_core::layers::KVCache::new())
+                .collect(),
+            None => model.make_caches(),
+        };
         model.forward(&input_ids, &mut caches, None)
     };
     let shape = mlxcel_core::array_shape(&logits);

@@ -2785,7 +2785,7 @@ mod tests {
         );
         std::fs::write(&art_path, safetensors::serialize(views, None).unwrap()).unwrap();
 
-        let loaded = Rank2AdapterSet::load_mingled(&[super::registry::ResolvedRank2Binding {
+        let loaded = Rank2AdapterSet::load_mingled(&[crate::special::registry::ResolvedRank2Binding {
             path: art_path,
             alpha: 0.5,
             sites: Vec::new(),

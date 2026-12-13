@@ -707,6 +707,8 @@ pub fn analyze_adapters(req: &AnalyzeAdaptersRequest) -> Result<AnalyzeAdaptersR
             repeats: 2,
             mhc_beta: Some(0.25),
             mhc_mode: Some("birkhoff".to_string()),
+            sharpen_eps: None,
+            sharpen_gain: None,
         },
     };
 

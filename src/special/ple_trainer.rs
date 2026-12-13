@@ -1933,6 +1933,8 @@ mod tests {
             monitor: Some(MonitorMetric::ValLoss),
             forget_margin: Some(9.5),
             forget_weight: Some(1.5),
+            kl_ceiling: None,
+            target_refusal_prob: None,
         });
         req.batch = Some(BatchConfig {
             grad_accum_steps: Some(3),
@@ -1977,6 +1979,8 @@ mod tests {
             monitor: None,
             forget_margin: None,
             forget_weight: None,
+            kl_ceiling: None,
+            target_refusal_prob: None,
         });
         let cfg = ResolvedTrainConfig::from_request(&req);
         assert_eq!(cfg.target_loss, None);

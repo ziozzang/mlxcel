@@ -442,6 +442,8 @@ pub fn execute_compile_profile(
         repeats: 2,
         mhc_beta: Some(req.mhc_beta),
         mhc_mode: Some("birkhoff".to_string()),
+        sharpen_eps: None,
+        sharpen_gain: None,
     }];
 
     let decode_dynamics = if rules.is_empty() {

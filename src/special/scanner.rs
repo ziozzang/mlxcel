@@ -1159,12 +1159,27 @@ pub fn run_one_tick(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
         return;
     };
 
+    struct UnsteeredScannerProfileGuard(Option<std::sync::Arc<super::ResolvedProfile>>);
+    impl UnsteeredScannerProfileGuard {
+        fn enter_clean() -> Self {
+            let prev = super::current_profile();
+            super::set_active_profile(None);
+            Self(prev)
+        }
+    }
+    impl Drop for UnsteeredScannerProfileGuard {
+        fn drop(&mut self) {
+            super::set_active_profile(self.0.take());
+        }
+    }
+
     match task {
         PendingScannerTask::Scan {
             job_id,
             req,
             notify,
         } => {
+            let _clean_guard = UnsteeredScannerProfileGuard::enter_clean();
             update_job_stage(&job_id, "running", "scanning");
             let res = execute_scan(model, tokenizer, &job_id, &req);
             match res {
@@ -1198,20 +1213,24 @@ pub fn run_one_tick(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
             }
         }
         PendingScannerTask::Inspect { req, notify } => {
+            let _clean_guard = UnsteeredScannerProfileGuard::enter_clean();
             let res = execute_inspect(model, tokenizer, &req).map_err(|e| e.to_string());
             let _ = notify.send(res);
         }
         PendingScannerTask::CalibrateBaseline { req, notify } => {
+            let _clean_guard = UnsteeredScannerProfileGuard::enter_clean();
             let res = calibrate_baseline_now(model, tokenizer, &req)
                 .map(|_| baseline_status_json())
                 .map_err(|e| e.to_string());
             let _ = notify.send(res);
         }
         PendingScannerTask::Explain { req, notify } => {
+            let _clean_guard = UnsteeredScannerProfileGuard::enter_clean();
             let res = execute_explain(model, tokenizer, &req).map_err(|e| e.to_string());
             let _ = notify.send(res);
         }
         PendingScannerTask::LoopOptimize { req, notify } => {
+            let _clean_guard = UnsteeredScannerProfileGuard::enter_clean();
             let res = execute_loop_optimize(model, tokenizer, &req).map_err(|e| e.to_string());
             let _ = notify.send(res);
         }
@@ -4410,6 +4429,8 @@ fn execute_loop_optimize(
                 repeats: r,
                 mhc_beta: beta_opt,
                 mhc_mode: mhc_mode.clone(),
+                sharpen_eps: None,
+                sharpen_gain: None,
             };
             let _loop_guard =
                 super::enter_layer_loops_override(Some(std::sync::Arc::new(vec![spec])));
@@ -4510,6 +4531,8 @@ fn execute_loop_optimize(
                 repeats: c.repeats,
                 mhc_beta: c.mhc_beta,
                 mhc_mode: c.mhc_mode.clone(),
+                sharpen_eps: None,
+                sharpen_gain: None,
             }]
         })
         .unwrap_or_default();

@@ -60,6 +60,10 @@ use super::model_owned::ModelOwnedSequenceState;
 /// Diagnostic override of Mini's `loop_config.num_passes` (the one-pass
 /// ablation in issue #3228). Unset uses the checkpoint's value.
 pub const LOOP_PASSES_ENV: &str = "MLXCEL_INKLING2_LOOP_PASSES";
+/// Optional RMS-preserving signed power sharpening exponent `ε` applied to Inkling 2's
+/// inter-pass message bank between Pass 1 and Pass 2 (enabling `3-Pass → Sharpened 2-Pass`).
+pub const INTER_PASS_SHARPEN_EPS_ENV: &str = "MLXCEL_INKLING2_SHARPEN_EPS";
+pub const INTER_PASS_SHARPEN_GAIN_ENV: &str = "MLXCEL_INKLING2_SHARPEN_GAIN";
 
 enum Head {
     /// Unquantized head kept as f32 `[vocab, hidden]`: the checkpoint asks
@@ -76,6 +80,7 @@ pub struct Inkling2Model {
     layers: Vec<Inkling2DecoderLayer>,
     layer_indices: Vec<usize>,
     loop_config: Option<Inkling2LoopConfig>,
+    inter_pass_sharpen: Option<(f32, f32)>,
     /// One f32 `[4, hidden]` (attn, k, v, mlp) query per core layer.
     message_queries: Vec<UniquePtr<MlxArray>>,
     final_input: AttentionResidual,
@@ -112,6 +117,24 @@ fn loop_passes_override() -> Result<Option<usize>, String> {
             .map(Some)
             .ok_or_else(|| format!("{LOOP_PASSES_ENV} must be an integer in 1..=64, got {raw:?}")),
         _ => Ok(None),
+    }
+}
+
+fn inter_pass_sharpen_override() -> Option<(f32, f32)> {
+    let eps = std::env::var(INTER_PASS_SHARPEN_EPS_ENV)
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let gain = std::env::var(INTER_PASS_SHARPEN_GAIN_ENV)
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    if eps.abs() > 1e-6 || (gain - 1.0).abs() > 1e-6 {
+        Some((eps, gain))
+    } else {
+        None
     }
 }
 
@@ -243,8 +266,10 @@ impl Inkling2Model {
             .map(|_| InklingLayerCache::new())
             .collect();
         let eos_token_ids = config.eos_token_ids();
+        let inter_pass_sharpen = inter_pass_sharpen_override();
         Ok(Self {
             loop_config: text.loop_config,
+            inter_pass_sharpen,
             config,
             embed_tokens,
             embed_norm,
@@ -364,7 +389,15 @@ impl Inkling2Model {
                             .collect();
                         states.push(mlxcel_core::astype(&x, dtype::FLOAT32));
                         let stacked = mlxcel_core::stack_owned(&states, -2);
-                        bank = Some(mlxcel_core::fast_rms_norm_no_weight(&stacked, 1e-6));
+                        let mut normed_bank = mlxcel_core::fast_rms_norm_no_weight(&stacked, 1e-6);
+                        if let Some((eps, gain)) = self.inter_pass_sharpen {
+                            normed_bank = crate::special::pseudo_mhc::sharpen_and_scale_delta(
+                                &normed_bank,
+                                eps,
+                                gain,
+                            );
+                        }
+                        bank = Some(normed_bank);
                         x = mlxcel_core::copy(prelude_x);
                         blocks = copy_all(prelude_blocks);
                     }

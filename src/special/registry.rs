@@ -110,6 +110,29 @@ pub struct LayerLoopSpec {
     /// or `"anchor"` (fixed Pass-1 anchor interpolation).
     #[serde(default)]
     pub mhc_mode: Option<String>,
+    /// Optional RMS-preserving signed power sharpening exponent `ε` applied to the Pass-1
+    /// block delta `Δh_1 = h_pass1 - h_entry` (`u_i = sign(Δh_{1,i}) * (|Δh_{1,i}| + 1e-6)^(1 + ε)`
+    /// rescaled back to `RMS(Δh_1)`), enabling `Pass 1 → Sharpen(Δh_1) → Pass 2` (`repeats = 2`)
+    /// or zero-extra-layer single-pass sharpening (`repeats = 1`).
+    #[serde(default)]
+    pub sharpen_eps: Option<f32>,
+    /// Optional directional gain `g` multiplying the Pass-1 block delta `Δh_1` (`1.0` preserves
+    /// exact token-wise RMS norm; `g > 1.0` amplifies the block update vector).
+    #[serde(default)]
+    pub sharpen_gain: Option<f32>,
+}
+
+impl LayerLoopSpec {
+    #[inline]
+    pub fn has_sharpen_or_gain(&self) -> bool {
+        let has_eps = self
+            .sharpen_eps
+            .is_some_and(|e| e.is_finite() && e.abs() > 1e-6);
+        let has_gain = self
+            .sharpen_gain
+            .is_some_and(|g| g.is_finite() && g > 0.0 && (g - 1.0).abs() > 1e-6);
+        has_eps || has_gain
+    }
 }
 
 impl PartialEq for LayerLoopSpec {
@@ -119,6 +142,8 @@ impl PartialEq for LayerLoopSpec {
             && self.repeats == other.repeats
             && self.mhc_beta.map(f32::to_bits) == other.mhc_beta.map(f32::to_bits)
             && self.mhc_mode == other.mhc_mode
+            && self.sharpen_eps.map(f32::to_bits) == other.sharpen_eps.map(f32::to_bits)
+            && self.sharpen_gain.map(f32::to_bits) == other.sharpen_gain.map(f32::to_bits)
     }
 }
 
@@ -131,6 +156,8 @@ impl Hash for LayerLoopSpec {
         self.repeats.hash(state);
         self.mhc_beta.map(f32::to_bits).hash(state);
         self.mhc_mode.hash(state);
+        self.sharpen_eps.map(f32::to_bits).hash(state);
+        self.sharpen_gain.map(f32::to_bits).hash(state);
     }
 }
 
@@ -138,7 +165,8 @@ impl Hash for LayerLoopSpec {
 /// model with `physical_layers` layers.
 ///
 /// Returns `None` when the effective schedule equals the identity `0..physical_layers`
-/// (ensuring zero allocation and zero overhead on unlooped profiles).
+/// AND no single-pass sharpening/gain operator is active (ensuring zero allocation and
+/// zero overhead on unlooped profiles).
 pub fn expand_layer_loops(
     specs: &[LayerLoopSpec],
     physical_layers: usize,
@@ -146,6 +174,7 @@ pub fn expand_layer_loops(
     if specs.is_empty() || physical_layers == 0 {
         return None;
     }
+    let mut has_single_pass_sharpen = false;
     let mut blocks: Vec<(usize, usize, usize)> = specs
         .iter()
         .filter_map(|s| {
@@ -153,6 +182,9 @@ pub fn expand_layer_loops(
             let end = s.end.min(physical_layers);
             if start < end && s.repeats > 1 {
                 Some((start, end, s.repeats.min(8)))
+            } else if start < end && s.repeats == 1 && s.has_sharpen_or_gain() {
+                has_single_pass_sharpen = true;
+                Some((start, end, 1))
             } else {
                 None
             }
@@ -193,7 +225,8 @@ pub fn expand_layer_loops(
         }
         schedule.push(l);
     }
-    if schedule.len() == physical_layers
+    if !has_single_pass_sharpen
+        && schedule.len() == physical_layers
         && schedule.iter().enumerate().all(|(i, &l)| i == l)
     {
         None
@@ -433,12 +466,13 @@ impl ResolvedProfile {
             .is_some_and(|m| !m.monitors.is_empty())
     }
 
-    /// Returns `true` when this profile defines at least one active (`repeats > 1`) layer loop.
+    /// Returns `true` when this profile defines at least one active layer loop or single-pass
+    /// block-delta sharpening/gain operator.
     #[inline]
     pub fn has_layer_loops(&self) -> bool {
         self.layer_loops
             .iter()
-            .any(|s| s.start < s.end && s.repeats > 1)
+            .any(|s| s.start < s.end && (s.repeats > 1 || s.has_sharpen_or_gain()))
     }
 
     /// Returns `true` when this profile defines monitor-driven Adaptive Test-Time Compute,
@@ -711,7 +745,9 @@ fn compute_adapter_cache_salt(
     virtual_engram_scale: Option<f32>,
     ties_density: Option<f32>,
 ) -> Option<String> {
-    let has_loops = layer_loops.iter().any(|s| s.start < s.end && s.repeats > 1);
+    let has_loops = layer_loops
+        .iter()
+        .any(|s| s.start < s.end && (s.repeats > 1 || s.has_sharpen_or_gain()));
     if ple_paths.is_empty()
         && rank2.is_empty()
         && persona.is_none()

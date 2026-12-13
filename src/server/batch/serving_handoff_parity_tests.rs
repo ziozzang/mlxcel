@@ -211,6 +211,8 @@ fn make_request_with(
         merged_eos: Vec::new(),
         thinking: crate::server::thinking_budget::ThinkingState::disabled(),
         structured: None,
+        special_profile: None,
+        decoding_policy: None,
     };
     (seq, rx)
 }
