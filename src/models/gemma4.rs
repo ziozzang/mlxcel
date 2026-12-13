@@ -4396,7 +4396,7 @@ impl Gemma4TextModel {
         // which is why a family whose plain masks are unavailable can still
         // decline the trim.
         let trim_row: Option<i32> = keep_row
-            .filter(|_| !kv_shared_tail_trim_disabled())
+            .filter(|_| !kv_shared_tail_trim_disabled() && !crate::special::layer_embed::is_active())
             .filter(|&p| {
                 self.config.num_kv_shared_layers > 0
                     && self.config.first_kv_shared_layer_idx() > 0
@@ -4467,6 +4467,7 @@ impl Gemma4TextModel {
         } else {
             None
         };
+        crate::special::layer_embed::record_embed_input(&h);
 
         for (visit_idx, &i) in visits.iter().enumerate() {
             let _layer_guard =
@@ -4592,6 +4593,9 @@ impl Gemma4TextModel {
             if let Some(ref mut mhc) = mhc_state {
                 h = mhc.after_visit(visit_idx, h);
             }
+            if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                break;
+            }
             if let Some(start) = layer_build_start {
                 eprintln!(
                     "[LAYER_BUILD {:02}] type={} seq_len={} ms={:.3}",
@@ -4667,6 +4671,7 @@ impl Gemma4TextModel {
             h
         } else {
             let normalized = self.norm.forward(&h);
+            crate::special::layer_embed::record_final_norm(&normalized);
             if sinks.as_ref().is_some_and(|s| s.capture_probe) {
                 probe_trace::capture(n_layers, "final", "final norm", &normalized);
             }
@@ -5405,6 +5410,9 @@ impl Gemma4Model {
         let hidden =
             self.text_model
                 .forward(input_ids, input_embeddings, caches, mask, per_layer_inputs);
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         let mut logits = self.text_model.embed_tokens.as_linear(&hidden);
         if let Some(cap) = self.config.final_logit_softcapping {
             logits = mlxcel_core::compiled_softcap(&logits, cap);
@@ -5460,6 +5468,9 @@ impl Gemma4Model {
     /// `last_pos` row of `hidden` only. Both are per-position operations, so
     /// the row equals the same row of the full-sequence logits.
     fn logits_at(&self, hidden: &MlxArray, last_pos: usize) -> UniquePtr<MlxArray> {
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         let last = mlxcel_core::generate::logits_at_position(hidden, last_pos);
         let mut logits = self.text_model.embed_tokens.as_linear(&last);
         if let Some(cap) = self.config.final_logit_softcapping {
@@ -5530,6 +5541,9 @@ impl Gemma4Model {
             None,
             None,
         );
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         let mut logits = self.text_model.embed_tokens.as_linear(&hidden);
         if let Some(cap) = self.config.final_logit_softcapping {
             logits = mlxcel_core::compiled_softcap(&logits, cap);

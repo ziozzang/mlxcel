@@ -18,6 +18,7 @@ pub mod dynamics;
 pub mod finetune;
 pub mod heretic_trainer;
 pub mod intervene;
+pub mod layer_embed;
 pub mod moe_router;
 pub mod monitor;
 pub mod ngram_bank;

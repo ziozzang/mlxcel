@@ -92,6 +92,7 @@ impl MuseGlimmerTextModel {
             Some(embeds) => mlxcel_core::copy(embeds),
             None => self.embed_input_ids(input_ids),
         };
+        crate::special::layer_embed::record_embed_input(&h);
         let n_layers = self.layers.len();
         let active_schedule =
             crate::special::active_layer_schedule(n_layers).filter(|s| caches.len() == s.len());
@@ -112,9 +113,16 @@ impl MuseGlimmerTextModel {
             if let Some(ref mut mhc) = mhc_state {
                 h = mhc.after_visit(visit_idx, h);
             }
+            if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                break;
+            }
         }
         h = mlxcel_core::generate::select_row(h, row);
         h = self.norm.forward(&h);
+        crate::special::layer_embed::record_final_norm(&h);
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         let logits = self.lm_head.forward(&h);
         Self::softcap_logits(
             &logits,

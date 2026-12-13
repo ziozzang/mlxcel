@@ -610,6 +610,11 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         post(crate::special::routes::post_probe),
     ));
     inventory.push(reg(
+        "/v1/special/layer_embeddings",
+        Method::POST,
+        post(crate::special::routes::post_layer_embeddings),
+    ));
+    inventory.push(reg(
         "/v1/special/eval/sweep",
         Method::POST,
         post(crate::special::routes::post_eval_sweep),

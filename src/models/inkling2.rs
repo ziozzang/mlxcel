@@ -369,6 +369,7 @@ impl Inkling2Model {
         );
         let _rows = self.row_invariant_scope(&mlxcel_core::array_shape(embeddings));
         let mut x = mlxcel_core::copy(embeddings);
+        crate::special::layer_embed::record_embed_input(&x);
         let mut blocks: Vec<UniquePtr<MlxArray>> = Vec::new();
         let mut prelude: Option<(UniquePtr<MlxArray>, Vec<UniquePtr<MlxArray>>)> = None;
         let mut bank: Option<UniquePtr<MlxArray>> = None;
@@ -425,6 +426,9 @@ impl Inkling2Model {
             let mut visit_rows: Vec<&mut InklingLayerCache> =
                 rows.iter_mut().map(|caches| &mut caches[visit]).collect();
             x = self.layers[index].forward(&x, &mut blocks, &mut visit_rows, messages.as_deref());
+            if crate::special::layer_embed::after_layer_visit(visit, &x) {
+                break;
+            }
         }
         let out = self.final_input.forward(&blocks, &x);
         let out = mlxcel_core::squeeze_axis(&mlxcel_core::utils::slice_axis(&out, -2, 0, 1), -2);
@@ -454,6 +458,10 @@ impl Inkling2Model {
     fn project(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
         let text = &self.config.text_config;
         let h = self.norm.forward(hidden);
+        crate::special::layer_embed::record_final_norm(&h);
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], dtype::FLOAT32);
+        }
         let h = mlxcel_core::astype(
             &mlxcel_core::astype(&h, mlxcel_core::array_dtype(&self.embed_norm.weight)),
             dtype::FLOAT32,

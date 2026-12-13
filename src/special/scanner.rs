@@ -952,6 +952,10 @@ enum PendingScannerTask {
         req: super::virtual_engram::VirtualEngramSpec,
         notify: oneshot::Sender<Result<super::virtual_engram::VirtualEngramSummary, String>>,
     },
+    LayerEmbeddings {
+        req: super::layer_embed::LayerEmbedRequest,
+        notify: oneshot::Sender<Result<super::layer_embed::LayerEmbedReport, String>>,
+    },
 }
 
 struct ScannerManager {
@@ -1286,7 +1290,26 @@ pub fn run_one_tick(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
                 .map_err(|e| e.to_string());
             let _ = notify.send(res);
         }
+        PendingScannerTask::LayerEmbeddings { req, notify } => {
+            let _clean_guard = UnsteeredScannerProfileGuard::enter_clean();
+            let res = super::layer_embed::execute_layer_embeddings(model, tokenizer, &req)
+                .map_err(|e| e.to_string());
+            let _ = notify.send(res);
+        }
     }
+}
+
+pub fn submit_layer_embeddings(
+    req: super::layer_embed::LayerEmbedRequest,
+) -> oneshot::Receiver<Result<super::layer_embed::LayerEmbedReport, String>> {
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut mgr = manager().lock().unwrap();
+        mgr.queue
+            .push_back(PendingScannerTask::LayerEmbeddings { req, notify: tx });
+        SCANNER_PENDING.store(true, Ordering::Release);
+    }
+    rx
 }
 
 pub fn submit_probe(

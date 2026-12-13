@@ -1868,6 +1868,7 @@ impl Qwen35Model {
 
         let shape = mlxcel_core::array_shape(&h);
         let seq_len = shape[1];
+        crate::special::layer_embed::record_embed_input(&h);
 
         // Create masks. A single-row prefill leaves causality to MLX's causal
         // mode (`prefill_causal_mask`, #3051), which the full-attention layer
@@ -1912,6 +1913,9 @@ impl Qwen35Model {
                 if let Some(ref mut mhc) = mhc_state {
                     h = mhc.after_visit(visit_idx, h);
                 }
+                if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                    break;
+                }
             }
         } else {
             let phys_total = self.layers.len();
@@ -1930,6 +1934,9 @@ impl Qwen35Model {
                     fa_mask.as_deref()
                 };
                 h = layer.forward(&h, mask, cache, position_ids);
+                if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                    break;
+                }
             }
         }
 
@@ -1938,6 +1945,10 @@ impl Qwen35Model {
             None => h,
         };
         let h = self.norm.forward(&h);
+        crate::special::layer_embed::record_final_norm(&h);
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
 
         if let Some(ref lm_head) = self.lm_head {
             lm_head.forward(&h)
@@ -3331,6 +3342,7 @@ impl Qwen35Model {
 
         let shape = mlxcel_core::array_shape(&h);
         let seq_len = shape[1];
+        crate::special::layer_embed::record_embed_input(&h);
 
         let fa_mask = if seq_len > 1 {
             let offset = self.fa_offset(caches, Qwen3NextCache::offset);
@@ -3759,6 +3771,7 @@ impl Qwen35Model {
 
         let shape = mlxcel_core::array_shape(&h);
         let seq_len = shape[1];
+        crate::special::layer_embed::record_embed_input(&h);
 
         let fa_mask = if seq_len > 1 {
             let offset = self.fa_offset(caches, HybridLayerCache::layer_offset);
@@ -3929,6 +3942,7 @@ impl Qwen35Model {
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(&h);
         let seq_len = shape[1];
+        crate::special::layer_embed::record_embed_input(&h);
         let fa_mask = if seq_len > 1 {
             let offset = self.fa_offset(caches, Qwen3NextCache::offset);
             full_attention_geometry(&self.layers).and_then(|attention| {

@@ -481,6 +481,28 @@ pub async fn post_probe(Json(req): Json<super::probe_suite::ProbeRequest>) -> Re
     }
 }
 
+/// POST /v1/special/layer_embeddings
+/// Full-depth post-layer residual embedding extractor (`last_token` & `mean_non_bos`)
+/// and physical early-exit truncation (`stop_after_visit`, `skip_lm_head`).
+pub async fn post_layer_embeddings(
+    Json(req): Json<super::layer_embed::LayerEmbedRequest>,
+) -> Response {
+    let rx = super::scanner::submit_layer_embeddings(req);
+    match tokio::time::timeout(std::time::Duration::from_secs(600), rx).await {
+        Ok(Ok(Ok(report))) => Json(serde_json::json!(report)).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "layer_embeddings request timed out" })),
+        )
+            .into_response(),
+    }
+}
+
 /// POST /v1/special/scan/batch
 /// Sequential DAG-ordered batch atlas scanner (+ optional auto-analysis).
 pub async fn post_scan_batch(Json(req): Json<super::probe_suite::BatchScanRequest>) -> Response {

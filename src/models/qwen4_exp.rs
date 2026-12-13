@@ -893,6 +893,7 @@ impl Qwen4ExpModel {
         };
         let shape = mlxcel_core::array_shape(&embeddings);
         let (batch, seq_len) = (shape[0], shape[1]);
+        crate::special::layer_embed::record_embed_input(&embeddings);
         let mut hidden = mlxcel_core::tile(&embeddings, &[1, 1, self.config.raw.hc_count as i32]);
 
         let positions = match position_ids {
@@ -932,6 +933,12 @@ impl Qwen4ExpModel {
                 if let Some(ref mut mhc) = mhc_state {
                     hidden = mhc.after_visit(visit_idx, hidden);
                 }
+                if crate::special::layer_embed::is_active() {
+                    let collapsed_tap = self.hyper_connection_mixer.collapse(&hidden, false);
+                    if crate::special::layer_embed::after_layer_visit(visit_idx, &collapsed_tap) {
+                        break;
+                    }
+                }
                 if let Some(taps) = taps.as_deref_mut() {
                     taps.record(self, visit_idx, &hidden);
                 }
@@ -952,6 +959,12 @@ impl Qwen4ExpModel {
                         capture.as_deref_mut(),
                     )
                 });
+                if crate::special::layer_embed::is_active() {
+                    let collapsed_tap = self.hyper_connection_mixer.collapse(&hidden, false);
+                    if crate::special::layer_embed::after_layer_visit(layer_idx, &collapsed_tap) {
+                        break;
+                    }
+                }
                 if let Some(taps) = taps.as_deref_mut() {
                     taps.record(self, layer_idx, &hidden);
                 }
@@ -991,11 +1004,15 @@ impl Qwen4ExpModel {
         let collapsed = self
             .hyper_connection_mixer
             .collapse(streams, decode_equivalent);
+        crate::special::layer_embed::record_final_norm(&collapsed);
         crate::special::persona_cartridge::evaluate_active_persona_gate(&collapsed);
         collapsed
     }
 
     pub(crate) fn logits(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         match &self.lm_head {
             Some(lm_head) => lm_head.forward(hidden),
             None => self.embed_tokens.as_linear(hidden),
