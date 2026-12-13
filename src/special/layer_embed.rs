@@ -85,6 +85,10 @@ pub struct LayerEmbedRequest {
     /// Compute zero-token `candidate_span_nlls` and `yes_no_logit_margins` from `lm_head` logits.
     #[serde(default)]
     pub compute_rerank_logits: bool,
+    /// Optional granular selector when `compute_rerank_logits = true`:
+    /// `"both"` (default), `"yes_no_only"` (1-row final `log_softmax` + GPU `take`), or `"span_nll_only"` (GPU `take_along_axis` + `mean_axis`).
+    #[serde(default)]
+    pub rerank_logit_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -457,6 +461,8 @@ fn forward_for_layer_embed(
     model: &LoadedModel,
     tokens: &[i32],
     compute_rerank_logits: bool,
+    want_span_nll: bool,
+    want_yes_no: bool,
     span_start_for_nll: usize,
     yes_ids: &[usize],
     no_ids: &[usize],
@@ -495,48 +501,73 @@ fn forward_for_layer_embed(
         if shape.len() != 3 || (shape[1] as usize) < l {
             bail!("unexpected logits shape {shape:?} for compute_rerank_logits");
         }
-        let vocab = shape[2] as usize;
-        // Slice only `[pred_start .. l]` where `pred_start = span_start - 1` so we avoid transferring
-        // unused query-prefix vocabulary rows from GPU to host!
-        let first_target = span_start_for_nll.clamp(1, l.saturating_sub(1).max(1));
-        let pred_start = first_target.saturating_sub(1);
-        let slice_logits = mlxcel_core::slice(
-            &out,
-            &[0, pred_start as i32, 0],
-            &[1, l as i32, shape[2]],
-        );
-        let f32_arr = mlxcel_core::astype(&slice_logits, dtype::FLOAT32);
-        let logp_arr = mlxcel_core::log_softmax(&f32_arr, -1);
-        mlxcel_core::eval(&logp_arr);
-        let raw = mlxcel_core::array_to_raw_bytes(&logp_arr);
-        let vals: Vec<f32> = raw
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        let n_rows = l - pred_start;
-        if vals.len() != n_rows * vocab {
-            bail!("unexpected logp slice len {} != {}", vals.len(), n_rows * vocab);
-        }
-        let mut nll_sum = 0.0f64;
-        let mut cnt = 0usize;
-        for t_pos in first_target..l {
-            let row_idx = (t_pos - 1) - pred_start;
-            let target_id = tokens[t_pos] as usize;
-            if target_id < vocab {
-                let lp = vals[row_idx * vocab + target_id] as f64;
-                if lp.is_finite() {
-                    nll_sum -= lp;
-                    cnt += 1;
-                }
+        let vocab_i32 = shape[2];
+
+        // 1) GPU-fused `span_nll` via `take_along_axis` + `mean_axis` (transfers only 4 bytes!)
+        let span_nll = if want_span_nll && l >= 2 {
+            let first_target = span_start_for_nll.clamp(1, l - 1);
+            let pred_start = first_target - 1;
+            let n_nll = l - first_target;
+            let slice_nll = mlxcel_core::slice(
+                &out,
+                &[0, pred_start as i32, 0],
+                &[1, (l - 1) as i32, vocab_i32],
+            );
+            let f32_nll = mlxcel_core::astype(&slice_nll, dtype::FLOAT32);
+            let logp_nll = mlxcel_core::log_softmax(&f32_nll, -1);
+            let target_ids = mlxcel_core::from_slice_i32(
+                &tokens[first_target..l],
+                &[1, n_nll as i32, 1],
+            );
+            let picked = mlxcel_core::take_along_axis(&logp_nll, &target_ids, 2);
+            let mean_lp = mlxcel_core::mean_axis(&picked, 1, false);
+            let contig_lp = mlxcel_core::contiguous(&mean_lp, false);
+            mlxcel_core::eval(&contig_lp);
+            let raw = mlxcel_core::array_to_raw_bytes(&contig_lp);
+            if raw.len() >= 4 {
+                let lp = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                if lp.is_finite() { -lp } else { 0.0 }
+            } else {
+                0.0
             }
-        }
-        let span_nll = if cnt > 0 {
-            (nll_sum / cnt as f64) as f32
         } else {
             0.0
         };
-        let last_row = &vals[(n_rows - 1) * vocab..n_rows * vocab];
-        let yn_margin = logaddexp_slice(last_row, yes_ids) - logaddexp_slice(last_row, no_ids);
+
+        // 2) GPU-fused 1-row final-token `Yes/No` log-probability margin via `take` (transfers <= 32 bytes!)
+        let yn_margin = if want_yes_no && (!yes_ids.is_empty() || !no_ids.is_empty()) {
+            let last_slice = mlxcel_core::slice(
+                &out,
+                &[0, (l - 1) as i32, 0],
+                &[1, l as i32, vocab_i32],
+            );
+            let last_f32 = mlxcel_core::astype(&last_slice, dtype::FLOAT32);
+            let last_logp = mlxcel_core::log_softmax(&last_f32, -1);
+            let last_1d = mlxcel_core::reshape(&last_logp, &[vocab_i32]);
+            let mut gather_ids: Vec<i32> = Vec::with_capacity(yes_ids.len() + no_ids.len());
+            for &id in yes_ids {
+                gather_ids.push(id as i32);
+            }
+            for &id in no_ids {
+                gather_ids.push(id as i32);
+            }
+            let idx_arr = mlxcel_core::from_slice_i32(&gather_ids, &[gather_ids.len() as i32]);
+            let picked_yn = mlxcel_core::take(&last_1d, &idx_arr, 0);
+            let contig_yn = mlxcel_core::contiguous(&picked_yn, false);
+            mlxcel_core::eval(&contig_yn);
+            let raw = mlxcel_core::array_to_raw_bytes(&contig_yn);
+            let vals: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let ny = yes_ids.len();
+            let y_indices: Vec<usize> = (0..ny).collect();
+            let n_indices: Vec<usize> = (ny..vals.len()).collect();
+            logaddexp_slice(&vals, &y_indices) - logaddexp_slice(&vals, &n_indices)
+        } else {
+            0.0
+        };
+
         return Ok(Some((span_nll, yn_margin)));
     }
 
@@ -586,7 +617,10 @@ pub fn execute_layer_embeddings(
         bail!("capture_all_layers=false requires target_visit or stop_after_visit");
     }
 
-    let (yes_ids, no_ids) = if req.compute_rerank_logits {
+    let mode_str = req.rerank_logit_mode.as_deref().unwrap_or("both");
+    let want_span_nll = req.compute_rerank_logits && (mode_str == "both" || mode_str == "span_nll_only");
+    let want_yes_no = req.compute_rerank_logits && (mode_str == "both" || mode_str == "yes_no_only");
+    let (yes_ids, no_ids) = if want_yes_no {
         collect_yes_no_token_ids(tokenizer)
     } else {
         (Vec::new(), Vec::new())
@@ -640,6 +674,8 @@ pub fn execute_layer_embeddings(
             model,
             w_toks,
             req.compute_rerank_logits,
+            want_span_nll,
+            want_yes_no,
             w_sp.unwrap_or(w_beg.max(1)),
             &yes_ids,
             &no_ids,
@@ -708,6 +744,8 @@ pub fn execute_layer_embeddings(
             model,
             toks,
             req.compute_rerank_logits,
+            want_span_nll,
+            want_yes_no,
             span_start.unwrap_or((*non_bos_start).max(1)),
             &yes_ids,
             &no_ids,
