@@ -3,14 +3,24 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-//! Full-Depth Post-Layer Residual Embedding Extractor & Physical Early-Exit Engine
+//! Full-Depth Post-Layer Residual Embedding & Zero-Training Reranker Extractor
 //! (`POST /v1/special/layer_embeddings`).
 //!
-//! Captures true post-layer cumulative residual vectors (`embed`, `layer_0 .. layer_{T-1}`,
-//! `final_norm`) for both `last_token` (`h[:, -1, :]`) and `mean_non_bos` (`mean(h[:, s.., :])`)
-//! in a single GPU-fused evaluation per prompt, and supports physical early-exit truncation
-//! (`stop_after_visit = Some(l_star)`, `skip_lm_head = true`) that halts decoder execution
-//! immediately after visit `l_star` without executing layers `l_star + 1 .. T - 1` or `lm_head`.
+//! 1. Single-sentence Bi-Encoder mode (`span_prefixes = None`, 100% backward-compatible):
+//!    captures `embed`, `layer_0 .. layer_{T-1}`, `final_norm` across 2 pools
+//!    (`[num_prompts, 2, num_stages, hidden_size]`: `0 = last_token`, `1 = mean_non_bos`).
+//! 2. Cross-Encoder 4-Span Reranker mode (`span_prefixes = Some(prefixes)`):
+//!    captures 4 pools (`[num_prompts, 4, num_stages, hidden_size]`):
+//!      - `0 = last_token` (`h[:, T-1, :]`)
+//!      - `1 = mean_non_bos` (`mean(h[:, non_bos_start..T, :])`)
+//!      - `2 = query_span_mean` (`mean(h[:, non_bos_start..span_start, :])`)
+//!      - `3 = candidate_span_mean` (`mean(h[:, span_start..T, :])`)
+//! 3. Multi-Vector `Platonic-ColBERT` Token Sequence mode (`output_token_seq_bin_path = Some(..)`):
+//!    exports `[T_non_bos, H]` float32 token matrices at `target_visit` (`stop_after_visit`, `skip_lm_head`).
+//! 4. Zero-Token Full-Depth Logit/PMI Reranker mode (`compute_rerank_logits = true`):
+//!    evaluates exact `candidate_span_nlls` (`nats/token` on `span_start..T`) and
+//!    `yes_no_logit_margins` (`log(P(" Yes")+P("Yes")) - log(P(" No")+P("No"))` at `T-1`)
+//!    in a single prefill pass (`0` decoded tokens).
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -38,8 +48,13 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 pub struct LayerEmbedRequest {
     pub prompts: Vec<String>,
+    /// Optional per-prompt query-prefix strings (`len == prompts.len()`) defining the
+    /// exact token boundary `span_start` where the candidate document begins.
+    /// When provided, captures 4 pools (`last_token`, `mean_non_bos`, `query_span_mean`, `candidate_span_mean`).
+    #[serde(default)]
+    pub span_prefixes: Option<Vec<String>>,
     /// Tokenize raw sentence text (`add_special_tokens = true`, no chat assistant wrapper)
-    /// so causal LLMs receive the exact same bare sentence input as dedicated embedding models.
+    /// so causal LLMs receive bare text input.
     #[serde(default = "default_true")]
     pub raw_mode: bool,
     #[serde(default = "default_true")]
@@ -60,9 +75,16 @@ pub struct LayerEmbedRequest {
     #[serde(default = "default_true")]
     pub skip_lm_head: bool,
     /// Optional binary output path writing little-endian `f32` array of shape
-    /// `[num_prompts, 2, num_stages, hidden_size]` (`pool 0 = last_token`, `pool 1 = mean_non_bos`).
+    /// `[num_prompts, num_pools, num_stages, hidden_size]`.
     #[serde(default)]
     pub output_bin_path: Option<String>,
+    /// Optional binary output path writing variable-length token matrices at `target_visit`:
+    /// repeated `[u32 n_tok, f32[n_tok * hidden_size]]` for `Zero-Training Platonic-ColBERT MaxSim`.
+    #[serde(default)]
+    pub output_token_seq_bin_path: Option<String>,
+    /// Compute zero-token `candidate_span_nlls` and `yes_no_logit_margins` from `lm_head` logits.
+    #[serde(default)]
+    pub compute_rerank_logits: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,21 +96,33 @@ pub struct LayerEmbedReport {
     pub stage_names: Vec<String>,
     pub token_counts: Vec<usize>,
     pub non_bos_starts: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span_starts: Option<Vec<usize>>,
     pub stop_after_visit: Option<usize>,
     pub skip_lm_head: bool,
     pub elapsed_ms: f64,
     pub prompts_per_sec: f64,
     pub output_bin_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_token_seq_bin_path: Option<String>,
     pub shape: [usize; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_span_nlls: Option<Vec<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yes_no_logit_margins: Option<Vec<f32>>,
 }
 
 struct ActiveCaptureState {
+    capture_hidden_stages: bool,
     capture_all_layers: bool,
     target_visit: Option<usize>,
     stop_after_visit: Option<usize>,
     skip_lm_head: bool,
     non_bos_start: usize,
-    stages: Vec<(String, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+    span_start: Option<usize>,
+    capture_token_seq: bool,
+    stages: Vec<(String, Vec<UniquePtr<MlxArray>>)>,
+    token_seq_arr: Option<UniquePtr<MlxArray>>,
 }
 
 thread_local! {
@@ -106,21 +140,29 @@ impl Drop for LayerEmbedGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enter_prompt_capture(
+    capture_hidden_stages: bool,
     capture_all_layers: bool,
     target_visit: Option<usize>,
     stop_after_visit: Option<usize>,
     skip_lm_head: bool,
     non_bos_start: usize,
+    span_start: Option<usize>,
+    capture_token_seq: bool,
 ) -> LayerEmbedGuard {
     CAPTURE_STATE.with(|s| {
         *s.borrow_mut() = Some(ActiveCaptureState {
+            capture_hidden_stages,
             capture_all_layers,
             target_visit,
             stop_after_visit,
             skip_lm_head,
             non_bos_start,
+            span_start,
+            capture_token_seq,
             stages: Vec::with_capacity(72),
+            token_seq_arr: None,
         });
     });
     LAYER_EMBED_ACTIVE.store(true, Ordering::Release);
@@ -141,10 +183,29 @@ pub fn should_skip_lm_head() -> bool {
     CAPTURE_STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.skip_lm_head))
 }
 
-fn slice_last_and_mean_f32(
+fn mean_span_3d(h: &MlxArray, beg: i32, end: i32, dim: i32) -> UniquePtr<MlxArray> {
+    let b = beg.clamp(0, (end - 1).max(0));
+    let e = end.max(b + 1);
+    let span_slice = mlxcel_core::slice(h, &[0, b, 0], &[1, e, dim]);
+    let span_f32 = mlxcel_core::astype(&span_slice, dtype::FLOAT32);
+    let mean_arr = mlxcel_core::mean_axis(&span_f32, 1, false);
+    mlxcel_core::reshape(&mean_arr, &[dim])
+}
+
+fn mean_span_2d(h: &MlxArray, beg: i32, end: i32, dim: i32) -> UniquePtr<MlxArray> {
+    let b = beg.clamp(0, (end - 1).max(0));
+    let e = end.max(b + 1);
+    let span_slice = mlxcel_core::slice(h, &[b, 0], &[e, dim]);
+    let span_f32 = mlxcel_core::astype(&span_slice, dtype::FLOAT32);
+    let mean_arr = mlxcel_core::mean_axis(&span_f32, 0, false);
+    mlxcel_core::reshape(&mean_arr, &[dim])
+}
+
+fn slice_pools_f32(
     h: &MlxArray,
     non_bos_start: usize,
-) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+    span_start: Option<usize>,
+) -> Option<Vec<UniquePtr<MlxArray>>> {
     let shape = mlxcel_core::array_shape(h);
     if shape.len() == 3 {
         let t_len = shape[1];
@@ -154,13 +215,17 @@ fn slice_last_and_mean_f32(
         }
         let last_slice = mlxcel_core::slice(h, &[0, t_len - 1, 0], &[1, t_len, dim]);
         let last_1d = mlxcel_core::astype(&mlxcel_core::reshape(&last_slice, &[dim]), dtype::FLOAT32);
-
         let beg = (non_bos_start as i32).clamp(0, t_len - 1);
-        let span_slice = mlxcel_core::slice(h, &[0, beg, 0], &[1, t_len, dim]);
-        let span_f32 = mlxcel_core::astype(&span_slice, dtype::FLOAT32);
-        let mean_arr = mlxcel_core::mean_axis(&span_f32, 1, false);
-        let mean_1d = mlxcel_core::reshape(&mean_arr, &[dim]);
-        Some((last_1d, mean_1d))
+        let mean_1d = mean_span_3d(h, beg, t_len, dim);
+        if let Some(sp) = span_start {
+            let sp_i = (sp as i32).clamp((beg + 1).min(t_len - 1), (t_len - 1).max(0));
+            let q_end = sp_i.max(beg + 1).min(t_len);
+            let q_mean_1d = mean_span_3d(h, beg, q_end, dim);
+            let c_mean_1d = mean_span_3d(h, sp_i, t_len, dim);
+            Some(vec![last_1d, mean_1d, q_mean_1d, c_mean_1d])
+        } else {
+            Some(vec![last_1d, mean_1d])
+        }
     } else if shape.len() == 2 {
         let t_len = shape[0];
         let dim = shape[1];
@@ -169,13 +234,44 @@ fn slice_last_and_mean_f32(
         }
         let last_slice = mlxcel_core::slice(h, &[t_len - 1, 0], &[t_len, dim]);
         let last_1d = mlxcel_core::astype(&mlxcel_core::reshape(&last_slice, &[dim]), dtype::FLOAT32);
-
         let beg = (non_bos_start as i32).clamp(0, t_len - 1);
-        let span_slice = mlxcel_core::slice(h, &[beg, 0], &[t_len, dim]);
-        let span_f32 = mlxcel_core::astype(&span_slice, dtype::FLOAT32);
-        let mean_arr = mlxcel_core::mean_axis(&span_f32, 0, false);
-        let mean_1d = mlxcel_core::reshape(&mean_arr, &[dim]);
-        Some((last_1d, mean_1d))
+        let mean_1d = mean_span_2d(h, beg, t_len, dim);
+        if let Some(sp) = span_start {
+            let sp_i = (sp as i32).clamp((beg + 1).min(t_len - 1), (t_len - 1).max(0));
+            let q_end = sp_i.max(beg + 1).min(t_len);
+            let q_mean_1d = mean_span_2d(h, beg, q_end, dim);
+            let c_mean_1d = mean_span_2d(h, sp_i, t_len, dim);
+            Some(vec![last_1d, mean_1d, q_mean_1d, c_mean_1d])
+        } else {
+            Some(vec![last_1d, mean_1d])
+        }
+    } else {
+        None
+    }
+}
+
+fn slice_token_seq_f32(h: &MlxArray, non_bos_start: usize) -> Option<UniquePtr<MlxArray>> {
+    let shape = mlxcel_core::array_shape(h);
+    if shape.len() == 3 {
+        let t_len = shape[1];
+        let dim = shape[2];
+        if t_len <= 0 || dim <= 0 {
+            return None;
+        }
+        let beg = (non_bos_start as i32).clamp(0, t_len - 1);
+        let n_tok = t_len - beg;
+        let span = mlxcel_core::slice(h, &[0, beg, 0], &[1, t_len, dim]);
+        let f32_span = mlxcel_core::astype(&span, dtype::FLOAT32);
+        Some(mlxcel_core::reshape(&f32_span, &[n_tok, dim]))
+    } else if shape.len() == 2 {
+        let t_len = shape[0];
+        let dim = shape[1];
+        if t_len <= 0 || dim <= 0 {
+            return None;
+        }
+        let beg = (non_bos_start as i32).clamp(0, t_len - 1);
+        let span = mlxcel_core::slice(h, &[beg, 0], &[t_len, dim]);
+        Some(mlxcel_core::astype(&span, dtype::FLOAT32))
     } else {
         None
     }
@@ -189,11 +285,12 @@ pub fn record_embed_input(h: &MlxArray) {
     }
     CAPTURE_STATE.with(|s| {
         if let Some(st) = s.borrow_mut().as_mut()
+            && st.capture_hidden_stages
             && st.capture_all_layers
             && st.stages.is_empty()
-            && let Some((last_v, mean_v)) = slice_last_and_mean_f32(h, st.non_bos_start)
+            && let Some(pools) = slice_pools_f32(h, st.non_bos_start, st.span_start)
         {
-            st.stages.push(("embed".to_string(), last_v, mean_v));
+            st.stages.push(("embed".to_string(), pools));
         }
     });
 }
@@ -208,9 +305,17 @@ pub fn after_layer_visit(visit_idx: usize, h: &MlxArray) -> bool {
     CAPTURE_STATE.with(|s| {
         if let Some(st) = s.borrow_mut().as_mut() {
             let want = st.capture_all_layers || st.target_visit == Some(visit_idx);
-            if want && let Some((last_v, mean_v)) = slice_last_and_mean_f32(h, st.non_bos_start) {
-                st.stages
-                    .push((format!("layer_{visit_idx}"), last_v, mean_v));
+            if st.capture_hidden_stages
+                && want
+                && let Some(pools) = slice_pools_f32(h, st.non_bos_start, st.span_start)
+            {
+                st.stages.push((format!("layer_{visit_idx}"), pools));
+            }
+            if st.capture_token_seq
+                && st.target_visit == Some(visit_idx)
+                && st.token_seq_arr.is_none()
+            {
+                st.token_seq_arr = slice_token_seq_f32(h, st.non_bos_start);
             }
             st.stop_after_visit.is_some_and(|stop| visit_idx >= stop)
         } else {
@@ -227,58 +332,135 @@ pub fn record_final_norm(h_norm: &MlxArray) {
     }
     CAPTURE_STATE.with(|s| {
         if let Some(st) = s.borrow_mut().as_mut()
+            && st.capture_hidden_stages
             && st.capture_all_layers
             && st.stop_after_visit.is_none()
-            && let Some((last_v, mean_v)) = slice_last_and_mean_f32(h_norm, st.non_bos_start)
+            && let Some(pools) = slice_pools_f32(h_norm, st.non_bos_start, st.span_start)
         {
-            st.stages.push(("final_norm".to_string(), last_v, mean_v));
+            st.stages.push(("final_norm".to_string(), pools));
         }
     });
 }
 
-/// Materialize all captured stages for the current prompt in a single `mlxcel_core::eval`.
-/// Returns `(stage_names, hidden_size, raw_le_f32_bytes_for_[2, num_stages, hidden_size])`.
-fn finish_prompt_capture() -> Result<(Vec<String>, usize, Vec<u8>)> {
-    let stages = CAPTURE_STATE.with(|s| {
+/// Materialize all captured stages (+ optional token sequence) for the current prompt.
+/// Returns `(stage_names, num_pools, hidden_size, raw_pool_bytes, optional_n_tok_and_bytes)`.
+fn finish_prompt_capture() -> Result<(Vec<String>, usize, usize, Vec<u8>, Option<(u32, Vec<u8>)>)> {
+    let (stages, tok_seq_opt) = CAPTURE_STATE.with(|s| {
         s.borrow_mut()
             .as_mut()
-            .map(|st| std::mem::take(&mut st.stages))
+            .map(|st| (std::mem::take(&mut st.stages), st.token_seq_arr.take()))
             .unwrap_or_default()
     });
+
+    let tok_bytes_opt = if let Some(t_arr) = tok_seq_opt {
+        let contig_t = mlxcel_core::contiguous(&t_arr, false);
+        mlxcel_core::eval(&contig_t);
+        let t_shape = mlxcel_core::array_shape(&contig_t);
+        if t_shape.len() != 2 {
+            bail!("unexpected token_seq shape {t_shape:?}");
+        }
+        let n_tok = t_shape[0] as u32;
+        let raw_t = mlxcel_core::array_to_raw_bytes(&contig_t);
+        Some((n_tok, raw_t))
+    } else {
+        None
+    };
+
     if stages.is_empty() {
-        bail!("layer_embed captured 0 stages (model decoder may not have hit layer_embed hooks)");
+        return Ok((Vec::new(), 0, 0, Vec::new(), tok_bytes_opt));
     }
+
     let k = stages.len();
+    let n_pools = stages[0].1.len();
     let mut names = Vec::with_capacity(k);
-    let mut all_vecs: Vec<UniquePtr<MlxArray>> = Vec::with_capacity(2 * k);
-    let mut mean_vecs: Vec<UniquePtr<MlxArray>> = Vec::with_capacity(k);
-    for (name, last_v, mean_v) in stages {
+    let mut by_pool: Vec<Vec<UniquePtr<MlxArray>>> = (0..n_pools)
+        .map(|_| Vec::with_capacity(k))
+        .collect();
+    for (name, pool_vecs) in stages {
+        if pool_vecs.len() != n_pools {
+            bail!("inconsistent pool count {} != {}", pool_vecs.len(), n_pools);
+        }
         names.push(name);
-        all_vecs.push(last_v);
-        mean_vecs.push(mean_v);
+        for (pi, pv) in pool_vecs.into_iter().enumerate() {
+            by_pool[pi].push(pv);
+        }
     }
-    all_vecs.extend(mean_vecs);
+    let mut all_vecs: Vec<UniquePtr<MlxArray>> = Vec::with_capacity(n_pools * k);
+    for pv_list in by_pool {
+        all_vecs.extend(pv_list);
+    }
 
     let stacked = mlxcel_core::stack_owned(&all_vecs, 0);
     let contig = mlxcel_core::contiguous(&stacked, false);
     mlxcel_core::eval(&contig);
     let shape = mlxcel_core::array_shape(&contig);
-    if shape.len() != 2 || shape[0] as usize != 2 * k {
-        bail!("unexpected stacked layer_embed shape {shape:?} for {k} stages");
+    if shape.len() != 2 || shape[0] as usize != n_pools * k {
+        bail!("unexpected stacked layer_embed shape {shape:?} for {n_pools}x{k} stages");
     }
     let h = shape[1] as usize;
     let raw = mlxcel_core::array_to_raw_bytes(&contig);
-    if raw.len() != 2 * k * h * 4 {
+    if raw.len() != n_pools * k * h * 4 {
         bail!(
             "unexpected raw byte len {} != {}",
             raw.len(),
-            2 * k * h * 4
+            n_pools * k * h * 4
         );
     }
-    Ok((names, h, raw))
+    Ok((names, n_pools, h, raw, tok_bytes_opt))
 }
 
-fn forward_for_layer_embed(model: &LoadedModel, tokens: &[i32]) -> Result<()> {
+fn logaddexp_slice(logp_row: &[f32], ids: &[usize]) -> f32 {
+    let mut valid = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if id < logp_row.len() {
+            let v = logp_row[id];
+            if v.is_finite() {
+                valid.push(v);
+            }
+        }
+    }
+    if valid.is_empty() {
+        return -100.0;
+    }
+    let mx = valid.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let s: f64 = valid.iter().map(|&x| ((x - mx) as f64).exp()).sum();
+    mx + (s.max(1e-30).ln() as f32)
+}
+
+fn collect_yes_no_token_ids(tokenizer: &MlxcelTokenizer) -> (Vec<usize>, Vec<usize>) {
+    let mut yes_ids = Vec::new();
+    let mut no_ids = Vec::new();
+    for cand in [" Yes", "Yes", " yes", "yes"] {
+        if let Ok(ids) = tokenizer.encode(cand, false)
+            && !ids.is_empty()
+        {
+            let id = ids[0] as usize;
+            if !yes_ids.contains(&id) {
+                yes_ids.push(id);
+            }
+        }
+    }
+    for cand in [" No", "No", " no", "no"] {
+        if let Ok(ids) = tokenizer.encode(cand, false)
+            && !ids.is_empty()
+        {
+            let id = ids[0] as usize;
+            if !no_ids.contains(&id) {
+                no_ids.push(id);
+            }
+        }
+    }
+    (yes_ids, no_ids)
+}
+
+fn forward_for_layer_embed(
+    model: &LoadedModel,
+    tokens: &[i32],
+    compute_rerank_logits: bool,
+    span_start_for_nll: usize,
+    yes_ids: &[usize],
+    no_ids: &[usize],
+) -> Result<Option<(f32, f32)>> {
     let l = tokens.len();
     let input_ids = mlxcel_core::from_slice_i32(tokens, &[1, l as i32]);
     let active_schedule = super::active_layer_schedule(model.num_layers());
@@ -307,10 +489,61 @@ fn forward_for_layer_embed(model: &LoadedModel, tokens: &[i32]) -> Result<()> {
         };
         model.forward(&input_ids, &mut caches, None)
     };
+
+    if compute_rerank_logits {
+        let shape = mlxcel_core::array_shape(&out);
+        if shape.len() != 3 || (shape[1] as usize) < l {
+            bail!("unexpected logits shape {shape:?} for compute_rerank_logits");
+        }
+        let vocab = shape[2] as usize;
+        // Slice only `[pred_start .. l]` where `pred_start = span_start - 1` so we avoid transferring
+        // unused query-prefix vocabulary rows from GPU to host!
+        let first_target = span_start_for_nll.clamp(1, l.saturating_sub(1).max(1));
+        let pred_start = first_target.saturating_sub(1);
+        let slice_logits = mlxcel_core::slice(
+            &out,
+            &[0, pred_start as i32, 0],
+            &[1, l as i32, shape[2]],
+        );
+        let f32_arr = mlxcel_core::astype(&slice_logits, dtype::FLOAT32);
+        let logp_arr = mlxcel_core::log_softmax(&f32_arr, -1);
+        mlxcel_core::eval(&logp_arr);
+        let raw = mlxcel_core::array_to_raw_bytes(&logp_arr);
+        let vals: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let n_rows = l - pred_start;
+        if vals.len() != n_rows * vocab {
+            bail!("unexpected logp slice len {} != {}", vals.len(), n_rows * vocab);
+        }
+        let mut nll_sum = 0.0f64;
+        let mut cnt = 0usize;
+        for t_pos in first_target..l {
+            let row_idx = (t_pos - 1) - pred_start;
+            let target_id = tokens[t_pos] as usize;
+            if target_id < vocab {
+                let lp = vals[row_idx * vocab + target_id] as f64;
+                if lp.is_finite() {
+                    nll_sum -= lp;
+                    cnt += 1;
+                }
+            }
+        }
+        let span_nll = if cnt > 0 {
+            (nll_sum / cnt as f64) as f32
+        } else {
+            0.0
+        };
+        let last_row = &vals[(n_rows - 1) * vocab..n_rows * vocab];
+        let yn_margin = logaddexp_slice(last_row, yes_ids) - logaddexp_slice(last_row, no_ids);
+        return Ok(Some((span_nll, yn_margin)));
+    }
+
     if !should_skip_lm_head() {
         mlxcel_core::eval(&out);
     }
-    Ok(())
+    Ok(None)
 }
 
 pub fn execute_layer_embeddings(
@@ -321,14 +554,47 @@ pub fn execute_layer_embeddings(
     if req.prompts.is_empty() {
         bail!("'prompts' must contain at least one string");
     }
+    if let Some(ref pfxs) = req.span_prefixes
+        && pfxs.len() != req.prompts.len()
+    {
+        bail!(
+            "span_prefixes len {} != prompts len {}",
+            pfxs.len(),
+            req.prompts.len()
+        );
+    }
+    if req.compute_rerank_logits && (req.skip_lm_head || req.stop_after_visit.is_some()) {
+        bail!("compute_rerank_logits=true requires skip_lm_head=false and stop_after_visit=None");
+    }
+
     let eff_target = req.target_visit.or(req.stop_after_visit);
-    if !req.capture_all_layers && eff_target.is_none() {
+    let want_tok_seq = req
+        .output_token_seq_bin_path
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if want_tok_seq && eff_target.is_none() {
+        bail!("output_token_seq_bin_path requires target_visit or stop_after_visit");
+    }
+    let want_bin_stages = req
+        .output_bin_path
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    // Capture hidden stages unless this is a pure `compute_rerank_logits` throughput/scoring call
+    // with no `output_bin_path`.
+    let capture_hidden_stages = want_bin_stages || !req.compute_rerank_logits;
+    if capture_hidden_stages && !req.capture_all_layers && eff_target.is_none() {
         bail!("capture_all_layers=false requires target_visit or stop_after_visit");
     }
 
-    // Pre-tokenize outside the GPU timer, recording leading special/BOS offset.
-    let mut encoded: Vec<(Vec<i32>, usize)> = Vec::with_capacity(req.prompts.len());
-    for p in &req.prompts {
+    let (yes_ids, no_ids) = if req.compute_rerank_logits {
+        collect_yes_no_token_ids(tokenizer)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    // Pre-tokenize outside the GPU timer, recording leading special/BOS offset and exact LCP `span_start`.
+    let mut encoded: Vec<(Vec<i32>, usize, Option<usize>)> = Vec::with_capacity(req.prompts.len());
+    for (idx, p) in req.prompts.iter().enumerate() {
         let toks = encode_prompt(tokenizer, p, req.no_think, None, req.raw_mode)?;
         let non_bos_start = if toks.len() > 1
             && tokenizer
@@ -340,20 +606,44 @@ pub fn execute_layer_embeddings(
         } else {
             0
         };
-        encoded.push((toks, non_bos_start));
+        let span_start = if let Some(ref pfxs) = req.span_prefixes {
+            let p_toks = encode_prompt(tokenizer, &pfxs[idx], req.no_think, None, req.raw_mode)?;
+            let mut lcp = 0usize;
+            let max_p = p_toks.len().min(toks.len().saturating_sub(1));
+            while lcp < max_p && toks[lcp] == p_toks[lcp] {
+                lcp += 1;
+            }
+            let sp = lcp
+                .max((non_bos_start + 1).min(toks.len().saturating_sub(1)))
+                .min(toks.len().saturating_sub(1).max(1));
+            Some(sp)
+        } else {
+            None
+        };
+        encoded.push((toks, non_bos_start, span_start));
     }
 
     // 1-prompt warm-up so Metal shader compilation doesn't skew `prompts_per_sec`.
     {
-        let (ref w_toks, w_beg) = encoded[0];
+        let (ref w_toks, w_beg, w_sp) = encoded[0];
         let _g = enter_prompt_capture(
+            capture_hidden_stages,
             req.capture_all_layers,
             eff_target,
             req.stop_after_visit,
             req.skip_lm_head,
             w_beg,
+            w_sp,
+            want_tok_seq,
         );
-        forward_for_layer_embed(model, w_toks)?;
+        let _ = forward_for_layer_embed(
+            model,
+            w_toks,
+            req.compute_rerank_logits,
+            w_sp.unwrap_or(w_beg.max(1)),
+            &yes_ids,
+            &no_ids,
+        )?;
         let _ = finish_prompt_capture()?;
     }
 
@@ -366,46 +656,109 @@ pub fn execute_layer_embeddings(
         }
         _ => None,
     };
+    let mut tok_file = match req.output_token_seq_bin_path.as_deref() {
+        Some(path) if !path.trim().is_empty() => {
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            Some(std::io::BufWriter::new(std::fs::File::create(path)?))
+        }
+        _ => None,
+    };
 
     let mut stage_names_out: Option<Vec<String>> = None;
+    let mut num_pools_out: usize = if req.span_prefixes.is_some() { 4 } else { 2 };
     let mut hidden_size_out: usize = 0;
     let mut token_counts = Vec::with_capacity(encoded.len());
     let mut non_bos_starts = Vec::with_capacity(encoded.len());
+    let mut span_starts_vec = if req.span_prefixes.is_some() {
+        Some(Vec::with_capacity(encoded.len()))
+    } else {
+        None
+    };
+    let mut span_nlls_out = if req.compute_rerank_logits {
+        Some(Vec::with_capacity(encoded.len()))
+    } else {
+        None
+    };
+    let mut yn_margins_out = if req.compute_rerank_logits {
+        Some(Vec::with_capacity(encoded.len()))
+    } else {
+        None
+    };
 
     let t0 = Instant::now();
-    for (toks, non_bos_start) in &encoded {
+    for (toks, non_bos_start, span_start) in &encoded {
         token_counts.push(toks.len());
         non_bos_starts.push(*non_bos_start);
+        if let (Some(sv), Some(sp)) = (span_starts_vec.as_mut(), *span_start) {
+            sv.push(sp);
+        }
         let _g = enter_prompt_capture(
+            capture_hidden_stages,
             req.capture_all_layers,
             eff_target,
             req.stop_after_visit,
             req.skip_lm_head,
             *non_bos_start,
+            *span_start,
+            want_tok_seq,
         );
-        forward_for_layer_embed(model, toks)?;
-        let (names, h, raw_bytes) = finish_prompt_capture()?;
-        if let Some(ref prev_names) = stage_names_out {
-            if prev_names.len() != names.len() || hidden_size_out != h {
-                bail!(
-                    "inconsistent captured stage geometry {:?}x{} vs {:?}x{}",
-                    prev_names.len(),
-                    hidden_size_out,
-                    names.len(),
-                    h
-                );
+        let logit_pair = forward_for_layer_embed(
+            model,
+            toks,
+            req.compute_rerank_logits,
+            span_start.unwrap_or((*non_bos_start).max(1)),
+            &yes_ids,
+            &no_ids,
+        )?;
+        if let Some((snll, ynm)) = logit_pair {
+            if let Some(ref mut v) = span_nlls_out {
+                v.push(snll);
             }
-        } else {
-            stage_names_out = Some(names);
-            hidden_size_out = h;
+            if let Some(ref mut v) = yn_margins_out {
+                v.push(ynm);
+            }
         }
-        if let Some(ref mut f) = bin_file {
-            f.write_all(&raw_bytes)?;
+        let (names, n_pools, h, raw_bytes, tok_seq_opt) = finish_prompt_capture()?;
+        if capture_hidden_stages {
+            if names.is_empty() {
+                bail!("layer_embed captured 0 stages");
+            }
+            if let Some(ref prev_names) = stage_names_out {
+                if prev_names.len() != names.len() || hidden_size_out != h || num_pools_out != n_pools {
+                    bail!(
+                        "inconsistent captured stage geometry {}x{}x{} vs {}x{}x{}",
+                        num_pools_out,
+                        prev_names.len(),
+                        hidden_size_out,
+                        n_pools,
+                        names.len(),
+                        h
+                    );
+                }
+            } else {
+                stage_names_out = Some(names);
+                num_pools_out = n_pools;
+                hidden_size_out = h;
+            }
+            if let Some(ref mut f) = bin_file {
+                f.write_all(&raw_bytes)?;
+            }
+        }
+        if let Some(ref mut tf) = tok_file {
+            let (n_tok, raw_t) = tok_seq_opt
+                .ok_or_else(|| anyhow::anyhow!("token_seq_arr missing at target_visit"))?;
+            tf.write_all(&n_tok.to_le_bytes())?;
+            tf.write_all(&raw_t)?;
         }
     }
     let elapsed_sec = t0.elapsed().as_secs_f64();
     if let Some(mut f) = bin_file {
         f.flush()?;
+    }
+    if let Some(mut tf) = tok_file {
+        tf.flush()?;
     }
 
     let stage_names = stage_names_out.unwrap_or_default();
@@ -419,12 +772,16 @@ pub fn execute_layer_embeddings(
         stage_names,
         token_counts,
         non_bos_starts,
+        span_starts: span_starts_vec,
         stop_after_visit: req.stop_after_visit,
         skip_lm_head: req.skip_lm_head,
         elapsed_ms: elapsed_sec * 1000.0,
         prompts_per_sec: (num_prompts as f64) / elapsed_sec.max(1e-9),
         output_bin_path: req.output_bin_path.clone(),
-        shape: [num_prompts, 2, num_stages, hidden_size_out],
+        output_token_seq_bin_path: req.output_token_seq_bin_path.clone(),
+        shape: [num_prompts, num_pools_out, num_stages, hidden_size_out],
+        candidate_span_nlls: span_nlls_out,
+        yes_no_logit_margins: yn_margins_out,
     })
 }
 
@@ -436,5 +793,12 @@ mod tests {
     fn inactive_fast_path_returns_false() {
         assert!(!is_active());
         assert!(!should_skip_lm_head());
+    }
+
+    #[test]
+    fn logaddexp_combines_probabilities_cleanly() {
+        let row = [-1.0f32, -1.0f32, -3.0f32];
+        let v = logaddexp_slice(&row, &[0, 1]);
+        assert!((v - (-1.0f32 + 2.0f32.ln())).abs() < 1e-5);
     }
 }
