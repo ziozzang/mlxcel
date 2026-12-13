@@ -320,6 +320,10 @@ pub mod molmo2;
 pub mod molmo_point;
 pub mod moondream2;
 pub mod moondream3;
+pub(crate) mod mtp_block_verify;
+pub mod mtp_prefill_capture;
+#[cfg(test)]
+pub(crate) mod mtp_verify_subop_survey;
 pub mod muse_glimmer;
 pub(crate) mod muse_glimmer_cache;
 pub mod muse_glimmer_config;
@@ -2297,7 +2301,7 @@ mod plamo2_tests;
 
 #[cfg(test)]
 #[path = "mellum_tests.rs"]
-mod mellum_tests;
+pub(crate) mod mellum_tests;
 
 #[cfg(test)]
 #[path = "limite_tests.rs"]

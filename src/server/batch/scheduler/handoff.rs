@@ -19,6 +19,7 @@ impl BatchScheduler {
     pub(super) fn release_sequence_caches(&mut self, seq_id: SequenceId) {
         crate::special::ngram_bank::release_sequence(seq_id);
         self.prompt_cache_prompt_end_stored.remove(&seq_id);
+        self.burst_boundary_captured.remove(&seq_id);
         self.prompt_cache_adopted_lineage.remove(&seq_id);
         self.engine.close(seq_id);
         self.release_model_owned_slot_if_held_by(seq_id);
