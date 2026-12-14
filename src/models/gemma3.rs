@@ -1191,6 +1191,9 @@ impl Gemma3Model {
             caches,
             external_mask,
         );
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         self.lm_head.forward(&h)
     }
 
@@ -1211,6 +1214,9 @@ impl Gemma3Model {
             caches,
             external_mask,
         );
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         let row = mlxcel_core::generate::logits_at_position(&h, last_pos);
         self.lm_head.forward(&row)
     }
@@ -1238,6 +1244,7 @@ impl Gemma3Model {
         // Gemma scaling: h *= sqrt(hidden_size)
         let scale = (self.hidden_size as f32).sqrt();
         h = mlxcel_core::multiply_scalar(&h, scale);
+        crate::special::layer_embed::record_embed_input(&h);
 
         let n = self.layers.len();
         let active_schedule = crate::special::active_layer_schedule(n)
@@ -1273,6 +1280,9 @@ impl Gemma3Model {
                 if let Some(ref mut mhc) = mhc_state {
                     h = mhc.after_visit(visit_idx, h);
                 }
+                if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                    break;
+                }
                 pipeline_hint(&h, visit_idx, total_visits);
             }
         } else if seq_len == 1 {
@@ -1282,6 +1292,9 @@ impl Gemma3Model {
                 h = self.layers[phys_idx].forward(&h, caches[visit_idx].as_interface(), None);
                 if let Some(ref mut mhc) = mhc_state {
                     h = mhc.after_visit(visit_idx, h);
+                }
+                if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                    break;
                 }
                 pipeline_hint(&h, visit_idx, total_visits);
             }
@@ -1313,12 +1326,20 @@ impl Gemma3Model {
                     sliding_mask.as_ref().map(|m| m.as_ref().unwrap())
                 };
                 h = self.layers[phys_idx].forward(&h, caches[visit_idx].as_interface(), mask);
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
+                if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                    break;
+                }
                 pipeline_hint(&h, visit_idx, total_visits);
             }
         }
 
         // Final norm
-        self.norm.forward(&h)
+        let normed = self.norm.forward(&h);
+        crate::special::layer_embed::record_final_norm(&normed);
+        normed
     }
 
     /// Forward pass through the entire model
@@ -1914,6 +1935,25 @@ impl mlxcel_core::generate::LanguageModel for Gemma3Wrapper {
             }
         }
         Some(state)
+    }
+
+    fn make_layer_state_for_schedule(&self, layer_indices: &[usize]) -> Option<Vec<LayerState>> {
+        let n_layers = self.model.layers.len();
+        let mut out = Vec::with_capacity(layer_indices.len());
+        for &phys_idx in layer_indices {
+            if phys_idx >= n_layers {
+                return None;
+            }
+            let kind = Self::layer_kind(&self.model, phys_idx);
+            let mode = match kind {
+                LayerStateKind::Sliding { window } => self
+                    .kv_cache_layer_modes
+                    .rotating_mode_for_layer(phys_idx, window),
+                _ => self.kv_cache_layer_modes.mode_for_layer(phys_idx),
+            };
+            out.push(LayerState::new(&kind, mode));
+        }
+        Some(out)
     }
 
     fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
