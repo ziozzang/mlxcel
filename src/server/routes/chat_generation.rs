@@ -256,7 +256,11 @@ pub(crate) async fn prepare_chat_generation<'r>(
     options.priority = priority;
     options.special_profile = crate::special::global_registry().resolve(&request.model);
     let decoding_policy = crate::special::global_registry().resolve_decoding_policy(&request.model);
-    if !decoding_policy.is_empty() {
+    let (mod_session_id, mod_policy) = request.resolve_moderation_session();
+    if let Some(ref sid) = mod_session_id {
+        crate::special::moderation::register_chat_turn(sid, mod_policy);
+    }
+    if !decoding_policy.is_empty() || mod_session_id.is_some() {
         crate::special::decoding_policy::apply_script_mask(
             &decoding_policy,
             &state.tokenizer,
@@ -268,7 +272,13 @@ pub(crate) async fn prepare_chat_generation<'r>(
             primed_open_thinking,
             &mut options.sampling,
         );
-        options.decoding_policy = Some(decoding_policy);
+        if let Some(sid) = mod_session_id {
+            let mut pol_cloned = (*decoding_policy).clone();
+            pol_cloned.moderation_session_id = Some(sid);
+            options.decoding_policy = Some(std::sync::Arc::new(pol_cloned));
+        } else {
+            options.decoding_policy = Some(decoding_policy);
+        }
     }
     options.reasoning_budget = budget_override;
     options.prompt_cache_ctx = prompt_cache_ctx;

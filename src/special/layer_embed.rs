@@ -180,6 +180,28 @@ fn enter_prompt_capture(
     LayerEmbedGuard
 }
 
+/// Arm physical early-exit after `stop_after_visit` (`skip_lm_head = true`) without
+/// copying full layer tensors to host (used by real-time white-box `/v1/moderations`).
+pub(crate) fn enter_early_exit_only_scope(stop_after_visit: Option<usize>) -> LayerEmbedGuard {
+    enter_prompt_capture(
+        false,
+        false,
+        None,
+        Vec::new(),
+        stop_after_visit,
+        true,
+        0,
+        None,
+        false,
+    )
+}
+
+/// Execute a single forward pass on `tokens` (respecting any active early-exit scope).
+pub(crate) fn forward_tokens_only(model: &LoadedModel, tokens: &[i32]) -> Result<()> {
+    let _ = forward_for_layer_embed(model, tokens, false, false, false, 0, &[], &[])?;
+    Ok(())
+}
+
 /// Fast single-instruction check (`Ordering::Relaxed`) for normal inference paths.
 #[inline(always)]
 pub fn is_active() -> bool {

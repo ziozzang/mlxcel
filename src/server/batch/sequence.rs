@@ -667,6 +667,7 @@ impl SequenceInfo {
         cached_tokens: usize,
         speculative: Option<SpeculativeStats>,
     ) -> ResultTemplate {
+        crate::special::moderation::finish_sequence(self.seq_id);
         ResultTemplate {
             created_at: self.created_at,
             prompt_len: self.prompt_tokens.len(),

@@ -71,6 +71,9 @@ pub struct DecodingPolicySpec {
     /// Optional dual-phase thinking temperature schedule.
     #[serde(default)]
     pub dual_temp: Option<DualTempSpec>,
+    /// Optional real-time `/v1/moderations` session identifier attached to this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_session_id: Option<String>,
 }
 
 impl DecodingPolicySpec {
@@ -79,6 +82,7 @@ impl DecodingPolicySpec {
         self.default_reasoning_effort.is_none()
             && !self.script_mask.as_ref().is_some_and(|m| m.enabled)
             && self.dual_temp.is_none()
+            && self.moderation_session_id.is_none()
     }
 
     /// Overlay `self` on top of `base` (fields set on `self` win; `None`
@@ -95,6 +99,10 @@ impl DecodingPolicySpec {
                 .clone()
                 .or_else(|| base.script_mask.clone()),
             dual_temp: self.dual_temp.clone().or_else(|| base.dual_temp.clone()),
+            moderation_session_id: self
+                .moderation_session_id
+                .clone()
+                .or_else(|| base.moderation_session_id.clone()),
         }
     }
 }
@@ -341,12 +349,14 @@ mod tests {
                 answer_temp: 0.6,
                 close_tags: vec![],
             }),
+            moderation_session_id: None,
         };
         let override_policy = DecodingPolicySpec {
             default_reasoning_effort: Some("high".into()),
             script_mask: None,
             dual_temp: None,
             description: None,
+            moderation_session_id: None,
         };
 
         let merged = override_policy.merge_over(&defaults);

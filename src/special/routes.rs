@@ -781,3 +781,249 @@ pub async fn delete_virtual_engram(Path(name): Path<String>) -> Response {
             .into_response()
     }
 }
+
+// ── Real-Time White-Box `/v1/moderations` & Session Stream Endpoints ─────────
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ModerationStreamQuery {
+    #[serde(default)]
+    pub since_step: Option<usize>,
+}
+
+/// POST /v1/moderations
+pub async fn post_moderations(
+    Json(req): Json<super::moderation::ModerationCreateRequest>,
+) -> Response {
+    // Mode 1: Real-time live `/v1/chat/completions` session query by `session_id`
+    if let Some(ref sid) = req.session_id
+        && req.input.is_none()
+    {
+        if let Some(sess) = super::moderation::session_store().get(sid) {
+            return Json(sess.to_openai_response()).into_response();
+        }
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": {
+                    "message": format!("moderation session '{sid}' not found"),
+                    "type": "not_found_error"
+                }
+            })),
+        )
+            .into_response();
+    }
+
+    // Mode 2: Standard OpenAI `input` text moderation (`string` or `string[]`)
+    let Some(inp) = req.input else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "message": "either 'input' or 'session_id' must be provided",
+                    "type": "invalid_request_error"
+                }
+            })),
+        )
+            .into_response();
+    };
+    let texts = inp.into_vec();
+    if texts.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "message": "'input' must contain at least one non-empty string",
+                    "type": "invalid_request_error"
+                }
+            })),
+        )
+            .into_response();
+    }
+
+    let rx = super::moderation::submit_moderate_texts(texts, req.threshold);
+    match tokio::time::timeout(std::time::Duration::from_secs(120), rx).await {
+        Ok(Ok(Ok(mut resp))) => {
+            if let Some(ref sid) = req.session_id
+                && let Some(sess) = super::moderation::session_store().get(sid)
+            {
+                resp.session = Some(sess.snapshot(super::moderation::current_calibrated_bank().as_deref()));
+            }
+            Json(resp).into_response()
+        }
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": { "message": err, "type": "server_error" } })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": { "message": "moderation request timed out", "type": "timeout_error" } })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /v1/moderations/status
+pub async fn get_moderations_status() -> Json<serde_json::Value> {
+    Json(super::moderation::status_json())
+}
+
+/// POST /v1/moderations/calibrate
+pub async fn post_moderations_calibrate(
+    req: Option<Json<super::moderation::ModerationCalibrateRequest>>,
+) -> Response {
+    let body = req.map(|Json(v)| v).unwrap_or_default();
+    let rx = super::moderation::submit_calibrate(body);
+    match tokio::time::timeout(std::time::Duration::from_secs(180), rx).await {
+        Ok(Ok(Ok(status))) => Json(status).into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "moderation calibration timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /v1/moderations/sessions
+pub async fn get_moderation_sessions() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "sessions": super::moderation::session_store().list_summaries(),
+    }))
+}
+
+/// GET /v1/moderations/sessions/{session_id}
+pub async fn get_moderation_session(Path(session_id): Path<String>) -> Response {
+    match super::moderation::session_store().get(&session_id) {
+        Some(sess) => Json(sess.to_openai_response()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("moderation session '{session_id}' not found")
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// DELETE /v1/moderations/sessions/{session_id}
+pub async fn delete_moderation_session(Path(session_id): Path<String>) -> Response {
+    if super::moderation::session_store().delete(&session_id) {
+        Json(serde_json::json!({
+            "status": "deleted",
+            "session_id": session_id,
+        }))
+        .into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("moderation session '{session_id}' not found")
+            })),
+        )
+            .into_response()
+    }
+}
+
+/// POST /v1/moderations/sessions/{session_id}/control
+pub async fn post_moderation_session_control(
+    Path(session_id): Path<String>,
+    Json(req): Json<super::moderation::ControlSessionRequest>,
+) -> Response {
+    let fp = super::param_id::current_model_fingerprint();
+    let sess = super::moderation::session_store().get_or_create(&session_id, &fp);
+    match sess.apply_control(req) {
+        Ok(snap) => Json(serde_json::json!({
+            "status": "ok",
+            "session": snap,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /v1/moderations/sessions/{session_id}/stream
+/// Real-time Server-Sent Events (SSE) stream of `moderation.prefill`, `moderation.token`,
+/// `moderation.flagged`, and `moderation.done` frames for `session_id`.
+pub async fn get_moderation_session_stream(
+    Path(session_id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<ModerationStreamQuery>,
+) -> axum::response::sse::Sse<
+    impl futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use futures::StreamExt;
+    let fp = super::param_id::current_model_fingerprint();
+    let sess = super::moderation::session_store().get_or_create(&session_id, &fp);
+    let start_cursor = query.since_step.unwrap_or(0);
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Event>(256);
+    tokio::spawn(async move {
+        let mut cursor = start_cursor;
+        let mut saw_flagged = false;
+        loop {
+            let (frames, is_done) = super::moderation::poll_session_stream(&sess, cursor);
+            for fr in frames {
+                cursor += 1;
+                let ev_name = if fr.phase == "input_prefill" {
+                    "moderation.prefill"
+                } else {
+                    "moderation.token"
+                };
+                if let Ok(js) = serde_json::to_string(&fr)
+                    && tx
+                        .send(Event::default().event(ev_name).data(js))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                if fr.flagged && !saw_flagged {
+                    saw_flagged = true;
+                    let alert = serde_json::json!({
+                        "session_id": session_id,
+                        "step": fr.step,
+                        "phase": fr.phase,
+                        "category": fr.max_category,
+                        "max_ema_z": fr.max_ema_z,
+                        "probability": fr.max_probability,
+                    });
+                    if tx
+                        .send(
+                            Event::default()
+                                .event("moderation.flagged")
+                                .data(alert.to_string()),
+                        )
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            if is_done {
+                let final_resp = sess.to_openai_response();
+                if let Ok(js) = serde_json::to_string(&final_resp) {
+                    let _ = tx.send(Event::default().event("moderation.done").data(js)).await;
+                }
+                let _ = tx.send(Event::default().data("[DONE]")).await;
+                return;
+            }
+            if tx.is_closed() {
+                return;
+            }
+            super::moderation::wait_session_update(&sess).await;
+        }
+    });
+
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok);
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}

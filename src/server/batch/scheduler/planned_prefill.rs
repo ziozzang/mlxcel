@@ -267,6 +267,24 @@ impl BatchScheduler {
         }
         #[cfg(test)]
         self.prefill_forward_lengths.push(piece.len());
+        if plan.is_terminal(piece)
+            && let Some(mod_sid) = seq
+                .decoding_policy
+                .as_deref()
+                .and_then(|d| d.moderation_session_id.as_deref())
+        {
+            if !crate::special::moderation::is_calibrated_for_current_model() {
+                let _ = crate::special::moderation::ensure_calibrated(
+                    self.engine.model(),
+                    &self.tokenizer,
+                );
+            }
+            crate::special::moderation::begin_session_pass(
+                seq.seq_id,
+                Some(mod_sid),
+                "input_prefill",
+            );
+        }
         // The engine runs the piece: forward, then (for a non-terminal piece)
         // the forced eval that releases its transients before the next piece's
         // graph is built and fails just this request on an MLX throw (#822),
@@ -351,6 +369,8 @@ impl BatchScheduler {
     /// Abort `seq` for a piece failure and, after an eval throw, let the
     /// scheduler count it toward shutting the backend down.
     pub(super) fn fail_prefill_piece(&mut self, seq: SequenceInfo, failure: PieceFailure) {
+        crate::special::moderation::clear_active_pass();
+        crate::special::moderation::finish_sequence(seq.seq_id);
         match failure {
             PieceFailure::Abort(msg) => self.abort_sequence(seq, &msg),
             PieceFailure::EvalFailed(msg) => {

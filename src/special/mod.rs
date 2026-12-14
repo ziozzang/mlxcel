@@ -19,6 +19,7 @@ pub mod finetune;
 pub mod heretic_trainer;
 pub mod intervene;
 pub mod layer_embed;
+pub mod moderation;
 pub mod moe_router;
 pub mod monitor;
 pub mod ngram_bank;
@@ -153,13 +154,14 @@ pub fn profiles_batch_compatible(
 /// in-server background training or parameter-scanning work.
 #[inline]
 pub fn has_pending_background_training() -> bool {
-    scanner::has_pending_work()
+    moderation::has_pending_work()
+        || scanner::has_pending_work()
         || ple_trainer::has_pending_work()
         || heretic_trainer::has_pending_work()
 }
 
 /// Execute one time-sliced micro-tick of native in-server scanning or training
-/// (prioritizing interactive scanner queries, then alternating fairly between
+/// (prioritizing interactive moderation & scanner queries, then alternating fairly between
 /// Heretic contrast jobs and N-gram PLE jobs when both are queued).
 pub fn run_one_background_training_tick(
     model: &crate::LoadedModel,
@@ -167,6 +169,11 @@ pub fn run_one_background_training_tick(
 ) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static TURN_HERETIC: AtomicBool = AtomicBool::new(false);
+
+    if moderation::has_pending_work() {
+        moderation::run_one_tick(model, tokenizer);
+        return;
+    }
 
     if scanner::has_pending_work() {
         scanner::run_one_tick(model, tokenizer);

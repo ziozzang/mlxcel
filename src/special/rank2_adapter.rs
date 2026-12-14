@@ -583,6 +583,12 @@ fn apply_active_rank2_visit(
         return intercepted;
     }
 
+    let branch = if crate::special::moderation::is_any_hook_active() {
+        crate::special::moderation::observe_and_maybe_clamp(visit_idx, site, branch)
+    } else {
+        branch
+    };
+
     let Some(profile) = super::current_profile() else {
         return branch;
     };

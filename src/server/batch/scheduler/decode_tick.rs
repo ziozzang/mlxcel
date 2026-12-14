@@ -433,7 +433,14 @@ impl BatchScheduler {
     /// forward. This is the exact pre-#632 behavior and the pipeline's
     /// guaranteed fallback.
     pub(super) fn dispatch_sync_decode(&mut self, seq_ids: &[SequenceId]) {
-        if seq_ids.len() <= 1 || !self.engine.model().supports_batching() {
+        let any_mod = seq_ids.iter().any(|&id| {
+            self.active_batch
+                .get(id)
+                .and_then(|s| s.decoding_policy.as_deref())
+                .and_then(|d| d.moderation_session_id.as_deref())
+                .is_some()
+        });
+        if seq_ids.len() <= 1 || any_mod || !self.engine.model().supports_batching() {
             for &seq_id in seq_ids {
                 self.decode_single_step(seq_id);
             }
@@ -613,6 +620,14 @@ impl BatchScheduler {
             // Loop detection needs a post-commit host scan the steady path
             // skips (off by default, so no common-case cost).
             if seq.sampling.loop_detection.is_enabled() {
+                return false;
+            }
+            if seq
+                .decoding_policy
+                .as_deref()
+                .and_then(|d| d.moderation_session_id.as_deref())
+                .is_some()
+            {
                 return false;
             }
             // A trimmable KV tail (dense, or pool-backed paged), or a
@@ -1445,8 +1460,48 @@ impl BatchScheduler {
                 return;
             }
         };
+        let mod_sid_opt = self
+            .active_batch
+            .get(seq_id)
+            .and_then(|s| s.decoding_policy.as_deref())
+            .and_then(|d| d.moderation_session_id.clone());
+        if let Some(ref sid) = mod_sid_opt {
+            if crate::special::moderation::is_session_abort_requested(sid) {
+                if let Some(seq) = self.active_batch.get_mut(seq_id) {
+                    let _ = seq
+                        .state
+                        .transition_to(SequenceState::Finished(FinishReason::Stop));
+                }
+                return;
+            }
+            crate::special::moderation::begin_session_pass(seq_id, Some(sid), "output_decode");
+        }
         let input = mlxcel_core::step_inputs::stage_i32(&[last_token], &[1, 1]);
         self.run_engine_step(std::slice::from_ref(&seq_id), &input);
+        if let Some(ref sid) = mod_sid_opt {
+            let (step_idx, new_tok) = self
+                .active_batch
+                .get(seq_id)
+                .map(|s| {
+                    (
+                        s.generated_tokens.len(),
+                        *s.generated_tokens.last().unwrap_or(&last_token),
+                    )
+                })
+                .unwrap_or((1, last_token));
+            let piece = self
+                .tokenizer
+                .decode(&[new_tok as u32], true)
+                .unwrap_or_default();
+            if crate::special::moderation::finalize_decode_step(seq_id, sid, step_idx, new_tok, &piece)
+                && let Some(seq) = self.active_batch.get_mut(seq_id)
+                && !seq.state.is_finished()
+            {
+                let _ = seq
+                    .state
+                    .transition_to(SequenceState::Finished(FinishReason::Stop));
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1669,6 +1724,8 @@ impl BatchScheduler {
     }
 
     pub(super) fn abort_sequence(&mut self, seq: SequenceInfo, error: &str) {
+        crate::special::moderation::clear_active_pass();
+        crate::special::moderation::finish_sequence(seq.seq_id);
         let _ = seq
             .response_tx
             .send(GenerateEvent::Error(error.to_string()));

@@ -769,6 +769,44 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         get(crate::special::routes::get_scan_job),
     ));
 
+    // Real-time white-box OpenAI `/v1/moderations` & live session stream API
+    inventory.push(reg(
+        "/v1/moderations",
+        Method::POST,
+        post(crate::special::routes::post_moderations),
+    ));
+    inventory.push(reg(
+        "/v1/moderations/status",
+        Method::GET,
+        get(crate::special::routes::get_moderations_status),
+    ));
+    inventory.push(reg(
+        "/v1/moderations/calibrate",
+        Method::POST,
+        post(crate::special::routes::post_moderations_calibrate),
+    ));
+    inventory.push(reg(
+        "/v1/moderations/sessions",
+        Method::GET,
+        get(crate::special::routes::get_moderation_sessions),
+    ));
+    inventory.push(reg(
+        "/v1/moderations/sessions/{session_id}",
+        Method::GET,
+        get(crate::special::routes::get_moderation_session)
+            .delete(crate::special::routes::delete_moderation_session),
+    ));
+    inventory.push(reg(
+        "/v1/moderations/sessions/{session_id}/stream",
+        Method::GET,
+        get(crate::special::routes::get_moderation_session_stream),
+    ));
+    inventory.push(reg(
+        "/v1/moderations/sessions/{session_id}/control",
+        Method::POST,
+        post(crate::special::routes::post_moderation_session_control),
+    ));
+
     // Health check
     inventory.push(reg("/health", Method::GET, get(routes::health_check)));
     inventory.push(reg("/v1/health", Method::GET, get(routes::health_check)));

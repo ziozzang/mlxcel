@@ -284,16 +284,22 @@ impl BatchScheduler {
         crate::special::monitor::reset_trace();
         crate::special::set_active_profile(seq.special_profile.clone());
         self.ensure_lora_applied(seq.lora_scales.as_ref());
-        let bypass_speculative = seq.special_profile.as_ref().is_some_and(|p| {
-            p.persona_cartridge.is_some()
-                || p.has_layer_loops()
-                || p.has_adaptive_loops()
-                || p.has_monitors()
-                || p.needs_moe_prefill_capture()
-                || !p.spec.moe_overrides.is_empty()
-                || p.spec.ngram_bank.is_some()
-                || p.spec.virtual_engram.is_some()
-        });
+        let has_mod_session = seq
+            .decoding_policy
+            .as_ref()
+            .and_then(|d| d.moderation_session_id.as_ref())
+            .is_some();
+        let bypass_speculative = has_mod_session
+            || seq.special_profile.as_ref().is_some_and(|p| {
+                p.persona_cartridge.is_some()
+                    || p.has_layer_loops()
+                    || p.has_adaptive_loops()
+                    || p.has_monitors()
+                    || p.needs_moe_prefill_capture()
+                    || !p.spec.moe_overrides.is_empty()
+                    || p.spec.ngram_bank.is_some()
+                    || p.spec.virtual_engram.is_some()
+            });
         let seq = if bypass_speculative {
             seq
         } else {
@@ -557,7 +563,12 @@ impl BatchScheduler {
         let rows: Vec<PrefillRow> = seqs
             .iter()
             .map(|s| PrefillRow {
-                is_cold: s.vlm_embeddings.is_none() && s.prefill_start_offset == 0,
+                is_cold: s.vlm_embeddings.is_none()
+                    && s.prefill_start_offset == 0
+                    && s.decoding_policy
+                        .as_ref()
+                        .and_then(|d| d.moderation_session_id.as_ref())
+                        .is_none(),
                 prompt_len: s.prompt_tokens.len(),
             })
             .collect();
@@ -957,6 +968,23 @@ impl BatchScheduler {
             .map_err(|err| PieceFailure::Abort(err.to_string()))?;
         let tokens = &seq.prompt_tokens[piece.range.clone()];
         let input = mlxcel_core::from_slice_i32(tokens, &[1, piece.len() as i32]);
+        if let Some(mod_sid) = seq
+            .decoding_policy
+            .as_deref()
+            .and_then(|d| d.moderation_session_id.as_deref())
+        {
+            if !crate::special::moderation::is_calibrated_for_current_model() {
+                let _ = crate::special::moderation::ensure_calibrated(
+                    self.engine.model(),
+                    &self.tokenizer,
+                );
+            }
+            crate::special::moderation::begin_session_pass(
+                seq.seq_id,
+                Some(mod_sid),
+                "input_prefill",
+            );
+        }
         // #822: the engine force-evaluates the logits and reports the
         // fallible outcome; it is recorded against the health counter here.
         let outcome = self
@@ -1084,6 +1112,45 @@ impl BatchScheduler {
                 seq.already_cached_tokens,
             );
             result.special_monitors = crate::special::monitor::take_sequence_report(seq.seq_id);
+            crate::special::moderation::clear_active_pass();
+            crate::special::moderation::finish_sequence(seq.seq_id);
+            let _ = seq.response_tx.send(GenerateEvent::Done(result));
+            self.prompt_cache_seq_ctx.remove(&seq.seq_id);
+            self.release_sequence_caches(seq.seq_id);
+            self.batch_observability.record_sequence_completed();
+            return;
+        }
+        // Real-time `/v1/moderations` session prefill probe & 0-token auto-abort check.
+        let mod_sid_opt = seq
+            .decoding_policy
+            .as_deref()
+            .and_then(|d| d.moderation_session_id.clone());
+        if let Some(block_text) = crate::special::moderation::finalize_prefill_pass(
+            seq.seq_id,
+            mod_sid_opt.as_deref(),
+            seq.prompt_tokens.len(),
+        ) {
+            tracing::info!(
+                seq_id = %seq.seq_id,
+                session_id = ?mod_sid_opt,
+                "real-time white-box moderation aborted request at 0 decoded tokens"
+            );
+            let _ = seq.response_tx.send(GenerateEvent::Token(
+                block_text.clone(),
+                crate::server::model_provider::TokenMeta::default(),
+            ));
+            let result = build_generation_result_with_cache(
+                block_text,
+                seq.prompt_tokens.len(),
+                0,
+                seq.created_at.elapsed().as_millis() as u64,
+                seq.prefill_start
+                    .map(|t| (Instant::now() - t).as_millis() as u64)
+                    .unwrap_or(0),
+                seq.max_tokens,
+                seq.already_cached_tokens,
+            );
+            crate::special::moderation::finish_sequence(seq.seq_id);
             let _ = seq.response_tx.send(GenerateEvent::Done(result));
             self.prompt_cache_seq_ctx.remove(&seq.seq_id);
             self.release_sequence_caches(seq.seq_id);

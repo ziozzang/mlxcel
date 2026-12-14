@@ -395,13 +395,28 @@ pub async fn chat_completions(
     headers: HeaderMap,
     request: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Response {
-    let request = match super::parse_json_request(request) {
+    let mut request = match super::parse_json_request(request) {
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
     if let Some(response) = super::chat_not_available(&state) {
         return response.into_response();
     }
+
+    // Real-time `/v1/moderations` session header fallback (`X-Moderation-Session-Id` / `X-Session-Id`).
+    if request.resolve_moderation_session().0.is_none()
+        && let Some(hdr_sid) = headers
+            .get("x-moderation-session-id")
+            .or_else(|| headers.get("x-session-id"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        request
+            .extra_body_fields
+            .insert("session_id".to_string(), serde_json::Value::String(hdr_sid.to_string()));
+    }
+    let attached_mod_sid = request.resolve_moderation_session().0;
 
     let stream_owner = super::stream::request_stream_owner(&state, &headers);
     let conversation_id = request
@@ -412,7 +427,7 @@ pub async fn chat_completions(
         .as_deref()
         .map(|id| state.stream_sessions.reserve(id, stream_owner.clone()));
 
-    match PendingStream::run(
+    let mut resp = match PendingStream::run(
         pending_stream.as_ref(),
         chat_completion_request(
             &state,
@@ -426,7 +441,14 @@ pub async fn chat_completions(
     {
         Ok(response) => response,
         Err(error) => generation_error_to_response(error).into_response(),
+    };
+    if let Some(sid) = attached_mod_sid
+        && let Ok(val) = axum::http::HeaderValue::from_str(&sid)
+    {
+        resp.headers_mut()
+            .insert("x-moderation-session-id", val);
     }
+    resp
 }
 
 async fn chat_completion_request(
