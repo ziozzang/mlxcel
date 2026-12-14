@@ -360,6 +360,38 @@ impl BertEncoder {
         }
         Ok(hidden)
     }
+
+    /// Run the encoder over a right-padded `[B, L]` batch and return all `1 + num_hidden_layers`
+    /// `[B, L, D]` hidden states (`stage 0 = embeddings`, `stage 1..=N = layer_0..layer_{N-1}`).
+    pub fn encode_all_stages(
+        &self,
+        input_ids: &MlxArray,
+        attention_mask: &MlxArray,
+        token_type_ids: Option<&MlxArray>,
+    ) -> Result<Vec<UniquePtr<MlxArray>>> {
+        let shape = mlxcel_core::array_shape(input_ids);
+        if shape.len() != 2 {
+            bail!("bert encoder: input_ids must be [B, L], got {shape:?}");
+        }
+        let length = shape[1] as usize;
+        let usable = self.args.max_sequence_length();
+        if length > usable {
+            bail!(
+                "bert encoder: {length} tokens exceed the {usable} positions this checkpoint's \
+                 absolute position table addresses (max_position_embeddings = {})",
+                self.args.max_position_embeddings
+            );
+        }
+        let mask = mlxcel_core::utils::create_bidirectional_padding_mask(attention_mask);
+        let mut stages = Vec::with_capacity(1 + self.layers.len());
+        let mut hidden = self.embeddings.forward(input_ids, token_type_ids);
+        stages.push(mlxcel_core::copy(&hidden));
+        for layer in &self.layers {
+            hidden = layer.forward(&hidden, &mask, self.activation);
+            stages.push(mlxcel_core::copy(&hidden));
+        }
+        Ok(stages)
+    }
 }
 
 #[cfg(test)]

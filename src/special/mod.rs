@@ -15,6 +15,7 @@ pub mod control_graph;
 pub mod decoding_policy;
 pub mod disk_cache;
 pub mod dynamics;
+pub mod encoder_probe;
 pub mod finetune;
 pub mod heretic_trainer;
 pub mod intervene;

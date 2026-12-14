@@ -1027,3 +1027,17 @@ pub async fn get_moderation_session_stream(
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok);
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
+
+/// POST /v1/special/encoder_layers
+pub async fn post_encoder_layers(
+    Json(req): Json<super::encoder_probe::EncoderLayerProbeRequest>,
+) -> Response {
+    match super::encoder_probe::run_encoder_layer_probe(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}

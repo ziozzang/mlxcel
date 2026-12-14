@@ -336,6 +336,94 @@ impl EmbeddingGemma2Model {
         self.embedding_projection.forward(&normed)
     }
 
+    /// White-box layer-by-layer forward pass for text `input_ids` (`[B, L]`),
+    /// returning `[embed (512D), layer_0..layer_{N-1} (512D), norm_projected (768D)]`.
+    pub fn forward_text_all_stages(
+        &self,
+        input_ids: &MlxArray,
+        attention_mask: &MlxArray,
+    ) -> Vec<UniquePtr<MlxArray>> {
+        let raw_embeds = self.embed_tokens.forward(input_ids);
+        let inputs_embeds =
+            mlxcel_core::multiply_scalar(&raw_embeds, (self.config.hidden_size as f32).sqrt());
+        let shape = mlxcel_core::array_shape(&inputs_embeds);
+        if shape.len() < 2 || shape[0] == 0 || shape[1] == 0 {
+            return Vec::new();
+        }
+        let (b, l) = (shape[0], shape[1]);
+        let ple = if let (Some(proj), Some(norm)) = (
+            &self.per_layer_model_projection,
+            &self.per_layer_projection_norm,
+        ) {
+            let raw = proj.forward(&inputs_embeds);
+            let scaled =
+                mlxcel_core::multiply_scalar(&raw, (self.config.hidden_size as f32).powf(-0.5));
+            let reshaped = mlxcel_core::reshape(
+                &scaled,
+                &[
+                    b,
+                    l,
+                    self.config.num_hidden_layers as i32,
+                    self.config.ple_dim,
+                ],
+            );
+            Some(norm.forward(&reshaped))
+        } else {
+            None
+        };
+
+        let full_mask = create_bidirectional_padding_mask(attention_mask);
+        let has_sliding = self.layers.iter().any(|layer| layer.self_attn.is_sliding);
+        let sliding_mask = if has_sliding && l > self.config.sliding_window + 1 {
+            Some(create_bidirectional_window_mask(
+                attention_mask,
+                self.config.sliding_window + 1,
+            ))
+        } else {
+            None
+        };
+
+        let mut stages = Vec::with_capacity(self.layers.len() + 2);
+        stages.push(mlxcel_core::copy(&inputs_embeds));
+        let mut h: Option<UniquePtr<MlxArray>> = None;
+        for (idx, layer) in self.layers.iter().enumerate() {
+            let ple_i = ple.as_ref().and_then(|p| {
+                if idx >= self.config.num_hidden_layers {
+                    None
+                } else {
+                    let idx_i32 = idx as i32;
+                    let sliced = mlxcel_core::slice(
+                        p,
+                        &[0, 0, idx_i32, 0],
+                        &[b, l, idx_i32 + 1, self.config.ple_dim],
+                    );
+                    Some(mlxcel_core::squeeze_axis(&sliced, 2))
+                }
+            });
+            let mask = if layer.self_attn.is_sliding
+                && let Some(sm) = &sliding_mask
+            {
+                sm
+            } else {
+                &full_mask
+            };
+            let current_x = match &h {
+                Some(prev) => prev.as_ref().unwrap(),
+                None => &inputs_embeds,
+            };
+            let next_h = layer.forward(current_x, mask, ple_i.as_deref());
+            stages.push(mlxcel_core::copy(&next_h));
+            h = Some(next_h);
+        }
+        let h_final = match h {
+            Some(out) => out,
+            None => mlxcel_core::copy(&inputs_embeds),
+        };
+        let normed = self.norm.forward(&h_final);
+        stages.push(self.embedding_projection.forward(&normed));
+        stages
+    }
+
     /// Compute scaled token embeddings (`embed_tokens(input_ids) * sqrt(hidden_size)`),
     /// optionally scattering image or audio embeddings into `<|image|>` / `<|audio|>`
     /// placeholder positions before computing PLE and running the encoder.
