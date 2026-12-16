@@ -435,6 +435,9 @@ fn run_once(args: RunArgs) -> Result<()> {
             spec.draft_kind, spec.draft_rounds, spec.draft_n_accepted, spec.draft_n
         );
     }
+    if let Some(line) = mlxcel::models::deepseek_v41::stream::expert_stream_stats_line() {
+        println!("{line}");
+    }
     server.shutdown()
 }
 

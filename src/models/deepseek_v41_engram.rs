@@ -387,8 +387,8 @@ impl NgramHashState {
     }
 }
 
-/// Load `engram_token_map.json`, deriving an approximate map from
-/// `tokenizer.json` when the shipped map is absent.
+/// Load `engram_token_map.json`, or build the exact reference compressed token
+/// map from `tokenizer.json` when no precomputed file is shipped.
 pub(crate) fn load_token_map(model_dir: &Path) -> Result<Option<Vec<i64>>, String> {
     let path = model_dir.join("engram_token_map.json");
     if path.exists() {
@@ -402,16 +402,40 @@ pub(crate) fn load_token_map(model_dir: &Path) -> Result<Option<Vec<i64>>, Strin
     if !tokenizer_path.exists() {
         return Ok(None);
     }
-    tracing::warn!(
-        "engram_token_map.json is absent; deriving an approximate map from tokenizer.json \
-         (the shipped map is required for reference-identical hashes)"
-    );
     Ok(Some(derive_token_map(&tokenizer_path)?))
 }
 
 fn derive_token_map(tokenizer_path: &Path) -> Result<Vec<i64>, String> {
+    use tokenizers::normalizers::{
+        Lowercase, NFD, NFKC, NormalizerWrapper, Replace, Sequence, Strip, StripAccents,
+        replace::ReplacePattern,
+    };
+    use tokenizers::{NormalizedString, Normalizer};
+
     let tokenizer = tokenizers::Tokenizer::from_file(tokenizer_path)
         .map_err(|e| format!("load {}: {e}", tokenizer_path.display()))?;
+    // Ported verbatim from DeepSeek-V4.1 `inference/engram.py::build_compressed_token_map`:
+    // private-use sentinel `\uE000` preserves a standalone space across `Strip()`.
+    let sentinel = "\u{E000}";
+    let normalizer = Sequence::new(vec![
+        NormalizerWrapper::NFKC(NFKC),
+        NormalizerWrapper::NFD(NFD),
+        NormalizerWrapper::StripAccents(StripAccents),
+        NormalizerWrapper::Lowercase(Lowercase),
+        NormalizerWrapper::Replace(
+            Replace::new(ReplacePattern::Regex("[ \t\r\n]+".into()), " ")
+                .map_err(|e| format!("engram whitespace normalizer: {e}"))?,
+        ),
+        NormalizerWrapper::Replace(
+            Replace::new(ReplacePattern::Regex("^ $".into()), sentinel)
+                .map_err(|e| format!("engram space-sentinel normalizer: {e}"))?,
+        ),
+        NormalizerWrapper::StripNormalizer(Strip::new(true, true)),
+        NormalizerWrapper::Replace(
+            Replace::new(ReplacePattern::String(sentinel.into()), " ")
+                .map_err(|e| format!("engram sentinel-restore normalizer: {e}"))?,
+        ),
+    ]);
     let vocab = tokenizer.get_vocab_size(true);
     let key_for = |id: usize| -> String {
         let text = tokenizer.decode(&[id as u32], false).unwrap_or_default();
@@ -420,14 +444,13 @@ fn derive_token_map(tokenizer_path: &Path) -> Result<Vec<i64>, String> {
                 .id_to_token(id as u32)
                 .unwrap_or_else(|| id.to_string())
         } else {
-            // Approximate the reference normalizer: whitespace collapse,
-            // lowercase. NFKC/NFD/StripAccents are not applied, so a pack
-            // without its shipped token map will not hash identically.
-            let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if collapsed.is_empty() {
+            let mut norm = NormalizedString::from(text.as_str());
+            let _ = normalizer.normalize(&mut norm);
+            let normalized = norm.get();
+            if normalized.is_empty() {
                 text
             } else {
-                collapsed.to_lowercase()
+                normalized.to_string()
             }
         }
     };

@@ -33,6 +33,8 @@
 //! Native projection inputs take the FP8 activation round trip used in training.
 //! Routed scores multiply the FP32 activation before the down projection.
 
+use std::sync::Arc;
+
 use mlxcel_core::layers::UnifiedLinear;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -119,14 +121,29 @@ impl Router {
         x: &MlxArray,
         image_mask: Option<&MlxArray>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let moe_hook = crate::special::moe_router::is_moe_hook_active();
         let weight_t = mlxcel_core::transpose(&self.weight);
         let x = mlxcel_core::astype(x, mlxcel_core::dtype::FLOAT32);
         let logits = mlxcel_core::matmul(&x, &weight_t);
         let logits = mlxcel_core::divide(&logits, &scalar_f32(self.gate_temp));
+        let n_experts = *mlxcel_core::array_shape(&logits).last().unwrap_or(&0) as usize;
+        let logits = if moe_hook {
+            crate::special::moe_router::apply_pre_router_overrides(logits, n_experts)
+        } else {
+            logits
+        };
         let scores = score_logits(&logits, self.scoring);
+        if moe_hook {
+            crate::special::moe_router::observe_router_probabilities(
+                &scores,
+                self.top_k as usize,
+                matches!(self.scoring, ScoringFunc::Softmax),
+                None,
+            );
+        }
         // Selection bias only: the routing weights come from the unbiased
         // scores below. Image-span positions use `bias_vl` instead of `bias`.
-        let biased = match (&self.bias_vl, image_mask) {
+        let mut biased = match (&self.bias_vl, image_mask) {
             (Some(bias_vl), Some(mask)) => {
                 let mask = mlxcel_core::reshape(mask, &[-1, 1]);
                 let selected = mlxcel_core::where_cond(&mask, bias_vl, &self.bias);
@@ -134,6 +151,12 @@ impl Router {
             }
             _ => mlxcel_core::add(&scores, &self.bias),
         };
+        if moe_hook
+            && let Some(sel_bias) =
+                crate::special::moe_router::inkling_selection_bias_override(n_experts)
+        {
+            biased = mlxcel_core::add(&biased, &sel_bias);
+        }
         let order = mlxcel_core::argpartition(&mlxcel_core::negative(&biased), self.top_k - 1, -1);
         let indices = mlxcel_core::utils::slice_axis(&order, -1, 0, self.top_k);
         let mut weights = mlxcel_core::take_along_axis(&scores, &indices, -1);
@@ -142,7 +165,12 @@ impl Router {
             let eps = scalar_f32(1e-20);
             weights = mlxcel_core::divide(&weights, &mlxcel_core::add(&sum, &eps));
         }
-        let weights = mlxcel_core::multiply_scalar(&weights, self.route_scale);
+        let mut weights = mlxcel_core::multiply_scalar(&weights, self.route_scale);
+        if moe_hook {
+            weights = crate::special::moe_router::apply_post_topk_overrides(
+                &indices, weights, n_experts,
+            );
+        }
         (indices, weights)
     }
 }
@@ -190,7 +218,7 @@ impl SharedMlp {
 
 // Route weights are part of the FP32 activation, before its dtype cast
 // and the FP8 rounding on the way into each expert's down projection.
-fn expert_activation(
+pub(super) fn expert_activation(
     gate: &MlxArray,
     up: &MlxArray,
     limit: f32,
@@ -209,6 +237,9 @@ fn expert_activation(
 pub(crate) struct V41Moe {
     router: Router,
     switch_mlp: LimitedSwitchGlu,
+    /// Must drop AFTER `switch_mlp`: `switch_mlp`'s `MlxArray` views wrap the
+    /// page-aligned `PlaneBuffer` allocations owned by `stream`.
+    stream: Option<super::stream::V41LayerStream>,
     shared: SharedMlp,
     dim: i32,
 }
@@ -219,20 +250,39 @@ impl V41Moe {
         args: &ModelArgs,
         prefix: &str,
     ) -> Result<Self, String> {
-        let experts =
-            if weights.contains_key(&format!("{prefix}.experts.switch_mlp.gate_proj.weight")) {
-                format!("{prefix}.experts.switch_mlp")
-            } else {
-                format!("{prefix}.switch_mlp")
-            };
+        Self::from_weights_with_stream(weights, args, prefix, 0, None)
+    }
+
+    pub(crate) fn from_weights_with_stream(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        prefix: &str,
+        layer_idx: usize,
+        expert_stream: Option<&Arc<super::stream::V41ExpertStream>>,
+    ) -> Result<Self, String> {
+        let (experts, stream_layer, slot_weights) = if let Some(plan) = expert_stream {
+            let experts = format!("{prefix}.experts.switch_mlp");
+            let (layer_stream, map) =
+                super::stream::V41LayerStream::new(Arc::clone(plan), layer_idx, &experts)?;
+            (experts, Some(layer_stream), Some(map))
+        } else {
+            let experts =
+                if weights.contains_key(&format!("{prefix}.experts.switch_mlp.gate_proj.weight")) {
+                    format!("{prefix}.experts.switch_mlp")
+                } else {
+                    format!("{prefix}.switch_mlp")
+                };
+            (experts, None, None)
+        };
+        let expert_source = slot_weights.as_ref().unwrap_or(weights);
         let mut projs = Vec::with_capacity(3);
         for name in ["gate_proj", "up_proj", "down_proj"] {
             let proj_prefix = format!("{experts}.{name}");
             let (group_size, bits, mode) = args.expert_quantization(&proj_prefix);
             validate_expert_quantization_params(&proj_prefix, group_size, bits)?;
             if let (Some(w), Some(s)) = (
-                weights.get(&format!("{proj_prefix}.weight")),
-                weights.get(&format!("{proj_prefix}.scales")),
+                expert_source.get(&format!("{proj_prefix}.weight")),
+                expert_source.get(&format!("{proj_prefix}.scales")),
             ) {
                 validate_expert_quantization_shapes(
                     &proj_prefix,
@@ -243,7 +293,7 @@ impl V41Moe {
                 )?;
             }
             projs.push(SwitchLinear::from_weights_with_mode(
-                weights,
+                expert_source,
                 &proj_prefix,
                 group_size,
                 bits,
@@ -261,6 +311,7 @@ impl V41Moe {
                 down_proj,
                 limit: args.swiglu_limit,
             },
+            stream: stream_layer,
             shared: SharedMlp::from_weights(weights, args, &format!("{prefix}.shared_experts"))?,
             dim: args.hidden_size as i32,
         })
@@ -276,27 +327,33 @@ impl V41Moe {
         let flat = mlxcel_core::reshape(x, &[-1, self.dim]);
         let (indices, weights) = self.router.forward(&flat, image_mask);
         let flat = linear_input_fp8(&flat);
-        let experts = &self.switch_mlp;
-        let inputs = mlxcel_core::expand_dims_multi(&flat, &[-3, -2]);
-        let gather = prepare_gather_indices(&inputs, &indices);
-        let gate =
-            experts
-                .gate_proj
-                .forward_indexed(&inputs, gather.lhs.as_deref(), &gather.rhs, false);
-        let up =
-            experts
-                .up_proj
-                .forward_indexed(&inputs, gather.lhs.as_deref(), &gather.rhs, false);
-        let activated = expert_activation(&gate, &up, experts.limit, Some(&weights));
-        let routed = experts
-            .down_proj
-            .forward_indexed(&activated, None, &gather.rhs, false);
-        let routed = mlxcel_core::squeeze_axis(&routed, -2);
-        let routed = mlxcel_core::sum_axis(
-            &mlxcel_core::astype(&routed, mlxcel_core::dtype::FLOAT32),
-            -2,
-            false,
-        );
+        let routed = if let Some(stream) = &self.stream {
+            stream.forward(&self.switch_mlp, &flat, &indices, &weights)
+        } else {
+            let experts = &self.switch_mlp;
+            let inputs = mlxcel_core::expand_dims_multi(&flat, &[-3, -2]);
+            let gather = prepare_gather_indices(&inputs, &indices);
+            let gate = experts.gate_proj.forward_indexed(
+                &inputs,
+                gather.lhs.as_deref(),
+                &gather.rhs,
+                false,
+            );
+            let up =
+                experts
+                    .up_proj
+                    .forward_indexed(&inputs, gather.lhs.as_deref(), &gather.rhs, false);
+            let activated = expert_activation(&gate, &up, experts.limit, Some(&weights));
+            let routed = experts
+                .down_proj
+                .forward_indexed(&activated, None, &gather.rhs, false);
+            let routed = mlxcel_core::squeeze_axis(&routed, -2);
+            mlxcel_core::sum_axis(
+                &mlxcel_core::astype(&routed, mlxcel_core::dtype::FLOAT32),
+                -2,
+                false,
+            )
+        };
         let shared = mlxcel_core::astype(&self.shared.forward(&flat), mlxcel_core::dtype::FLOAT32);
         let out = mlxcel_core::add(&routed, &shared);
         mlxcel_core::astype(&mlxcel_core::reshape(&out, &shape), dtype)
