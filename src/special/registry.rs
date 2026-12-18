@@ -203,26 +203,30 @@ pub fn expand_layer_loops(
             // Skip overlapping blocks deterministically (keep earlier declared range).
             continue;
         }
+        // Always reserve capacity for the remaining unlooped coda layers `end..physical_layers`
+        // so capping `repeats` never drops final layers before `lm_head`.
+        let tail_needed = physical_layers.saturating_sub(end);
+        let loop_cap = max_virtual.saturating_sub(tail_needed);
         for l in cursor..start {
+            if schedule.len() >= loop_cap {
+                break;
+            }
             schedule.push(l);
         }
-        for _ in 0..repeats {
-            for l in start..end {
-                if schedule.len() >= max_virtual {
-                    break;
-                }
-                schedule.push(l);
-            }
-            if schedule.len() >= max_virtual {
+        let block_len = end - start;
+        for rep in 0..repeats {
+            // Always run at least pass 0; only run repeat passes (`rep >= 1`) when the
+            // entire block fits inside `loop_cap` without truncating tail layers.
+            if rep > 0 && schedule.len().saturating_add(block_len) > loop_cap {
                 break;
+            }
+            for l in start..end {
+                schedule.push(l);
             }
         }
         cursor = end;
     }
     for l in cursor..physical_layers {
-        if schedule.len() >= max_virtual {
-            break;
-        }
         schedule.push(l);
     }
     if !has_single_pass_sharpen
@@ -1266,5 +1270,25 @@ mod tests {
             Some("high")
         );
         assert!(prof.decoding_policy.dual_temp.is_some());
+    }
+
+    #[test]
+    fn expand_layer_loops_over_cap_never_truncates_tail_coda_layers() {
+        let physical_layers = 140usize; // 140 * 4 = 560 -> clamped to 512 max_virtual
+        let specs = vec![LayerLoopSpec {
+            start: 10,
+            end: 100,
+            repeats: 8,
+            mhc_beta: None,
+            mhc_mode: None,
+            sharpen_eps: None,
+            sharpen_gain: None,
+        }];
+        let sched = expand_layer_loops(&specs, physical_layers).expect("loop schedule");
+        assert!(sched.len() <= 512, "schedule len {} <= 512", sched.len());
+        // Tail coda layers 100..140 must all be preserved in exact order at the end!
+        let tail = &sched[sched.len() - 40..];
+        let expected_tail: Vec<usize> = (100..140).collect();
+        assert_eq!(tail, expected_tail.as_slice());
     }
 }

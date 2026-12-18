@@ -2173,14 +2173,18 @@ impl Qwen35Model {
     }
 
     fn make_internal_caches(&self) -> Vec<Qwen3NextCache> {
-        self.visit_layers()
+        let schedule = crate::special::active_layer_schedule(self.layers.len());
+        let plan: &[usize] = schedule.as_deref().unwrap_or(&self.execution_plan);
+        plan.iter()
             .enumerate()
-            .map(|(layer_idx, l)| {
+            .map(|(visit_idx, &phys_idx)| {
+                let l = &self.layers[phys_idx];
                 if l.is_linear {
                     Qwen3NextCache::Linear(GatedDeltaCache::new())
                 } else {
+                    let mode_idx = if schedule.is_some() { phys_idx } else { visit_idx };
                     Qwen3NextCache::Attention(KVCache::new_with_mode(
-                        self.kv_cache_layer_modes.mode_for_layer(layer_idx),
+                        self.kv_cache_layer_modes.mode_for_layer(mode_idx),
                     ))
                 }
             })
@@ -2561,6 +2565,11 @@ impl Qwen35Model {
     }
 
     fn make_layer_states(&self) -> Vec<LayerState> {
+        if let Some(schedule) = crate::special::active_layer_schedule(self.layers.len())
+            && let Some(states) = self.make_layer_state_for_schedule(&schedule)
+        {
+            return states;
+        }
         self.visit_layers()
             .enumerate()
             .map(|(layer_idx, layer)| {
@@ -2634,7 +2643,15 @@ impl Qwen35Model {
     ) -> R {
         match state {
             Some(state) => f(state),
-            None => f(&mut self.fallback.borrow_mut()),
+            None => {
+                let expected = crate::special::active_layer_schedule(self.layers.len())
+                    .map_or(self.execution_plan.len(), |s| s.len());
+                let mut fb = self.fallback.borrow_mut();
+                if fb.len() != expected {
+                    *fb = self.make_layer_states();
+                }
+                f(&mut fb)
+            }
         }
     }
 

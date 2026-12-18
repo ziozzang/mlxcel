@@ -579,10 +579,17 @@ impl BatchScheduler {
             .map(|s| PrefillRow {
                 is_cold: s.vlm_embeddings.is_none()
                     && s.prefill_start_offset == 0
+                    && !crate::special::moderation::is_any_hook_active()
                     && s.decoding_policy
                         .as_ref()
                         .and_then(|d| d.moderation_session_id.as_ref())
-                        .is_none(),
+                        .is_none()
+                    && !s.special_profile.as_ref().is_some_and(|p| {
+                        p.has_monitors()
+                            || p.has_adaptive_loops()
+                            || p.needs_moe_prefill_capture()
+                            || p.spec.virtual_engram.is_some()
+                    }),
                 prompt_len: s.prompt_tokens.len(),
             })
             .collect();
@@ -713,11 +720,16 @@ impl BatchScheduler {
         let b = seqs.len();
         let max_len = seqs.iter().map(|s| s.prompt_tokens.len()).max().unwrap();
         let can_pad_prefill = self.engine.model().supports_padded_cohort_prefill();
-        if seqs.iter().any(|s| {
-            s.special_profile
-                .as_ref()
-                .is_some_and(|p| p.needs_moe_prefill_capture())
-        }) {
+        if crate::special::moderation::is_any_hook_active()
+            || seqs.iter().any(|s| {
+                s.special_profile.as_ref().is_some_and(|p| {
+                    p.has_monitors()
+                        || p.has_adaptive_loops()
+                        || p.needs_moe_prefill_capture()
+                        || p.spec.virtual_engram.is_some()
+                })
+            })
+        {
             for seq in seqs {
                 self.execute_full_prefill(seq);
             }

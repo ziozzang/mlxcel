@@ -589,12 +589,14 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
     ));
 
     // Special dynamic model-name profiles, model-agnostic decoding policies,
-    // adapter mingling, and hot-reload API.
-    inventory.push(reg(
-        "/v1/special/defaults",
-        Method::POST,
-        get(crate::special::routes::get_defaults).post(crate::special::routes::post_defaults),
-    ));
+    // adapter mingling, and hot-reload API (can be disabled on public endpoints
+    // via `MLXCEL_DISABLE_SPECIAL_API=1`; otherwise protected by `--api-key`).
+    if !crate::special::is_special_api_disabled() {
+        inventory.push(reg(
+            "/v1/special/defaults",
+            Method::POST,
+            get(crate::special::routes::get_defaults).post(crate::special::routes::post_defaults),
+        ));
     inventory.push(reg(
         "/v1/special/policies",
         Method::POST,
@@ -827,11 +829,12 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         Method::GET,
         get(crate::special::routes::get_moderation_session_stream),
     ));
-    inventory.push(reg(
-        "/v1/moderations/sessions/{session_id}/control",
-        Method::POST,
-        post(crate::special::routes::post_moderation_session_control),
-    ));
+        inventory.push(reg(
+            "/v1/moderations/sessions/{session_id}/control",
+            Method::POST,
+            post(crate::special::routes::post_moderation_session_control),
+        ));
+    }
 
     // Health check
     inventory.push(reg("/health", Method::GET, get(routes::health_check)));

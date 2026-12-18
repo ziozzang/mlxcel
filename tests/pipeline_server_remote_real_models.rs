@@ -181,6 +181,8 @@ fn assert_remote_coordinator_matches_dense_baseline(
         admission_notification: None,
         count_prompt_only: false,
         model_reasoning_effort: None,
+        special_profile: None,
+        decoding_policy: None,
     };
 
     let dense = dense_provider

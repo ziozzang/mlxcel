@@ -2623,9 +2623,10 @@ fn save_scanned_adapter(
     adapter_name: &str,
     sites: &[((usize, BranchSite), Vec<f32>, f32, f32, f32)],
 ) -> Result<PathBuf> {
+    let safe_name = super::sanitize_adapter_basename(adapter_name)?;
     let dir = super::finetune::adapters_output_dir();
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{adapter_name}.safetensors"));
+    let path = dir.join(format!("{safe_name}.safetensors"));
 
     let mut buffers: BTreeMap<String, (Vec<usize>, Vec<u8>)> = BTreeMap::new();
     let f32_bytes = |v: &[f32]| -> Vec<u8> {
