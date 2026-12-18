@@ -1182,13 +1182,16 @@ pub fn run_one_tick(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
         }
     }
 
+    // Clear any ambient thread-local profile across all scanner/inspect/probe/intervene tasks
+    // so concurrent foreground steering can never contaminate clean baseline passes.
+    let _clean_guard = UnsteeredScannerProfileGuard::enter_clean();
+
     match task {
         PendingScannerTask::Scan {
             job_id,
             req,
             notify,
         } => {
-            let _clean_guard = UnsteeredScannerProfileGuard::enter_clean();
             update_job_stage(&job_id, "running", "scanning");
             let res = execute_scan(model, tokenizer, &job_id, &req);
             match res {
