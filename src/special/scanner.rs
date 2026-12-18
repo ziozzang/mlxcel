@@ -707,6 +707,11 @@ fn take_collected_both_activations() -> (
 /// Fast-path branch interceptor invoked from `rank2_adapter::apply_active_rank2_visit`.
 /// Costs a single relaxed atomic load when no scanner tick is running.
 #[inline]
+pub fn is_active() -> bool {
+    SCAN_HOOK_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[inline]
 pub fn intercept_branch(
     visit_idx: usize,
     site: BranchSite,
@@ -1584,6 +1589,7 @@ fn forward_last_logits_f32(model: &LoadedModel, tokens: &[i32]) -> Result<Vec<f3
             input_embeddings: None,
             mask: None,
             last_pos: Some(last_pos),
+            row_last_pos: None,
             seq_ids: None,
         };
         let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;
@@ -1633,6 +1639,7 @@ fn eval_teacher_forced_answer_logp(
             input_embeddings: None,
             mask: None,
             last_pos: None,
+            row_last_pos: None,
             seq_ids: None,
         };
         let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;
@@ -1718,6 +1725,7 @@ fn greedy_generate_short(
             input_embeddings: None,
             mask: None,
             last_pos: Some(l.saturating_sub(1)),
+            row_last_pos: None,
             seq_ids: None,
         };
         let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;
@@ -1740,6 +1748,7 @@ fn greedy_generate_short(
                 input_embeddings: None,
                 mask: None,
                 last_pos: Some(0),
+                row_last_pos: None,
                 seq_ids: None,
             };
             let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;
@@ -2109,6 +2118,7 @@ pub(crate) fn collect_audio_activations_full(
         input_embeddings: Some(&embeddings.inputs_embeds),
         mask: embeddings.attention_mask_4d.as_ref().and_then(|v| v.as_ref()),
         last_pos: None,
+        row_last_pos: None,
         seq_ids: None,
     };
     let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;
@@ -2287,6 +2297,7 @@ pub(crate) fn collect_image_activations_full(
             .as_ref()
             .and_then(|v| v.as_ref()),
         last_pos: None,
+        row_last_pos: None,
         seq_ids: None,
     };
     let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;

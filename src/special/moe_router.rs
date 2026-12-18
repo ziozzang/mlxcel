@@ -905,6 +905,7 @@ fn run_single_prefill_for_moe(
                 input_embeddings: None,
                 mask: None,
                 last_pos: Some(last_pos),
+                row_last_pos: None,
                 seq_ids: None,
             };
             let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;

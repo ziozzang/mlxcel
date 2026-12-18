@@ -187,6 +187,7 @@ fn compute_prefill_surprisal(model: &LoadedModel, tokens: &[i32]) -> Result<(f32
             input_embeddings: None,
             mask: None,
             last_pos: None,
+            row_last_pos: None,
             seq_ids: None,
         };
         let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;
@@ -1564,6 +1565,7 @@ pub(crate) fn greedy_generate_with_first_probs(
             input_embeddings: None,
             mask: None,
             last_pos: Some(l.saturating_sub(1)),
+            row_last_pos: None,
             seq_ids: None,
         };
         let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;
@@ -1600,6 +1602,7 @@ pub(crate) fn greedy_generate_with_first_probs(
                 input_embeddings: None,
                 mask: None,
                 last_pos: Some(0),
+                row_last_pos: None,
                 seq_ids: None,
             };
             let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;

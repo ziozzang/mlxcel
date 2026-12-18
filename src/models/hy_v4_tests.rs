@@ -21,7 +21,7 @@ use mlxcel_core::layers::KVCache;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::{HyV4Config, HyV4Model, ParityArms};
+use super::{HyV4Backend, HyV4Config, HyV4Model, ParityArms};
 
 /// Dimensions the fixture varies. The quantized-latent tests need
 /// `kv_lora_rank` and `index_head_dim` to be whole affine groups of 64.
@@ -292,10 +292,13 @@ fn shared_layer_owns_no_indexer_and_no_indexer_key_cache() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tiny = Tiny::new(2);
     let model = tiny_model();
-    assert!(model.layers[0].self_attn.mla.indexer.is_some());
-    assert!(!model.layers[0].self_attn.shares_indexer);
-    assert!(model.layers[1].self_attn.mla.indexer.is_none());
-    assert!(model.layers[1].self_attn.shares_indexer);
+    let HyV4Backend::Preview(inner) = &model.backend else {
+        panic!("expected HyV4Backend::Preview");
+    };
+    assert!(inner.layers[0].self_attn.mla.indexer.is_some());
+    assert!(!inner.layers[0].self_attn.shares_indexer);
+    assert!(inner.layers[1].self_attn.mla.indexer.is_none());
+    assert!(inner.layers[1].self_attn.shares_indexer);
 
     let mut caches = model.make_caches();
     last_logits(&model, &mut caches, &[PROMPT, &[2]]);
@@ -315,23 +318,26 @@ fn shared_layer_owns_no_indexer_and_no_indexer_key_cache() {
 fn forward_carries_the_full_layers_selection_into_the_shared_layer() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
+    let HyV4Backend::Preview(inner) = &model.backend else {
+        panic!("expected HyV4Backend::Preview");
+    };
     let expected = values(&model.forward(&ids(PROMPT), &mut model.make_caches(), None));
 
     let by_hand = |carry: bool| {
         let mut caches = model.make_caches();
-        let h = model.embed_tokens.forward(&ids(PROMPT));
+        let h = inner.embed_tokens.forward(&ids(PROMPT));
         let h = mlxcel_core::expand_dims(&h, 2);
-        let shape = [1, PROMPT.len() as i32, model.hc_mult, HIDDEN];
+        let shape = [1, PROMPT.len() as i32, inner.hc_mult, HIDDEN];
         let h = mlxcel_core::broadcast_to(&h, &shape);
         let mut topk = None;
-        let h = model.layers[0].forward(&h, None, &mut caches[0], &mut topk);
+        let h = inner.layers[0].forward(&h, None, &mut caches[0], &mut topk);
         assert!(topk.is_some(), "six keys against index_topk 2 must select");
         if !carry {
             topk = None;
         }
-        let h = model.layers[1].forward(&h, None, &mut caches[1], &mut topk);
-        let h = model.norm.forward(&model.hc_head.forward(&h));
-        values(&model.lm_head.as_ref().expect("untied head").forward(&h))
+        let h = inner.layers[1].forward(&h, None, &mut caches[1], &mut topk);
+        let h = inner.norm.forward(&inner.hc_head.forward(&h));
+        values(&inner.lm_head.as_ref().expect("untied head").forward(&h))
     };
     let carried = max_abs_diff(&by_hand(true), &expected);
     assert!(carried < 1e-6, "carried selection differs by {carried}");
