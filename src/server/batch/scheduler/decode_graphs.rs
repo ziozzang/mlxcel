@@ -73,13 +73,15 @@ impl BatchScheduler {
             return Err("a speculative dispatch drives the tick");
         }
         if seq_ids.iter().any(|&id| {
-            self.active_batch
-                .get(id)
-                .and_then(|s| s.decoding_policy.as_deref())
-                .and_then(|d| d.moderation_session_id.as_deref())
-                .is_some()
+            self.active_batch.get(id).is_some_and(|s| {
+                s.special_profile.is_some()
+                    || s.decoding_policy
+                        .as_deref()
+                        .and_then(|d| d.moderation_session_id.as_deref())
+                        .is_some()
+            })
         }) {
-            return Err("a real-time moderation session is attached to this tick");
+            return Err("a special white-box profile or moderation session is attached to this tick");
         }
         let Some(params) = self.batched_decode_fused_params(seq_ids) else {
             return Err("the rows do not share one fused draw");
