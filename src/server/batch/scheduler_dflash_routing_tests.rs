@@ -116,6 +116,8 @@ fn enqueue_with(
         admission_notification: None,
         count_prompt_only: false,
         model_reasoning_effort: None,
+        special_profile: None,
+        decoding_policy: None,
     };
     let (tx, rx) = mpsc::channel();
     sched.enqueue_request(

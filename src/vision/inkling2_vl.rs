@@ -77,6 +77,9 @@ impl Inkling2VlModel {
             .as_ref()
             .ok_or_else(|| "This Inkling 2 checkpoint has no vision tower".to_string())?;
         let features = tower.forward(&images.pixel_values, &images.grids)?;
+        if let Some(f_ref) = features.as_ref() {
+            crate::special::vision_tap::record_vision_projector_out("inkling2", f_ref);
+        }
         let feature_count = mlxcel_core::array_shape(&features)[0];
         let token = mlxcel_core::from_slice_i32(&[self.image_token_id], &[1]);
         let matches = mlxcel_core::astype(

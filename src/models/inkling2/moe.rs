@@ -181,11 +181,34 @@ impl Inkling2Moe {
 
     /// `(indices [N, k] uint32-compatible, weights [N, k] f32)`.
     fn route(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        let scores = mlxcel_core::sigmoid(&mlxcel_core::row_invariant::dense(
+        let moe_hook = crate::special::moe_router::is_moe_hook_active();
+        let raw_logits = mlxcel_core::row_invariant::dense(
             &mlxcel_core::astype(x, dtype::FLOAT32),
             &self.gate_weight,
-        ));
-        let biased = mlxcel_core::negative(&mlxcel_core::add(&scores, &self.bias));
+        );
+        let n_experts = *mlxcel_core::array_shape(&raw_logits).last().unwrap_or(&0) as usize;
+        let raw_logits = if moe_hook {
+            crate::special::moe_router::apply_pre_router_overrides(raw_logits, n_experts)
+        } else {
+            raw_logits
+        };
+        let scores = mlxcel_core::sigmoid(&raw_logits);
+        if moe_hook {
+            crate::special::moe_router::observe_router_probabilities(
+                &scores,
+                self.top_k as usize,
+                false,
+                None,
+            );
+        }
+        let mut sel_scores = mlxcel_core::add(&scores, &self.bias);
+        if moe_hook
+            && let Some(sel_bias) =
+                crate::special::moe_router::inkling_selection_bias_override(n_experts)
+        {
+            sel_scores = mlxcel_core::add(&sel_scores, &sel_bias);
+        }
+        let biased = mlxcel_core::negative(&sel_scores);
         let order = mlxcel_core::argpartition(&biased, self.top_k - 1, -1);
         let rows = mlxcel_core::array_shape(&order)[0];
         let indices = mlxcel_core::slice(&order, &[0, 0], &[rows, self.top_k]);
@@ -194,8 +217,13 @@ impl Inkling2Moe {
             &mlxcel_core::sum_axis(&picked, -1, true),
             &mlxcel_core::from_slice_f32(&[1e-20], &[1]),
         );
-        let weights =
+        let mut weights =
             mlxcel_core::multiply_scalar(&mlxcel_core::divide(&picked, &total), self.route_scale);
+        if moe_hook {
+            weights = crate::special::moe_router::apply_post_topk_overrides(
+                &indices, weights, n_experts,
+            );
+        }
         (indices, weights)
     }
 

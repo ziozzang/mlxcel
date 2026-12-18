@@ -198,6 +198,8 @@ fn make_sequence(
         merged_eos: vec![EOS],
         thinking: crate::server::thinking_budget::ThinkingState::disabled(),
         structured: None,
+        special_profile: None,
+        decoding_policy: None,
     };
     (seq, rx)
 }

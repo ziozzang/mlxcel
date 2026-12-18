@@ -15,6 +15,7 @@
 //! DeepSeek-V4.1 decoder block, per-layer cache, and the window/mix helpers.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use mlxcel_core::layers::RMSNorm;
 use mlxcel_core::weights::WeightMap;
@@ -320,6 +321,7 @@ impl V41Block {
         layer_idx: usize,
         layout: Option<&super::engram::EngramLayout>,
         offload_dir: Option<&Path>,
+        expert_stream: Option<&Arc<super::stream::V41ExpertStream>>,
     ) -> Result<Self, String> {
         let prefix = format!("model.layers.{layer_idx}");
         let engram =
@@ -336,7 +338,13 @@ impl V41Block {
                 &format!("{prefix}.self_attn"),
                 layer_idx,
             )?,
-            mlp: V41Moe::from_weights(weights, args, &format!("{prefix}.mlp"))?,
+            mlp: V41Moe::from_weights_with_stream(
+                weights,
+                args,
+                &format!("{prefix}.mlp"),
+                layer_idx,
+                expert_stream,
+            )?,
             input_layernorm: RMSNorm::new(
                 get_weight_copy(weights, &format!("{prefix}.input_layernorm.weight"))?,
                 args.rms_norm_eps,
@@ -384,12 +392,20 @@ impl V41Block {
         let x = hc_collapse(streams, pre_mix);
         let x = self.input_layernorm.forward(&x);
         let x = self.attn.forward(&x, start_pos, cache, shared);
+        let x = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            x,
+        );
         let streams = hc_expand(&x, streams, &attn_post, &attn_comb);
 
         let (ffn_pre, ffn_post, ffn_comb) = self.ffn_hc.coefficients(&streams);
         let x = hc_collapse(&streams, &attn_pre);
         let x = self.post_attention_layernorm.forward(&x);
         let x = self.mlp.forward(&x, image_mask);
+        let x = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            x,
+        );
         let streams = hc_expand(&x, &streams, &ffn_post, &ffn_comb);
         (streams, ffn_pre)
     }

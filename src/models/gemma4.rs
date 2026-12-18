@@ -524,7 +524,7 @@ impl TextConfig {
 
 pub type RootQuantization = QuantizationArgs;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ModelArgs {
     pub model_type: String,
     pub text_config: serde_json::Value,
@@ -534,6 +534,48 @@ pub struct ModelArgs {
     pub quantization: Option<RootQuantization>,
     #[serde(default)]
     pub quantization_config: Option<serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for ModelArgs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let root = serde_json::Value::deserialize(deserializer)?;
+        let Some(obj) = root.as_object() else {
+            return Err(serde::de::Error::custom("expected JSON object for Gemma4 ModelArgs"));
+        };
+        let model_type = obj
+            .get("model_type")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("model_type"))?
+            .to_string();
+        // Support both nested VLM configs (`{"text_config": {...}}`) and flat HuggingFace
+        // `Gemma4ForCausalLM` / `gemma4_text` configs (`google/cellgemma-e4b`, etc.)!
+        let text_config = match obj.get("text_config") {
+            Some(tc) if !tc.is_null() => tc.clone(),
+            _ => root.clone(),
+        };
+        let eos_token_id = obj.get("eos_token_id").cloned();
+        let quantization = match obj.get("quantization") {
+            Some(v) if !v.is_null() => Some(
+                serde_json::from_value::<RootQuantization>(v.clone())
+                    .map_err(serde::de::Error::custom)?,
+            ),
+            _ => None,
+        };
+        let quantization_config = obj
+            .get("quantization_config")
+            .filter(|v| !v.is_null())
+            .cloned();
+        Ok(Self {
+            model_type,
+            text_config,
+            eos_token_id,
+            quantization,
+            quantization_config,
+        })
+    }
 }
 
 impl ModelArgs {
@@ -1312,6 +1354,19 @@ impl Router {
     pub fn forward(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let x = mlxcel_core::fast_rms_norm(x, &self.scale_with_root, self.rms_eps);
         let expert_scores = self.proj.forward(&x);
+        let moe_hook = crate::special::moe_router::is_moe_hook_active();
+        let n_experts = *mlxcel_core::array_shape(&expert_scores).last().unwrap_or(&0) as usize;
+        let expert_scores = if moe_hook {
+            let modified =
+                crate::special::moe_router::apply_pre_router_overrides(expert_scores, n_experts);
+            crate::special::moe_router::observe_router_raw_logits(
+                &modified,
+                self.top_k_experts as usize,
+            );
+            modified
+        } else {
+            expert_scores
+        };
 
         // Pick top-k before softmax so softmax runs over k=8 values,
         // not the full num_experts=128. Use the same negative-kth
@@ -1322,7 +1377,14 @@ impl Router {
         let top_k_weights = mlxcel_core::take_along_axis(&expert_scores, &top_k_indices, -1);
         let top_k_weights = mlxcel_core::softmax(&top_k_weights, -1);
         let expert_scale = mlxcel_core::take(&self.per_expert_scale, &top_k_indices, 0);
-        let top_k_weights = mlxcel_core::multiply(&top_k_weights, &expert_scale);
+        let mut top_k_weights = mlxcel_core::multiply(&top_k_weights, &expert_scale);
+        if moe_hook {
+            top_k_weights = crate::special::moe_router::apply_post_topk_overrides(
+                &top_k_indices,
+                top_k_weights,
+                n_experts,
+            );
+        }
 
         (top_k_indices, top_k_weights)
     }
@@ -3452,11 +3514,23 @@ impl SubopTimer {
         }
         mlxcel_core::eval(tensor);
         let dt = self.last.elapsed();
+        let f32_v = mlxcel_core::utils::array_to_vec_f32(&mlxcel_core::astype(
+            tensor,
+            mlxcel_core::dtype::FLOAT32,
+        ));
+        let non_fin = f32_v.iter().filter(|v| !v.is_finite()).count();
+        let max_abs = f32_v
+            .iter()
+            .filter(|v| v.is_finite())
+            .fold(0.0f32, |acc, &v| acc.max(v.abs()));
         eprintln!(
-            "[SUBOP] layer={:02} name={} ms={:.4}",
+            "[SUBOP] layer={:02} name={} ms={:.4} non_finite={}/{} max_abs={:.4e}",
             self.layer_idx,
             name,
-            dt.as_secs_f64() * 1000.0
+            dt.as_secs_f64() * 1000.0,
+            non_fin,
+            f32_v.len(),
+            max_abs
         );
         self.last = std::time::Instant::now();
     }
@@ -3602,7 +3676,10 @@ impl DecoderLayer {
         // norm, add and layer scalar as another (`gemma_norm.cpp`). The
         // per-op timer and probe split is kept on the unfused path, which also
         // serves every other backend and the MoE layers.
-        let fused_ok = self.router.is_none() && !timer.enabled && !capture_probe;
+        let fused_ok = self.router.is_none()
+            && !timer.enabled
+            && !capture_probe
+            && !crate::special::rank2_adapter::is_any_hook_active();
         let fused_pre = if fused_ok {
             mlxcel_core::layers::gemma_norm_add_norm(
                 h_attn,
@@ -3618,6 +3695,15 @@ impl DecoderLayer {
             (after_attn, out)
         } else {
             let h_attn = self.post_attention_layernorm.forward(h_attn);
+            let h_attn = if layer_idx != usize::MAX {
+                crate::special::rank2_adapter::apply_active_rank2_site(
+                    layer_idx,
+                    crate::special::rank2_adapter::BranchSite::Attn,
+                    h_attn,
+                )
+            } else {
+                h_attn
+            };
             timer.tick("post_attention_layernorm", &h_attn);
             let after_attn = mlxcel_core::add(x, &h_attn);
             timer.tick("attn_residual_add", &after_attn);
@@ -3663,6 +3749,15 @@ impl DecoderLayer {
         }
 
         let ffn_out = self.post_feedforward_layernorm.forward(&ffn_out);
+        let ffn_out = if layer_idx != usize::MAX {
+            crate::special::rank2_adapter::apply_active_rank2_site(
+                layer_idx,
+                crate::special::rank2_adapter::BranchSite::Mlp,
+                ffn_out,
+            )
+        } else {
+            ffn_out
+        };
         timer.tick("post_ffn_ln", &ffn_out);
         let after_ffn = mlxcel_core::add(&after_attn, &ffn_out);
         timer.tick("ffn_residual_add", &after_ffn);
@@ -4674,7 +4769,7 @@ impl Gemma4TextModel {
         // which is why a family whose plain masks are unavailable can still
         // decline the trim.
         let trim_row: Option<i32> = keep_row
-            .filter(|_| !kv_shared_tail_trim_disabled())
+            .filter(|_| !kv_shared_tail_trim_disabled() && !crate::special::layer_embed::is_active())
             .filter(|&p| {
                 self.config.num_kv_shared_layers > 0
                     && self.config.first_kv_shared_layer_idx() > 0
@@ -4735,9 +4830,27 @@ impl Gemma4TextModel {
         // computed it in its fused post-feed-forward kernel.
         let mut normed_h: Option<UniquePtr<MlxArray>> = None;
 
-        for (i, layer) in self.layers.iter().enumerate() {
+        let active_schedule =
+            crate::special::active_layer_schedule(n_layers).filter(|s| caches.len() == s.len());
+        let is_looped = active_schedule.is_some();
+        let visits: Vec<usize> = match active_schedule {
+            Some(s) => s,
+            None => (0..n_layers).collect(),
+        };
+        let total_visits = visits.len();
+        let mut mhc_state = if is_looped {
+            crate::special::pseudo_mhc::PseudoMhcState::from_active(n_layers)
+        } else {
+            None
+        };
+        crate::special::layer_embed::record_embed_input(&h);
+
+        for (visit_idx, &i) in visits.iter().enumerate() {
+            let _layer_guard =
+                crate::special::rank2_adapter::enter_layer_visit(visit_idx, i, n_layers);
+            let layer = &self.layers[i];
             let mut shared_placeholder = SharedKvCachePlaceholder::default();
-            let cache: &mut dyn CacheInterface = match caches[i].as_interface_opt() {
+            let cache: &mut dyn CacheInterface = match caches[visit_idx].as_interface_opt() {
                 Some(cache) => cache,
                 None => &mut shared_placeholder,
             };
@@ -4868,6 +4981,13 @@ impl Gemma4TextModel {
             };
             h = next_h;
             normed_h = next_normed;
+            if let Some(ref mut mhc) = mhc_state {
+                h = mhc.after_visit(visit_idx, h);
+                normed_h = None;
+            }
+            if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                break;
+            }
             if let Some(start) = layer_build_start {
                 eprintln!(
                     "[LAYER_BUILD {:02}] type={} seq_len={} ms={:.3}",
@@ -4907,7 +5027,7 @@ impl Gemma4TextModel {
                 sink.push(mlxcel_core::copy(&h));
             }
 
-            pipeline_hint(&h, i, n_layers);
+            pipeline_hint(&h, visit_idx, total_visits);
         }
 
         // Final hidden capture (`return_hidden=True` without
@@ -4943,6 +5063,7 @@ impl Gemma4TextModel {
             h
         } else {
             let normalized = self.norm.forward(&h);
+            crate::special::layer_embed::record_final_norm(&normalized);
             if sinks.as_ref().is_some_and(|s| s.capture_probe) {
                 probe_trace::capture(n_layers, "final", "final norm", &normalized);
             }
@@ -5643,14 +5764,8 @@ impl Gemma4Model {
         validate_quantization_scheme(&config_value)?;
 
         let is_quantized = super::sanitize::config_has_quantization_metadata(&config_value);
-        let (mut weights, weight_backing) = if is_quantized {
-            super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?
-        } else {
-            (
-                crate::models::load_text_weights(model_dir, None)?,
-                super::sanitize::Gemma4WeightBacking::default(),
-            )
-        };
+        let (mut weights, weight_backing) =
+            super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?;
         if is_quantized {
             super::sanitize::sanitize_gemma4_nvfp4_weights(&mut weights, Some(&config_value))?;
         }
@@ -5699,6 +5814,9 @@ impl Gemma4Model {
         let hidden =
             self.text_model
                 .forward(input_ids, input_embeddings, caches, mask, per_layer_inputs);
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         let mut logits = self.text_model.embed_tokens.as_linear(&hidden);
         if let Some(cap) = self.config.final_logit_softcapping {
             logits = mlxcel_core::compiled_softcap(&logits, cap);
@@ -5782,6 +5900,9 @@ impl Gemma4Model {
     }
 
     fn logits_at(&self, hidden: &MlxArray, last_pos: usize) -> UniquePtr<MlxArray> {
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         let last = mlxcel_core::generate::logits_at_position(hidden, last_pos);
         let mut logits = self.text_model.embed_tokens.as_linear(&last);
         if let Some(cap) = self.config.final_logit_softcapping {
@@ -5852,6 +5973,9 @@ impl Gemma4Model {
             None,
             None,
         );
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         let mut logits = self.text_model.embed_tokens.as_linear(&hidden);
         if let Some(cap) = self.config.final_logit_softcapping {
             logits = mlxcel_core::compiled_softcap(&logits, cap);
@@ -5980,14 +6104,8 @@ impl Gemma4StageModel {
         validate_quantization_scheme(&config_value)?;
 
         let is_quantized = super::sanitize::config_has_quantization_metadata(&config_value);
-        let (mut weights, weight_backing) = if is_quantized {
-            super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?
-        } else {
-            (
-                crate::models::load_text_weights(model_dir, None)?,
-                super::sanitize::Gemma4WeightBacking::default(),
-            )
-        };
+        let (mut weights, weight_backing) =
+            super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?;
         if is_quantized {
             super::sanitize::sanitize_gemma4_nvfp4_weights(&mut weights, Some(&config_value))?;
         }
@@ -6699,9 +6817,11 @@ impl Gemma4Wrapper {
             ));
         }
         let n_layers = self.model.text_model.layers.len();
-        if let Some(row) = rows.iter().position(|row| row.len() != n_layers) {
+        let active_schedule = crate::special::active_layer_schedule(n_layers);
+        let expected_visits = active_schedule.as_ref().map_or(n_layers, |s| s.len());
+        if let Some(row) = rows.iter().position(|row| row.len() != expected_visits) {
             return Err(format!(
-                "Gemma 4 forward: row {row} holds {} layers of state, the model has {n_layers}",
+                "Gemma 4 forward: row {row} holds {} layers of state, expected {expected_visits}",
                 rows[row].len()
             ));
         }
@@ -6710,6 +6830,7 @@ impl Gemma4Wrapper {
         // slots and page tables are then staged arrays, where the single-row
         // forward hands them over as host values.
         let graph_step_row = mlxcel_core::step_graph::structure_active()
+            && active_schedule.is_none()
             && shape[1] == 1
             && request.mask.is_none()
             && request.input_embeddings.is_none()
@@ -6727,7 +6848,7 @@ impl Gemma4Wrapper {
                 bidirectional_block_ids,
             ));
         }
-        if shape[1] != 1 || request.mask.is_some() {
+        if shape[1] != 1 || request.mask.is_some() || active_schedule.is_some() {
             if request.input_embeddings.is_some()
                 || per_layer_inputs.is_some()
                 || bidirectional_block_ids.is_some()
@@ -7967,6 +8088,27 @@ impl LanguageModel for Gemma4Wrapper {
             &self.model,
             &self.kv_cache_layer_modes,
         ))
+    }
+
+    fn make_layer_state_for_schedule(&self, layer_indices: &[usize]) -> Option<Vec<LayerState>> {
+        let config = &self.model.text_model.config;
+        let n_layers = self.model.text_model.layers.len();
+        let mut out = Vec::with_capacity(layer_indices.len());
+        for &phys_idx in layer_indices {
+            if phys_idx >= n_layers {
+                return None;
+            }
+            let kind = Self::layer_kind(config, phys_idx);
+            let mode = match &kind {
+                LayerStateKind::Sliding { window } => {
+                    self.kv_cache_layer_modes
+                        .rotating_mode_for_layer(phys_idx, *window)
+                }
+                _ => self.kv_cache_layer_modes.mode_for_layer(phys_idx),
+            };
+            out.push(LayerState::new(&kind, mode));
+        }
+        Some(out)
     }
 
     fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {

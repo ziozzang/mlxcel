@@ -97,7 +97,11 @@ impl MuseGlimmerVlmModel {
         let tower_features = tower_features
             .as_ref()
             .ok_or_else(|| "Muse Glimmer vision tower produced a null output".to_string())?;
-        self.vision_fusion.forward(tower_features, image_grid_thw)
+        let fused = self.vision_fusion.forward(tower_features, image_grid_thw)?;
+        if let Some(f_ref) = fused.as_ref() {
+            crate::special::vision_tap::record_vision_projector_out("muse_glimmer", f_ref);
+        }
+        Ok(fused)
     }
 
     pub fn image_token_id(&self) -> i32 {
@@ -216,6 +220,13 @@ impl LanguageModel for MuseGlimmerVlmModel {
 
     fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
         LanguageModel::make_layer_state(&self.text)
+    }
+
+    fn make_layer_state_for_schedule(
+        &self,
+        layer_indices: &[usize],
+    ) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        LanguageModel::make_layer_state_for_schedule(&self.text, layer_indices)
     }
 
     fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {

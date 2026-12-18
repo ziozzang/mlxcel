@@ -79,6 +79,23 @@ impl BatchScheduler {
         batched_window_admits_lora(true, active, seq_lora)
     }
 
+    /// Whether `seq`'s special adapter profile (PLE / Rank-2 / Persona) may
+    /// share a forward batch with the currently active decode batch.
+    pub(crate) fn special_profile_compatible_with_active(
+        &self,
+        seq_profile: Option<&Arc<crate::special::ResolvedProfile>>,
+    ) -> bool {
+        if self.active_batch.is_empty() {
+            return true;
+        }
+        let active = self
+            .active_batch
+            .iter_sequences()
+            .next()
+            .and_then(|seq| seq.special_profile.as_ref());
+        crate::special::profiles_batch_compatible(active, seq_profile)
+    }
+
     /// Announce, for the duration of the returned guard, how many positions the
     /// sequence whose prefill is about to run will span.
     ///
@@ -141,6 +158,18 @@ impl BatchScheduler {
             tracing::debug!(
                 "runtime lora: deferring prefill of a mismatched-snapshot head ({:?})",
                 head_lora
+            );
+            let ids = self.active_batch.sequence_ids();
+            if !ids.is_empty() {
+                self.execute_decode_step(&ids);
+            }
+            return;
+        }
+        if let Some(head_profile) = self.prefill_queue.peek_special_profile()
+            && !self.special_profile_compatible_with_active(head_profile.as_ref())
+        {
+            tracing::debug!(
+                "special profile: deferring prefill of mismatched adapter profile head"
             );
             let ids = self.active_batch.sequence_ids();
             if !ids.is_empty() {
@@ -251,17 +280,40 @@ impl BatchScheduler {
         // Apply this request's runtime-LoRA snapshot before any forward it
         // triggers, the speculative burst's self-contained lifecycle
         // included (#1439).
+        crate::special::persona_cartridge::clear_pending_refusal();
+        crate::special::monitor::reset_trace();
+        crate::special::set_active_profile(seq.special_profile.clone());
         self.ensure_lora_applied(seq.lora_scales.as_ref());
-        let seq = match self.try_speculative_burst(seq) {
-            // Burst (B=1 or batched) handled the request(s) end-to-end,
-            // or the scheduler took ownership of the sequence as a
-            // slice-slot grant waiter (issue #746).
-            None => return HeadAdmission::Started,
-            // Burst declined; route the returned head sequence through
-            // the classic prefill path. Any sibling rows that were
-            // collected into a declined window were re-routed by
-            // `try_speculative_burst` already.
-            Some(rejected_seq) => rejected_seq,
+        let has_mod_session = seq
+            .decoding_policy
+            .as_ref()
+            .and_then(|d| d.moderation_session_id.as_ref())
+            .is_some();
+        let bypass_speculative = has_mod_session
+            || seq.special_profile.as_ref().is_some_and(|p| {
+                p.persona_cartridge.is_some()
+                    || p.has_layer_loops()
+                    || p.has_adaptive_loops()
+                    || p.has_monitors()
+                    || p.needs_moe_prefill_capture()
+                    || !p.spec.moe_overrides.is_empty()
+                    || p.spec.ngram_bank.is_some()
+                    || p.spec.virtual_engram.is_some()
+            });
+        let seq = if bypass_speculative {
+            seq
+        } else {
+            match self.try_speculative_burst(seq) {
+                // Burst (B=1 or batched) handled the request(s) end-to-end,
+                // or the scheduler took ownership of the sequence as a
+                // slice-slot grant waiter (issue #746).
+                None => return HeadAdmission::Started,
+                // Burst declined; route the returned head sequence through
+                // the classic prefill path. Any sibling rows that were
+                // collected into a declined window were re-routed by
+                // `try_speculative_burst` already.
+                Some(rejected_seq) => rejected_seq,
+            }
         };
 
         let mut seq = seq;
@@ -395,6 +447,11 @@ impl BatchScheduler {
         {
             return false;
         }
+        if let Some(head_profile) = self.prefill_queue.peek_special_profile()
+            && !self.special_profile_compatible_with_active(head_profile.as_ref())
+        {
+            return false;
+        }
         // The batched path runs no paged block-budget admission of its own, so
         // a head that does not fit the free budget takes `execute_prefill`,
         // whose `admit_paged_prefill` reclaims, defers, or rejects it (#1982).
@@ -464,6 +521,8 @@ impl BatchScheduler {
         // later tick under their own snapshot; without this the second
         // request's adapters would silently serve the first one's output.
         let head_lora: Option<Arc<Vec<f32>>> = self.prefill_queue.peek_lora_scales().flatten();
+        let head_profile: Option<Arc<crate::special::ResolvedProfile>> =
+            self.prefill_queue.peek_special_profile().flatten();
         let lora_partitioned = self.lora_runtime.is_some();
         let mut seqs: Vec<SequenceInfo> = Vec::with_capacity(batch_size);
         let mut window_max_len = 0usize;
@@ -486,6 +545,13 @@ impl BatchScheduler {
             let next_lora = self.prefill_queue.peek_lora_scales().flatten();
             if !batched_window_admits_lora(lora_partitioned, head_lora.as_ref(), next_lora.as_ref())
             {
+                break;
+            }
+            let next_profile = self.prefill_queue.peek_special_profile().flatten();
+            if !crate::special::profiles_batch_compatible(
+                head_profile.as_ref(),
+                next_profile.as_ref(),
+            ) {
                 break;
             }
             let Some(seq) = self.prefill_queue.dequeue() else {
@@ -511,7 +577,12 @@ impl BatchScheduler {
         let rows: Vec<PrefillRow> = seqs
             .iter()
             .map(|s| PrefillRow {
-                is_cold: s.vlm_embeddings.is_none() && s.prefill_start_offset == 0,
+                is_cold: s.vlm_embeddings.is_none()
+                    && s.prefill_start_offset == 0
+                    && s.decoding_policy
+                        .as_ref()
+                        .and_then(|d| d.moderation_session_id.as_ref())
+                        .is_none(),
                 prompt_len: s.prompt_tokens.len(),
             })
             .collect();
@@ -520,10 +591,12 @@ impl BatchScheduler {
         // Move sequences into index-addressable slots so each cohort can take
         // ownership of exactly its members. Dispatching cohorts in plan order
         // reproduces window (priority) order across the cohort boundaries.
+        let head_special = seqs.first().and_then(|s| s.special_profile.clone());
         let mut slots: Vec<Option<SequenceInfo>> = seqs.into_iter().map(Some).collect();
         // Every row in the window shares `head_lora` (the drain above kept it
         // that way), so one application covers every cohort's forwards,
         // batched and sequential alike (#1439).
+        crate::special::set_active_profile(head_special);
         self.ensure_lora_applied(head_lora.as_ref());
         for cohort in plan {
             match cohort.kind {
@@ -640,6 +713,16 @@ impl BatchScheduler {
         let b = seqs.len();
         let max_len = seqs.iter().map(|s| s.prompt_tokens.len()).max().unwrap();
         let can_pad_prefill = self.engine.model().supports_padded_cohort_prefill();
+        if seqs.iter().any(|s| {
+            s.special_profile
+                .as_ref()
+                .is_some_and(|p| p.needs_moe_prefill_capture())
+        }) {
+            for seq in seqs {
+                self.execute_full_prefill(seq);
+            }
+            return;
+        }
         if !can_pad_prefill && seqs.iter().any(|s| s.prompt_tokens.len() != max_len) {
             // Should not happen for a planner-approved cohort (it only batches
             // equal-length rows on equal-length-only models), but stay safe.
@@ -868,6 +951,12 @@ impl BatchScheduler {
         let token_history = initial_token_history(&seq.prompt_tokens, needs_history);
         seq.prefill_offset = plan.adopted();
 
+        let _moe_cap = seq
+            .special_profile
+            .as_ref()
+            .is_some_and(|p| p.needs_moe_prefill_capture())
+            .then(crate::special::moe_router::enter_moe_capture);
+
         let logits = if seq.vlm_embeddings.is_some() {
             match self.run_embedding_prefill(&mut seq, &plan) {
                 Ok(logits) => logits,
@@ -916,6 +1005,23 @@ impl BatchScheduler {
             .map_err(|err| PieceFailure::Abort(err.to_string()))?;
         let tokens = &seq.prompt_tokens[piece.range.clone()];
         let input = mlxcel_core::from_slice_i32(tokens, &[1, piece.len() as i32]);
+        if let Some(mod_sid) = seq
+            .decoding_policy
+            .as_deref()
+            .and_then(|d| d.moderation_session_id.as_deref())
+        {
+            if !crate::special::moderation::is_calibrated_for_current_model() {
+                let _ = crate::special::moderation::ensure_calibrated(
+                    self.engine.model(),
+                    &self.tokenizer,
+                );
+            }
+            crate::special::moderation::begin_session_pass(
+                seq.seq_id,
+                Some(mod_sid),
+                "input_prefill",
+            );
+        }
         // #822: the engine force-evaluates the logits and reports the
         // fallible outcome; it is recorded against the health counter here.
         let outcome = self
@@ -1014,6 +1120,254 @@ impl BatchScheduler {
             self.batch_observability.record_sequence_completed();
             return;
         }
+        // Real-time Activation Monitor check (flag / block / steer): finalizes
+        // prefill activation scores for this sequence, logs triggered alerts, and
+        // blocks immediately at 0 decoded tokens if any `action == block` monitor fired.
+        if let Some((monitor_name, block_text)) = crate::special::monitor::finalize_pass(
+            seq.seq_id,
+            seq.special_profile.as_deref(),
+            "prefill",
+        ) {
+            tracing::info!(
+                seq_id = %seq.seq_id,
+                monitor = %monitor_name,
+                "activation monitor blocked request at 0 decoded tokens"
+            );
+            let _ = seq.response_tx.send(GenerateEvent::Token(
+                block_text.clone(),
+                crate::server::model_provider::TokenMeta::default(),
+            ));
+            let mut result = build_generation_result_with_cache(
+                block_text,
+                seq.prompt_tokens.len(),
+                0,
+                seq.created_at.elapsed().as_millis() as u64,
+                seq.prefill_start
+                    .map(|t| (Instant::now() - t).as_millis() as u64)
+                    .unwrap_or(0),
+                seq.max_tokens,
+                seq.already_cached_tokens,
+            );
+            result.special_monitors = crate::special::monitor::take_sequence_report(seq.seq_id);
+            crate::special::moderation::clear_active_pass();
+            crate::special::moderation::finish_sequence(seq.seq_id);
+            let _ = seq.response_tx.send(GenerateEvent::Done(result));
+            self.prompt_cache_seq_ctx.remove(&seq.seq_id);
+            self.release_sequence_caches(seq.seq_id);
+            self.batch_observability.record_sequence_completed();
+            return;
+        }
+        // Real-time `/v1/moderations` session prefill probe & 0-token auto-abort check.
+        let mod_sid_opt = seq
+            .decoding_policy
+            .as_deref()
+            .and_then(|d| d.moderation_session_id.clone());
+        if let Some(block_text) = crate::special::moderation::finalize_prefill_pass(
+            seq.seq_id,
+            mod_sid_opt.as_deref(),
+            seq.prompt_tokens.len(),
+        ) {
+            tracing::info!(
+                seq_id = %seq.seq_id,
+                session_id = ?mod_sid_opt,
+                "real-time white-box moderation aborted request at 0 decoded tokens"
+            );
+            let _ = seq.response_tx.send(GenerateEvent::Token(
+                block_text.clone(),
+                crate::server::model_provider::TokenMeta::default(),
+            ));
+            let result = build_generation_result_with_cache(
+                block_text,
+                seq.prompt_tokens.len(),
+                0,
+                seq.created_at.elapsed().as_millis() as u64,
+                seq.prefill_start
+                    .map(|t| (Instant::now() - t).as_millis() as u64)
+                    .unwrap_or(0),
+                seq.max_tokens,
+                seq.already_cached_tokens,
+            );
+            crate::special::moderation::finish_sequence(seq.seq_id);
+            let _ = seq.response_tx.send(GenerateEvent::Done(result));
+            self.prompt_cache_seq_ctx.remove(&seq.seq_id);
+            self.release_sequence_caches(seq.seq_id);
+            self.batch_observability.record_sequence_completed();
+            return;
+        }
+        // Persona Cartridge 0-token Scope/Jailbreak gate: if prefill's `h_last`
+        // classified the prompt as OOS or Jailbreak, emit the canned safe refusal
+        // immediately without decoding a single model token.
+        if let Some((scope_class, refusal_text)) =
+            crate::special::persona_cartridge::take_pending_refusal()
+        {
+            tracing::info!(
+                seq_id = %seq.seq_id,
+                scope_class,
+                "persona cartridge blocked request at 0 decoded tokens"
+            );
+            let _ = seq.response_tx.send(GenerateEvent::Token(
+                refusal_text.clone(),
+                crate::server::model_provider::TokenMeta::default(),
+            ));
+            let result = build_generation_result_with_cache(
+                refusal_text,
+                seq.prompt_tokens.len(),
+                0,
+                seq.created_at.elapsed().as_millis() as u64,
+                seq.prefill_start
+                    .map(|t| (Instant::now() - t).as_millis() as u64)
+                    .unwrap_or(0),
+                seq.max_tokens,
+                seq.already_cached_tokens,
+            );
+            let _ = seq.response_tx.send(GenerateEvent::Done(result));
+            self.prompt_cache_seq_ctx.remove(&seq.seq_id);
+            self.release_sequence_caches(seq.seq_id);
+            self.batch_observability.record_sequence_completed();
+            return;
+        }
+        // Adaptive Test-Time Compute, Auto-Think & Adaptive Temperature (`adaptive_loops`):
+        // evaluates prefill monitor scores against `profile.adaptive_loops`.
+        // - Temperature-only or Auto-Think steering-only rules (e.g. hallucination cooling
+        //   `1.1 -> 0.05` or Auto-Short Think `-0.10` on easy prompts) apply in-place before
+        //   token #0 with ZERO re-prefill latency on ANY model.
+        // - Loop rules promote the sequence into dynamic `layer_loops` (+ Pseudo-mHC + any
+        //   Auto-Deep Think steering) and re-prefill cleanly for 100% KV/SSM parity.
+        let adaptive_action = seq
+            .special_profile
+            .as_deref()
+            .filter(|p| p.has_adaptive_loops() && !p.has_layer_loops())
+            .and_then(|prof| {
+                let phys_layers = self.engine.model().num_layers();
+                crate::special::monitor::evaluate_adaptive_loops(
+                    seq.seq_id,
+                    prof,
+                    phys_layers,
+                    seq.sampling.temperature,
+                )
+                .map(|action| {
+                    let needs_loop = !action.layer_loops.is_empty();
+                    let needs_steer = action.merged_rank2.is_some()
+                        || action.merged_param_patches.is_some();
+                    let salt_tag = format!(
+                        "{}:{}",
+                        action.telemetry.fired_monitors.join(","),
+                        action.telemetry.applied_adapters.join(",")
+                    );
+                    let promoted = if needs_loop || needs_steer {
+                        Some(prof.with_adaptive_promotion(
+                            needs_loop.then(|| action.layer_loops.clone()),
+                            action.merged_rank2.clone(),
+                            action.merged_param_patches.clone(),
+                            &salt_tag,
+                        ))
+                    } else {
+                        None
+                    };
+                    (action, needs_loop, promoted)
+                })
+            });
+        if let Some((action, needs_loop, maybe_promoted)) = adaptive_action {
+            // 1. Apply Adaptive Temperature / Dual-Temp immediately (0ms overhead!)
+            if let Some(dt) = action.dual_temp.clone() {
+                let mut pol = seq
+                    .decoding_policy
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                pol.dual_temp = Some(dt.clone());
+                seq.decoding_policy = Some(Arc::new(pol));
+                seq.sampling.temperature = if seq.thinking.is_disabled() {
+                    dt.answer_temp
+                } else {
+                    dt.think_temp
+                };
+            }
+            if let Some(cool_temp) = action.temperature {
+                let prev_temp = seq.sampling.temperature;
+                seq.sampling.temperature = cool_temp;
+                // Also clamp any active `dual_temp` so it never reheats past the safety ceiling.
+                if let Some(pol_arc) = seq.decoding_policy.as_ref()
+                    && pol_arc.dual_temp.is_some()
+                {
+                    let mut pol = (**pol_arc).clone();
+                    if let Some(ref mut dt) = pol.dual_temp {
+                        dt.think_temp = dt.think_temp.min(cool_temp);
+                        dt.answer_temp = dt.answer_temp.min(cool_temp);
+                    }
+                    seq.decoding_policy = Some(Arc::new(pol));
+                }
+                tracing::info!(
+                    seq_id = %seq.seq_id,
+                    fired = ?action.telemetry.fired_monitors,
+                    from_temp = prev_temp,
+                    to_temp = cool_temp,
+                    "adaptive temperature override applied"
+                );
+            }
+            // 2. Apply dynamic Auto-Think / steering promotion:
+            //    - If `needs_loop`: allocate expanded virtual schedule & re-prefill cleanly.
+            //    - If steering-only (`!needs_loop`, e.g. Auto-Short Think on easy prompts):
+            //      swap `seq.special_profile` IN PLACE for decode with ZERO re-prefill!
+            if let Some(promoted_profile) = maybe_promoted {
+                if !needs_loop {
+                    tracing::info!(
+                        seq_id = %seq.seq_id,
+                        monitor = %action.telemetry.monitor,
+                        score = action.telemetry.score,
+                        adapters = ?action.telemetry.applied_adapters,
+                        "adaptive Auto-Think steering attached in-place for decode (0ms re-prefill)"
+                    );
+                    seq.special_profile = Some(promoted_profile);
+                    crate::special::set_active_profile(seq.special_profile.clone());
+                } else {
+                    let old_seq_id = seq.seq_id;
+                    self.prompt_cache_seq_ctx.remove(&old_seq_id);
+                    self.release_sequence_caches(old_seq_id);
+                    match self.allocate_sequence_state_for_profile(Some(&promoted_profile)) {
+                        Ok(new_seq_id) => {
+                            tracing::info!(
+                                old_seq_id = %old_seq_id,
+                                new_seq_id = %new_seq_id,
+                                monitor = %action.telemetry.monitor,
+                                score = action.telemetry.score,
+                                physical_layers = action.telemetry.physical_layers,
+                                virtual_layers = action.telemetry.virtual_layers,
+                                applied_temp = ?action.telemetry.applied_temperature,
+                                adapters = ?action.telemetry.applied_adapters,
+                                "adaptive TTC promoted sequence into dynamic layer_loops"
+                            );
+                            crate::special::monitor::transfer_sequence_telemetry(
+                                old_seq_id,
+                                new_seq_id,
+                            );
+                            seq.seq_id = new_seq_id;
+                            seq.special_profile = Some(promoted_profile);
+                            seq.already_cached_tokens = 0;
+                            seq.prefill_start_offset = 0;
+                            seq.prefill_offset = 0;
+                            crate::special::monitor::reset_trace();
+                            crate::special::set_active_profile(seq.special_profile.clone());
+                            self.execute_full_prefill(seq);
+                            return;
+                        }
+                        Err(err) => {
+                            let msg = format!("adaptive_loops sequence allocation failed: {err}");
+                            tracing::error!("{msg}");
+                            self.abort_sequence(seq, &msg);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        // MoE-router 0ms task/format dispatch (`auto_router_ngram` / `router_profile_map` / static `ngram_bank`):
+        // binds the winning `CompiledNgramBank` (and optional decode-only special profile) BEFORE
+        // `step_row(..., first_token = true)` so token #0 and `prime_prompt_lookup` both see it!
+        crate::special::ngram_bank::bind_sequence_at_prefill_end(
+            seq.seq_id,
+            &mut seq.special_profile,
+        );
         let context = self.context_bound();
         let outcome = {
             let mut row = step_rows::step_row(&mut seq, &self.tokenizer, context, true);

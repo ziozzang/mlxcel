@@ -440,8 +440,8 @@ impl PleRowStore for NoTable {
 }
 
 pub(crate) struct PleLayer {
-    hasher: NgramHasher,
-    table: Box<dyn PleRowStore>,
+    pub(crate) hasher: NgramHasher,
+    pub(crate) table: Box<dyn PleRowStore>,
     key_proj: UnifiedLinear,
     value_proj: UnifiedLinear,
     norm_key: ZeroCenteredRmsNorm,
@@ -607,6 +607,7 @@ impl PleLayer {
             .table
             .lookup(&ids)
             .unwrap_or_else(|error| panic!("Qwen4-Exp PLE lookup failed: {error}"));
+        let rows = crate::special::ple_overlay::apply_active_ple_overlay(&ids, rows);
         self.gather_ahead(tokens.len(), cache);
         let batch = tokens.len() as i32;
         let length = tokens.first().map_or(0, Vec::len) as i32;
@@ -651,11 +652,21 @@ impl PleLayer {
                 )
             });
         let conv_input = concatenate(&state, x, 1);
-        cache.conv_state = Some(mlxcel_core::utils::materialized_state_tail(
-            &conv_input,
-            self.conv_state_len,
-        ));
-        let out = if decode_equivalent {
+        if !crate::special::ple_trainer::is_autograd_active() {
+            cache.conv_state = Some(mlxcel_core::utils::materialized_state_tail(
+                &conv_input,
+                self.conv_state_len,
+            ));
+        }
+        let out = if crate::special::ple_trainer::is_autograd_active() {
+            super::gated_delta::differentiable_depthwise_conv1d(
+                &conv_input,
+                &self.conv1d_weight,
+                self.conv_state_len / self.conv_dilation + 1,
+                self.conv_dilation,
+                shape[1],
+            )
+        } else if decode_equivalent {
             super::gated_delta::conv1d_per_position(
                 &conv_input,
                 &self.conv1d_weight,
@@ -713,6 +724,15 @@ impl PleLayer {
             }
         });
         let embeddings = self.embed(tokens, cache);
+        // Keep PLE embeddings in the model's active activation dtype (e.g. F16 when
+        // Apple Silicon BF16->F16 weight conversion ran) so mixed BF16*F16 does not
+        // promote the entire downstream residual stream to FP32.
+        let hidden_dtype = mlxcel_core::array_dtype(hidden);
+        let embeddings = if mlxcel_core::array_dtype(&embeddings) != hidden_dtype {
+            mlxcel_core::astype(&embeddings, hidden_dtype)
+        } else {
+            embeddings
+        };
         let keys = mlxcel_core::reshape(
             &self.norm_key.forward(&self.key_proj.forward(&embeddings)),
             &streams,

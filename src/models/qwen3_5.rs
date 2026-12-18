@@ -1574,14 +1574,33 @@ impl Qwen35DecoderLayer {
             return mhc.forward_block(
                 x,
                 |branch| self.input_layernorm.forward(branch),
-                attend,
-                |branch| self.mlp_forward(&self.post_attention_layernorm.forward(branch)),
+                |normed| {
+                    crate::special::rank2_adapter::apply_active_rank2_current_layer(
+                        crate::special::rank2_adapter::BranchSite::Attn,
+                        attend(normed),
+                    )
+                },
+                |branch| {
+                    let mlp_out = self.mlp_forward(&self.post_attention_layernorm.forward(branch));
+                    crate::special::rank2_adapter::apply_active_rank2_current_layer(
+                        crate::special::rank2_adapter::BranchSite::Mlp,
+                        mlp_out,
+                    )
+                },
             );
         }
         let normed = self.input_layernorm.forward(x);
         let r = attend(&normed);
+        let r = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            r,
+        );
         let h = mlxcel_core::add(x, &r);
         let mlp_out = self.mlp_forward(&self.post_attention_layernorm.forward(&h));
+        let mlp_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            mlp_out,
+        );
         mlxcel_core::add(&h, &mlp_out)
     }
 
@@ -1889,6 +1908,9 @@ impl Qwen35Model {
 
     /// Logits for final-norm hidden states.
     fn project(&self, h: &MlxArray) -> UniquePtr<MlxArray> {
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         match &self.lm_head {
             Some(lm_head) => lm_head.forward(h),
             None => self.embed_tokens.as_linear(h),
@@ -1925,17 +1947,20 @@ impl Qwen35Model {
     /// One row's layer state must hold a layer per decoder layer, of the
     /// kind the layer is, before anything is forwarded over it.
     fn check_state_row(&self, row_idx: usize, row: &[LayerState]) -> Result<(), String> {
-        if row.len() != self.execution_plan.len() {
+        let schedule = crate::special::active_layer_schedule(self.layers.len());
+        let plan: &[usize] = schedule.as_deref().unwrap_or(&self.execution_plan);
+        let expected_len = plan.len();
+        if row.len() != expected_len {
             return Err(format!(
-                "Qwen 3.5 forward: row {row_idx} holds {} layers of state, the model has {}",
+                "Qwen 3.5 forward: row {row_idx} holds {} layers of state, expected {expected_len}",
                 row.len(),
-                self.execution_plan.len()
             ));
         }
-        for (layer_idx, (state, layer)) in row.iter().zip(self.visit_layers()).enumerate() {
+        for (visit_idx, (&phys_idx, state)) in plan.iter().zip(row.iter()).enumerate() {
+            let layer = &self.layers[phys_idx];
             if !state.matches_kind(&self.layer_kind(layer.is_linear)) {
                 return Err(format!(
-                    "Qwen 3.5 forward: cache kind mismatch for row {row_idx}, layer {layer_idx}: \
+                    "Qwen 3.5 forward: cache kind mismatch for row {row_idx}, visit {visit_idx} (phys {phys_idx}): \
                      {} storage",
                     state.storage_name()
                 ));
@@ -3681,6 +3706,7 @@ impl Qwen35Model {
 
         let shape = mlxcel_core::array_shape(&h);
         let seq_len = shape[1];
+        crate::special::layer_embed::record_embed_input(&h);
 
         let fa_mask = if seq_len > 1 {
             let offset = self.fa_offset(caches, HybridLayerCache::layer_offset);
@@ -3864,6 +3890,7 @@ impl Qwen35Model {
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(&h);
         let seq_len = shape[1];
+        crate::special::layer_embed::record_embed_input(&h);
 
         // Create masks. A single-row prefill leaves causality to MLX's causal
         // mode (`prefill_causal_mask`, #3051), which the full-attention layer
@@ -3908,7 +3935,9 @@ impl Qwen35Model {
             Some(pos) => mlxcel_core::generate::logits_at_position(&h, pos),
             None => h,
         };
-        self.norm.forward(&h)
+        let out = self.norm.forward(&h);
+        crate::special::layer_embed::record_final_norm(&out);
+        out
     }
 
     /// Sequence-routed [`Self::forward_speculative`].
@@ -4912,6 +4941,21 @@ impl LanguageModel for Qwen35Model {
         Some(self.make_layer_states())
     }
 
+    fn make_layer_state_for_schedule(&self, layer_indices: &[usize]) -> Option<Vec<LayerState>> {
+        let mut out = Vec::with_capacity(layer_indices.len());
+        for &phys_idx in layer_indices {
+            let layer = self.layers.get(phys_idx)?;
+            if layer.is_linear {
+                out.push(fresh_gated_delta_layer_state());
+            } else {
+                out.push(LayerState::Kv(KVCache::new_with_mode(
+                    self.kv_cache_layer_modes.mode_for_layer(phys_idx),
+                )));
+            }
+        }
+        Some(out)
+    }
+
     fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
         Some(QWEN35_LAYER_STATE_SNAPSHOT)
     }
@@ -5013,7 +5057,8 @@ impl LanguageModel for Qwen35Model {
         // A masked batch, and a batched prefill under a quantized KV mode
         // (row-split sidecars are not supported), run row by row.
         let row_by_row = request.mask.is_some()
-            || (shape[1] != 1 && !self.configured_attention_kv_modes_all_fp16());
+            || (shape[1] != 1 && !self.configured_attention_kv_modes_all_fp16())
+            || crate::special::active_layer_schedule(self.layers.len()).is_some();
         if row_by_row {
             let mut result: Option<UniquePtr<MlxArray>> = None;
             for (row_idx, state) in rows.iter_mut().enumerate() {

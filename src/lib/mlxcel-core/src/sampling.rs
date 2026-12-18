@@ -199,6 +199,19 @@ impl TokenBiasMap {
     pub fn iter(&self) -> impl Iterator<Item = (&i32, &f32)> {
         self.entries.iter()
     }
+
+    /// Remove a bias entry for `token_id`, returning the previous bias if present.
+    pub fn remove(&mut self, token_id: i32) -> Option<f32> {
+        self.byte_fragment_ids.remove(&token_id);
+        self.entries.remove(&token_id)
+    }
+
+    /// Returns `true` when `token_id` is permanently suppressed (`-inf`).
+    pub fn is_suppressed(&self, token_id: i32) -> bool {
+        self.entries
+            .get(&token_id)
+            .is_some_and(|b| b.is_infinite() && b.is_sign_negative())
+    }
 }
 
 /// Apply additive bias to token logits before repetition/frequency/presence penalties.

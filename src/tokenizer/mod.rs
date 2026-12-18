@@ -126,7 +126,10 @@ impl MlxcelTokenizer {
     /// emits `〈|EOS|〉` (id 2, both BOS and EOS) first and the checkpoint's
     /// `TemplateProcessing` post-processor would prepend id 2 again.
     pub fn prompt_carries_bos(&self, prompt: &str) -> bool {
-        if prompt.starts_with("<bos>") || prompt.starts_with("<s>") {
+        if prompt.starts_with("<bos>")
+            || prompt.starts_with("<s>")
+            || prompt.starts_with("<|im_start|>")
+        {
             return true;
         }
         self.bos_token_string()

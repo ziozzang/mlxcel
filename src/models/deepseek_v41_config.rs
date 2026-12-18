@@ -213,6 +213,34 @@ impl<'de> Deserialize<'de> for ModelArgs {
                     top.entry(name).or_insert(field);
                 }
             }
+            // Official DeepSeek-V4.1 HF checkpoints ship a native block-float
+            // `quantization_config` (`quant_method: "fp8"`, `scale_fmt: "ue8m0"`,
+            // `weight_block_size: [32, 32]`, optional `expert_dtype: "fp4"`)
+            // without MLX's `group_size` / `bits` / `mode` triple. Normalize it
+            // in place so `QuantizationV4` parses cleanly while keeping
+            // `expert_dtype` in `overrides` for `expert_quantization()`.
+            if let Some(serde_json::Value::Object(qc)) = top.get_mut("quantization_config")
+                && !qc.contains_key("group_size")
+                && !qc.contains_key("bits")
+                && qc.get("quant_method").and_then(|v| v.as_str()) == Some("fp8")
+            {
+                let block_cols = qc
+                    .get("weight_block_size")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.get(1).or_else(|| arr.first()))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(32);
+                let ue8m0 = qc
+                    .get("scale_fmt")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|fmt| fmt.eq_ignore_ascii_case("ue8m0"));
+                if ue8m0 {
+                    qc.insert("group_size".into(), serde_json::Value::from(block_cols));
+                    qc.insert("bits".into(), serde_json::Value::from(8));
+                    qc.entry("mode".to_string())
+                        .or_insert_with(|| serde_json::Value::from("mxfp8"));
+                }
+            }
         }
         // The flattened MLX Flash exports omit the native compressed-layer YaRN
         // block. Match their explicit geometry before serde fills missing fields.
@@ -275,6 +303,20 @@ impl ModelArgs {
         if let Some(override_) = self.quantization_override(path) {
             let mode = override_.mode.unwrap_or_else(|| "affine".to_string());
             return (override_.group_size, override_.bits, mode);
+        }
+        if let Some(qb) = self.quantization_block()
+            && let Some(expert_dtype) = qb.overrides.get("expert_dtype").and_then(|v| v.as_str())
+        {
+            if expert_dtype.eq_ignore_ascii_case("fp4")
+                || expert_dtype.eq_ignore_ascii_case("mxfp4")
+            {
+                return (32, 4, "mxfp4".to_string());
+            }
+            if expert_dtype.eq_ignore_ascii_case("fp8")
+                || expert_dtype.eq_ignore_ascii_case("mxfp8")
+            {
+                return (32, 8, "mxfp8".to_string());
+            }
         }
         (self.group_size(), self.bits(), self.quantization_mode())
     }

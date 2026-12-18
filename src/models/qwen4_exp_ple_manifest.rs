@@ -59,6 +59,8 @@ pub struct PleQuantization {
 pub(crate) enum PleMode {
     Affine,
     Nvfp4,
+    Bf16,
+    F16,
 }
 
 impl PleQuantization {
@@ -70,6 +72,8 @@ impl PleQuantization {
         let (bits, group_size, mode) = match (bits?, group?, mode?) {
             (bits @ (1..=6 | 8), 32, "affine") => (bits as u8, 32, PleMode::Affine),
             (4, 16, "nvfp4") => (4, 16, PleMode::Nvfp4),
+            (16, 1, "bf16") => (16, 1, PleMode::Bf16),
+            (16, 1, "f16") => (16, 1, PleMode::F16),
             _ => return None,
         };
         Some(Self {
@@ -77,6 +81,10 @@ impl PleQuantization {
             group_size,
             mode,
         })
+    }
+
+    pub(crate) fn is_dense(self) -> bool {
+        matches!(self.mode, PleMode::Bf16 | PleMode::F16)
     }
 
     pub fn group_size(self) -> usize {
@@ -88,17 +96,31 @@ impl PleQuantization {
             PleMode::Affine => self.group_size(),
             // MLX dequantizes four packed NVFP4 words at a time.
             PleMode::Nvfp4 => 32,
+            PleMode::Bf16 | PleMode::F16 => 1,
         }
     }
 
     pub(crate) fn packed_row_bytes(self, row_width: usize) -> usize {
-        row_width / 8 * usize::from(self.bits)
+        match self.mode {
+            PleMode::Bf16 | PleMode::F16 => row_width * 2,
+            PleMode::Affine | PleMode::Nvfp4 => row_width / 8 * usize::from(self.bits),
+        }
+    }
+
+    /// Expected second dimension of the stored `weight` tensor for `row_width`.
+    pub(crate) fn weight_shape_width(self, row_width: usize) -> u64 {
+        match self.mode {
+            PleMode::Bf16 | PleMode::F16 => row_width as u64,
+            PleMode::Affine | PleMode::Nvfp4 => (self.packed_row_bytes(row_width) / 4) as u64,
+        }
     }
 
     pub fn mode(self) -> &'static str {
         match self.mode {
             PleMode::Affine => "affine",
             PleMode::Nvfp4 => "nvfp4",
+            PleMode::Bf16 => "bf16",
+            PleMode::F16 => "f16",
         }
     }
 
@@ -111,6 +133,8 @@ impl PleQuantization {
                 ("biases", "BF16", 2),
             ],
             PleMode::Nvfp4 => &[("weight", "U32", 4), ("scales", "U8", 1)],
+            PleMode::Bf16 => &[("weight", "BF16", 2)],
+            PleMode::F16 => &[("weight", "F16", 2)],
         }
     }
 
@@ -280,7 +304,7 @@ fn parse_quantization(value: &Value) -> Result<PleQuantization, PleManifestError
     let group = object.get("group_size").and_then(Value::as_u64);
     let mode = object.get("mode").and_then(Value::as_str);
     PleQuantization::from_fields(bits, group, mode)
-        .ok_or_else(|| field_error("quantization", format!("unsupported PLE quantization {value}: only affine 1–6 or 8-bit group 32 and nvfp4 4-bit group 16 are defined")))
+        .ok_or_else(|| field_error("quantization", format!("unsupported PLE quantization {value}: only affine 1–6 or 8-bit group 32, nvfp4 4-bit group 16, and dense bf16/f16 16-bit group 1 are defined")))
 }
 
 pub(crate) fn expect_u64(value: &Value, field: &str) -> Result<u64, PleManifestError> {
@@ -419,7 +443,7 @@ fn parse_ranges(
                 ));
             }
             let expected_width = if name == "weight" {
-                (quantization.packed_row_bytes(row_width) / 4) as u64
+                quantization.weight_shape_width(row_width)
             } else {
                 groups
             };

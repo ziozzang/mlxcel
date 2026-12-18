@@ -242,6 +242,8 @@ mod tests {
             eos_token_ids: vec![2],
             priority: crate::server::batch::RequestPriority::Normal,
             lora_scales: None,
+            special_profile: None,
+            decoding_policy: None,
             logprobs_config: Default::default(),
             vlm_embeddings: None,
             images: Vec::new(),

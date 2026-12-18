@@ -567,7 +567,8 @@ impl TransformerBlock {
         x: &MlxArray,
         attn: &MlxArray,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        if mlxcel_core::array_dtype(x) != mlxcel_core::dtype::FLOAT16
+        if !crate::special::rank2_adapter::is_any_hook_active()
+            && mlxcel_core::array_dtype(x) != mlxcel_core::dtype::FLOAT16
             && let Some(fused) = mlxcel_core::layers::gemma_rms_norm_add_norm(
                 attn,
                 x,
@@ -577,8 +578,12 @@ impl TransformerBlock {
         {
             return fused;
         }
-        let h =
-            mlxcel_core::compiled_clip_residual(x, &self.post_attention_layernorm.forward(attn));
+        let post_attn_normed = self.post_attention_layernorm.forward(attn);
+        let post_attn_normed = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            post_attn_normed,
+        );
+        let h = mlxcel_core::compiled_clip_residual(x, &post_attn_normed);
         let normed = self.pre_feedforward_layernorm.forward(&h);
         (h, normed)
     }
@@ -586,13 +591,19 @@ impl TransformerBlock {
     /// `clip_residual(h, post_feedforward_layernorm(ff))`, fused under the
     /// same conditions as [`Self::post_attention`].
     pub(crate) fn post_feedforward(&self, h: &MlxArray, ff: &MlxArray) -> UniquePtr<MlxArray> {
-        if mlxcel_core::array_dtype(h) != mlxcel_core::dtype::FLOAT16
+        if !crate::special::rank2_adapter::is_any_hook_active()
+            && mlxcel_core::array_dtype(h) != mlxcel_core::dtype::FLOAT16
             && let Some(out) =
                 mlxcel_core::layers::gemma_rms_norm_add(ff, h, &self.post_feedforward_layernorm)
         {
             return out;
         }
-        mlxcel_core::compiled_clip_residual(h, &self.post_feedforward_layernorm.forward(ff))
+        let post_ff_normed = self.post_feedforward_layernorm.forward(ff);
+        let post_ff_normed = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            post_ff_normed,
+        );
+        mlxcel_core::compiled_clip_residual(h, &post_ff_normed)
     }
 
     pub(crate) fn forward(
@@ -1206,6 +1217,9 @@ impl Gemma3Model {
             caches,
             external_mask,
         );
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         self.lm_head.forward(&h)
     }
 
@@ -1226,6 +1240,9 @@ impl Gemma3Model {
             caches,
             external_mask,
         );
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         let row = mlxcel_core::generate::logits_at_position(&h, last_pos);
         self.lm_head.forward(&row)
     }
@@ -1253,61 +1270,61 @@ impl Gemma3Model {
         // Gemma scaling: h *= sqrt(hidden_size)
         let scale = (self.hidden_size as f32).sqrt();
         h = mlxcel_core::multiply_scalar(&h, scale);
+        crate::special::layer_embed::record_embed_input(&h);
 
         let n = self.layers.len();
+        let active_schedule = crate::special::active_layer_schedule(n)
+            .filter(|s| caches.len() == s.len());
+        let is_looped = active_schedule.is_some();
+        let visits: Vec<usize> = match active_schedule {
+            Some(s) => s,
+            None => (0..n).collect(),
+        };
+        let total_visits = visits.len();
+        let mut mhc_state = if is_looped {
+            crate::special::pseudo_mhc::PseudoMhcState::from_active(n)
+        } else {
+            None
+        };
         if let Some(ext_mask) = external_mask {
-            // A VLM prefill hands in its own 4D mask (for Gemma 3 image
-            // prompts: causal plus bidirectional image blocks, built by
-            // `vision::merge`). As in transformers, the global layers take it
-            // as is and the sliding layers take it intersected with their
-            // window band; the band is built once per forward, and only when
-            // the key axis is wider than the window.
             let sliding_ext_mask = if self.sliding_window_pattern > 1 {
                 external_mask_with_window_band(ext_mask, self.sliding_window)
             } else {
                 None
             };
-            for (i, layer) in self.layers.iter().enumerate() {
+            for (visit_idx, &phys_idx) in visits.iter().enumerate() {
+                let _layer_guard =
+                    crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n);
                 let is_global =
-                    (i % self.sliding_window_pattern) == (self.sliding_window_pattern - 1);
+                    (phys_idx % self.sliding_window_pattern) == (self.sliding_window_pattern - 1);
                 let mask = if is_global {
                     ext_mask
                 } else {
                     sliding_ext_mask.as_deref().unwrap_or(ext_mask)
                 };
-                h = layer.forward(&h, caches[i].as_interface(), Some(mask));
-                pipeline_hint(&h, i, n);
+                h = self.layers[phys_idx].forward(&h, caches[visit_idx].as_interface(), Some(mask));
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
+                if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                    break;
+                }
+                pipeline_hint(&h, visit_idx, total_visits);
             }
         } else if seq_len == 1 {
-            // Decode path (seq_len=1): no mask needed — matches Python mlx-lm
-            // which returns None from create_attention_mask when N=1.
-            // The fused SDPA handles single-token attention without explicit masks.
-            for (i, layer) in self.layers.iter().enumerate() {
-                h = layer.forward(&h, caches[i].as_interface(), None);
-                pipeline_hint(&h, i, n);
+            for (visit_idx, &phys_idx) in visits.iter().enumerate() {
+                let _layer_guard =
+                    crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n);
+                h = self.layers[phys_idx].forward(&h, caches[visit_idx].as_interface(), None);
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
+                if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                    break;
+                }
+                pipeline_hint(&h, visit_idx, total_visits);
             }
         } else {
-            // Prefill path (seq_len > 1): create causal masks.
-            //
-            // Size both prefill masks from the cache's live window
-            // (`live_len() = offset - live_start`), not the monotonic
-            // `offset`. Under `--max-kv-size`, `trim_front` slices the global
-            // (full-attention) `KVCache` to its live window and advances
-            // `live_start` while `offset` keeps growing to preserve the RoPE
-            // relative positions, so `update_and_fetch` returns only
-            // `live_len` keys. A mask sized from `offset` would be wider than
-            // the returned K/V and trip `broadcast_shapes`. With no trim
-            // (`live_start == 0`), `live_len == offset`, so this is
-            // byte-identical to the untrimmed path. RoPE keeps reading each
-            // layer's own monotonic `offset` inside the attention layer. See
-            // issue #430 (mirrors #419/#420, #421/#422).
-            //
-            // A mask that is plain bottom-right causal is left `None`, and the
-            // attention layer takes MLX's maskless causal SDPA instead of
-            // reading an `[l, l + offset]` array (as mlx-lm passes `"causal"`
-            // for `N <= window`). That is always the case for the global
-            // layers, and for the sliding layers until the live keys outgrow
-            // the window.
             let global_mask: Option<UniquePtr<MlxArray>> = None;
 
             let sliding_mask = if self.sliding_window_pattern > 1 {
@@ -1324,21 +1341,31 @@ impl Gemma3Model {
                 None
             };
 
-            for (i, layer) in self.layers.iter().enumerate() {
+            for (visit_idx, &phys_idx) in visits.iter().enumerate() {
+                let _layer_guard =
+                    crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n);
                 let is_global =
-                    (i % self.sliding_window_pattern) == (self.sliding_window_pattern - 1);
+                    (phys_idx % self.sliding_window_pattern) == (self.sliding_window_pattern - 1);
                 let mask = if is_global {
                     global_mask.as_ref().map(|m| m.as_ref().unwrap())
                 } else {
                     sliding_mask.as_ref().map(|m| m.as_ref().unwrap())
                 };
-                h = layer.forward(&h, caches[i].as_interface(), mask);
-                pipeline_hint(&h, i, n);
+                h = self.layers[phys_idx].forward(&h, caches[visit_idx].as_interface(), mask);
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
+                if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                    break;
+                }
+                pipeline_hint(&h, visit_idx, total_visits);
             }
         }
 
         // Final norm
-        self.norm.forward(&h)
+        let normed = self.norm.forward(&h);
+        crate::special::layer_embed::record_final_norm(&normed);
+        normed
     }
 
     /// Forward pass through the entire model
@@ -1387,13 +1414,34 @@ impl Gemma3Model {
         h = mlxcel_core::multiply_scalar(&h, scale);
 
         let n = self.layers.len();
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let mut layer_caches: Vec<&mut C> = batch_caches
-                .iter_mut()
-                .map(|caches| &mut caches.as_mut()[layer_idx])
-                .collect();
-            h = layer.forward_batched_decode(&h, &mut layer_caches);
-            pipeline_hint(&h, layer_idx, n);
+        if let Some(schedule) = crate::special::active_layer_schedule(n)
+            && batch_caches.iter_mut().all(|c| c.as_mut().len() == schedule.len())
+        {
+            let total = schedule.len();
+            let mut mhc_state = crate::special::pseudo_mhc::PseudoMhcState::from_active(n);
+            for (visit_idx, &phys_idx) in schedule.iter().enumerate() {
+                let _layer_guard =
+                    crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n);
+                let mut layer_caches: Vec<&mut C> = batch_caches
+                    .iter_mut()
+                    .map(|caches| &mut caches.as_mut()[visit_idx])
+                    .collect();
+                h = self.layers[phys_idx].forward_batched_decode(&h, &mut layer_caches);
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
+                pipeline_hint(&h, visit_idx, total);
+            }
+        } else {
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
+                let mut layer_caches: Vec<&mut C> = batch_caches
+                    .iter_mut()
+                    .map(|caches| &mut caches.as_mut()[layer_idx])
+                    .collect();
+                h = layer.forward_batched_decode(&h, &mut layer_caches);
+                pipeline_hint(&h, layer_idx, n);
+            }
         }
 
         let h = self.norm.forward(&h);
@@ -1624,6 +1672,7 @@ impl Gemma3StageModel {
             });
 
             for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
                 let mask = if self.is_global_layer(layer_idx) {
                     None
                 } else {
@@ -1638,6 +1687,7 @@ impl Gemma3StageModel {
             }
         } else {
             for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
                 hidden = layer.forward(
                     hidden.as_ref().unwrap(),
                     caches[layer_idx].as_interface(),
@@ -1913,6 +1963,25 @@ impl mlxcel_core::generate::LanguageModel for Gemma3Wrapper {
         Some(state)
     }
 
+    fn make_layer_state_for_schedule(&self, layer_indices: &[usize]) -> Option<Vec<LayerState>> {
+        let n_layers = self.model.layers.len();
+        let mut out = Vec::with_capacity(layer_indices.len());
+        for &phys_idx in layer_indices {
+            if phys_idx >= n_layers {
+                return None;
+            }
+            let kind = Self::layer_kind(&self.model, phys_idx);
+            let mode = match kind {
+                LayerStateKind::Sliding { window } => self
+                    .kv_cache_layer_modes
+                    .rotating_mode_for_layer(phys_idx, window),
+                _ => self.kv_cache_layer_modes.mode_for_layer(phys_idx),
+            };
+            out.push(LayerState::new(&kind, mode));
+        }
+        Some(out)
+    }
+
     fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
         Some(GEMMA3_LAYER_STATE_SNAPSHOT)
     }
@@ -2021,9 +2090,11 @@ impl mlxcel_core::generate::LanguageModel for Gemma3Wrapper {
             ));
         }
         let n_layers = self.model.layers.len();
-        if let Some(row) = rows.iter().position(|row| row.len() != n_layers) {
+        let expected_visits = crate::special::active_layer_schedule(n_layers)
+            .map_or(n_layers, |s| s.len());
+        if let Some(row) = rows.iter().position(|row| row.len() != expected_visits) {
             return Err(format!(
-                "Gemma 3 forward: row {row} holds {} layers of state, the model has {n_layers}",
+                "Gemma 3 forward: row {row} holds {} layers of state, expected {expected_visits}",
                 rows[row].len()
             ));
         }

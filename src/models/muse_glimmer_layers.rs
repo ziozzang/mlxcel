@@ -323,12 +323,20 @@ impl MuseGlimmerDecoderLayer {
         let h = self.input_layernorm.forward(x);
         let h = self.self_attn.forward(&h, cache, mask);
         let h = self.post_attention_layernorm.forward(&h);
+        let h = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            h,
+        );
         let h = mlxcel_core::add(&residual, &h);
 
         let residual = mlxcel_core::copy(&h);
         let h = self.pre_feedforward_layernorm.forward(&h);
         let h = self.mlp.forward(&h);
         let h = self.post_feedforward_layernorm.forward(&h);
+        let h = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            h,
+        );
         mlxcel_core::add(&residual, &h)
     }
 

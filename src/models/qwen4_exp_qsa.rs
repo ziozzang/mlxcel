@@ -50,6 +50,9 @@ pub(crate) struct RopeContext<'a> {
 
 impl<'a> RopeContext<'a> {
     fn apply(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        if crate::special::ple_trainer::is_autograd_active() {
+            return apply_partial_rope(x, &self.cos, &self.sin);
+        }
         self.mrope
             .apply_metal(x, &self.positions)
             .unwrap_or_else(|| apply_partial_rope(x, &self.cos, &self.sin))
@@ -814,7 +817,11 @@ impl QsaAttention {
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let (b, l) = (shape[0], shape[1]);
-        let selection = self.indexer.select(x, rope, index);
+        let selection = if crate::special::ple_trainer::is_autograd_active() {
+            None
+        } else {
+            self.indexer.select(x, rope, index)
+        };
 
         let q_proj = self.q_proj.forward(x);
         let q_proj = mlxcel_core::reshape(&q_proj, &[b, l, self.num_heads, 2 * self.head_dim]);
@@ -844,9 +851,14 @@ impl QsaAttention {
         let queries = rope.apply(&queries);
         let keys = rope.apply(&keys);
 
-        let (keys, values) = kv.update_and_fetch(keys, values);
+        let (keys, values) = if crate::special::ple_trainer::is_autograd_active() {
+            (keys, values)
+        } else {
+            kv.update_and_fetch(keys, values)
+        };
 
-        let fused = self.sparse_attention
+        let fused = !crate::special::ple_trainer::is_autograd_active()
+            && self.sparse_attention
             && (l == 1 || self.sparse_prefill_fused)
             && (l > 1 || selection.is_some())
             && mlxcel_core::metal_is_available()
@@ -928,6 +940,9 @@ impl QsaAttention {
                     0.0,
                     0,
                 ),
+                None if crate::special::ple_trainer::is_autograd_active() => {
+                    differentiable_causal_sdpa(&queries, &keys, &values, self.scale)
+                }
                 None if l > 1 => {
                     mlxcel_core::causal_attention(&queries, &keys, &values, self.scale, 0.0, 0)
                 }
@@ -945,4 +960,59 @@ impl QsaAttention {
             &mlxcel_core::sigmoid(&gate),
         ))
     }
+}
+
+/// Pure-MLX differentiable causal SDPA (in float32) used during native in-server
+/// reverse-mode VJP training. Avoids dependence on AOT `scaled_dot_product_attention_vjp`
+/// Metal kernels and keeps attention score/softmax gradients numerically exact.
+fn differentiable_causal_sdpa(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    scale: f32,
+) -> UniquePtr<MlxArray> {
+    let q_dtype = mlxcel_core::array_dtype(q);
+    let q_shape = mlxcel_core::array_shape(q);
+    let k_shape = mlxcel_core::array_shape(k);
+    let (b, h_q, l_q, d) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (h_kv, l_k) = (k_shape[1], k_shape[2]);
+
+    let q_f32 = mlxcel_core::astype(q, dtype::FLOAT32);
+    let mut k_f32 = mlxcel_core::astype(k, dtype::FLOAT32);
+    let mut v_f32 = mlxcel_core::astype(v, dtype::FLOAT32);
+    if h_q != h_kv {
+        let rep = h_q / h_kv;
+        k_f32 = mlxcel_core::reshape(
+            &mlxcel_core::broadcast_to(
+                &mlxcel_core::expand_dims(&k_f32, 2),
+                &[b, h_kv, rep, l_k, d],
+            ),
+            &[b, h_q, l_k, d],
+        );
+        v_f32 = mlxcel_core::reshape(
+            &mlxcel_core::broadcast_to(
+                &mlxcel_core::expand_dims(&v_f32, 2),
+                &[b, h_kv, rep, l_k, d],
+            ),
+            &[b, h_q, l_k, d],
+        );
+    }
+
+    let k_t = mlxcel_core::transpose_axes(&k_f32, &[0, 1, 3, 2]);
+    let scores = mlxcel_core::multiply_scalar(&mlxcel_core::matmul(&q_f32, &k_t), scale);
+    let scores = if l_q > 1 {
+        let row_idx = mlxcel_core::reshape(&mlxcel_core::arange_i32(0, l_q, 1), &[1, 1, l_q, 1]);
+        let col_idx = mlxcel_core::reshape(&mlxcel_core::arange_i32(0, l_k, 1), &[1, 1, 1, l_k]);
+        let future = mlxcel_core::greater(&col_idx, &row_idx);
+        let neg_inf = mlxcel_core::full_f32(&[1], -1e9, dtype::FLOAT32);
+        let zero = mlxcel_core::full_f32(&[1], 0.0, dtype::FLOAT32);
+        let mask = mlxcel_core::where_cond(&future, &neg_inf, &zero);
+        mlxcel_core::add(&scores, &mask)
+    } else {
+        scores
+    };
+
+    let probs = mlxcel_core::softmax(&scores, -1);
+    let out = mlxcel_core::matmul(&probs, &v_f32);
+    mlxcel_core::astype(&out, q_dtype)
 }
