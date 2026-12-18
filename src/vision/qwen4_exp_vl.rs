@@ -58,6 +58,10 @@ impl Qwen4ExpVLModel {
             .as_ref()
             .expect(crate::multimodal::qwen_vl::NO_VISION_TOWER_GUARD)
             .forward_with_grid(&pixel_values, grid_thw);
+        crate::special::vision_tap::record_vision_projector_out(
+            "qwen4_moe",
+            &vision_output.hidden_states,
+        );
         let merged = merge::merge_llava_any(
             &[self.image_token_id, self.video_token_id],
             &vision_output.hidden_states,

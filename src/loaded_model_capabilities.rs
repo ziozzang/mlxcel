@@ -103,6 +103,7 @@ pub enum VlmRuntimeRef<'a> {
     Ernie45MoeVl(&'a vision::ernie4_5_moe_vl::Ernie45MoeVlModel),
     Qwen3OmniMoe(&'a vision::qwen3_omni_moe::Qwen3OmniMoeModel),
     HunyuanVl(&'a vision::hunyuan_vl::HunyuanVlModel),
+    Hy4Flash(&'a crate::models::deepseek_v32::hy_v4::flash::HyV4FlashModel),
     /// MiniMax-M3-VL runtime (CLIP ViT + MiniMax-M3 hybrid dense/MoE text).
     MiniMaxM3Vl(&'a vision::MiniMaxM3VlModel),
     /// Muse Glimmer runtime with dedicated placeholder expansion and ordered
@@ -345,6 +346,10 @@ impl LoadedModel {
             Self::FastVLM(vlm) => Some(VlmRuntimeRef::FastVLM(&vlm.vision)),
             Self::Ernie45MoeVLM(model) => Some(VlmRuntimeRef::Ernie45MoeVl(model)),
             Self::HunyuanVLM(model) => Some(VlmRuntimeRef::HunyuanVl(model)),
+            Self::HyV4(model) => model
+                .as_flash()
+                .filter(|f| f.has_vision())
+                .map(VlmRuntimeRef::Hy4Flash),
             Self::MiniMaxM3VL(model) => Some(VlmRuntimeRef::MiniMaxM3Vl(model)),
             Self::MuseGlimmerVLM(model) => Some(VlmRuntimeRef::MuseGlimmer(model)),
             Self::InklingVLM(model) => Some(VlmRuntimeRef::Inkling(model)),
@@ -394,6 +399,9 @@ impl LoadedModel {
             Some(VlmRuntimeRef::Ernie45MoeVl(ernie)) => ernie.bind_mrope_state_to_sequence(seq_id),
             Some(VlmRuntimeRef::HunyuanVl(hunyuan)) => {
                 hunyuan.bind_mrope_state_to_sequence(seq_id);
+            }
+            Some(VlmRuntimeRef::Hy4Flash(hy)) => {
+                hy.bind_mrope_state_to_sequence(seq_id);
             }
             _ => {}
         }
@@ -445,6 +453,9 @@ impl LoadedModel {
             Some(VlmRuntimeRef::HunyuanVl(hunyuan)) => qwen_vl::QwenVlMRopeSnapshot::mrope_only(
                 hunyuan.text_model.take_mrope_entry(seq_id),
             ),
+            Some(VlmRuntimeRef::Hy4Flash(hy)) => {
+                qwen_vl::QwenVlMRopeSnapshot::mrope_only(hy.take_mrope_entry(seq_id))
+            }
             _ => qwen_vl::QwenVlMRopeSnapshot::mrope_only(None),
         }
     }
@@ -493,6 +504,11 @@ impl LoadedModel {
             Some(VlmRuntimeRef::HunyuanVl(hunyuan)) => {
                 if let (Some(entry), _) = snapshot.into_parts() {
                     hunyuan.text_model.install_mrope_entry(seq_id, entry);
+                }
+            }
+            Some(VlmRuntimeRef::Hy4Flash(hy)) => {
+                if let (Some(entry), _) = snapshot.into_parts() {
+                    hy.install_mrope_entry(seq_id, entry);
                 }
             }
             _ => {}
@@ -697,6 +713,7 @@ impl LoadedModel {
             Some(VlmRuntimeRef::PaddleOcr(paddle)) => paddle.text_model.clear_mrope_state(),
             Some(VlmRuntimeRef::Ernie45MoeVl(ernie)) => ernie.text_model.clear_mrope_state(),
             Some(VlmRuntimeRef::HunyuanVl(hunyuan)) => hunyuan.text_model.clear_mrope_state(),
+            Some(VlmRuntimeRef::Hy4Flash(hy)) => hy.clear_mrope_state(),
             Some(VlmRuntimeRef::Gemma4(gemma4)) => gemma4.clear_per_layer_inputs_fallback(),
             Some(VlmRuntimeRef::Gemma4Unified(unified)) => {
                 unified.clear_per_layer_inputs_fallback();

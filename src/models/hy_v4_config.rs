@@ -135,6 +135,8 @@ pub struct HyV4Config {
     pub mlp_is_moe: Vec<bool>,
     pub swiglu_limit: Option<f32>,
     pub eos_token_ids: Vec<i32>,
+    /// Populated when `model_type` (or `text_config.model_type`) is `"hy_v4_flash"`.
+    pub flash: Option<super::flash::HyV4FlashConfig>,
 }
 
 impl HyV4Config {
@@ -146,6 +148,26 @@ impl HyV4Config {
     }
 
     fn from_value(value: serde_json::Value) -> Result<Self, String> {
+        if super::flash::HyV4FlashConfig::is_flash_value(&value) {
+            let fcfg = super::flash::HyV4FlashConfig::from_value(&value)?;
+            let text_val = value.get("text_config").unwrap_or(&value);
+            let mut base: ModelArgs = serde_json::from_value(text_val.clone())
+                .unwrap_or_else(|_| serde_json::from_value(serde_json::json!({})).unwrap());
+            base.hidden_size = fcfg.hidden_size;
+            base.num_hidden_layers = fcfg.num_hidden_layers;
+            base.vocab_size = fcfg.vocab_size;
+            return Ok(Self {
+                base,
+                hc_mult: fcfg.hc_mult,
+                hc_eps: fcfg.hc_eps,
+                hc_magnitude: fcfg.hc_magnitude,
+                indexer_types: vec![IndexerType::Full; fcfg.num_hidden_layers],
+                mlp_is_moe: fcfg.mlp_is_moe.clone(),
+                swiglu_limit: fcfg.swiglu_limit,
+                eos_token_ids: fcfg.eos_token_ids.clone(),
+                flash: Some(fcfg),
+            });
+        }
         let mut base: ModelArgs = serde_json::from_value(value.clone())
             .map_err(|e| format!("Failed to parse hy_v4 config: {e}"))?;
         let raw: RawExtras = serde_json::from_value(value)
@@ -275,6 +297,7 @@ impl HyV4Config {
             mlp_is_moe,
             swiglu_limit: raw.swiglu_limit.filter(|limit| *limit > 0.0),
             eos_token_ids,
+            flash: None,
         })
     }
 }

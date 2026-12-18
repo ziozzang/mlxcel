@@ -93,6 +93,7 @@ pub(crate) use block::hc_collapse;
 pub(crate) use config::{ModelArgs, ScoringFunc};
 pub(crate) use fakequant::fake_quant_fp8_ue8m0;
 pub(crate) use moe::V41Moe;
+pub(crate) use numpy_rng::Pcg64;
 pub(crate) use rope::V41Rope;
 pub(crate) use sanitize::{repack as repack_source_weight, split_o_a_groups};
 

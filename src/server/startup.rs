@@ -1401,7 +1401,12 @@ pub(crate) fn detect_model_media_support(model_path: &Path) -> ModelMediaSupport
     // towers cannot take audio still refuses on the worker, where the loaded
     // family is known; this boundary only separates "could in principle" from
     // "text-only".
-    let multimodal = crate::model_metadata::is_vlm_model_type(model_type);
+    let hy_v4_has_vision = model_type == ModelType::HyV4
+        && std::fs::read_to_string(model_path.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .is_some_and(|v| v.get("vision_config").is_some());
+    let multimodal = crate::model_metadata::is_vlm_model_type(model_type) || hy_v4_has_vision;
 
     // Video *and* audio in one request needs a merge path that scatters both
     // into a single token stream, which today is only the encoder-free Gemma 4
@@ -1439,7 +1444,7 @@ pub(crate) fn detect_model_media_support(model_path: &Path) -> ModelMediaSupport
     // parts (issue #3376). Refuse audio here, with the family's own reason,
     // before any clip is fetched. Inkling 1 (`InklingVLM`) has a real audio
     // tower and keeps `audio: multimodal`.
-    let no_audio_encoder = matches!(model_type, ModelType::Inkling2VLM);
+    let no_audio_encoder = matches!(model_type, ModelType::Inkling2VLM | ModelType::HyV4);
 
     ModelMediaSupport {
         image: multimodal,
