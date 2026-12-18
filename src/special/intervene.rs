@@ -305,6 +305,36 @@ pub struct InterveneReport {
     pub elapsed_ms: u64,
 }
 
+fn parse_zero_ablate_by_site(
+    raw_param_ids: &[String],
+) -> Result<HashMap<(usize, BranchSite), Vec<usize>>> {
+    let mut parsed: Vec<ParamId> = Vec::new();
+    for raw in raw_param_ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        parsed.extend(parse_param_ids(trimmed)?);
+    }
+    if parsed.is_empty() {
+        bail!("zero_ablate requires at least one valid `param_ids` entry");
+    }
+    let mut by_site: HashMap<(usize, BranchSite), Vec<usize>> = HashMap::new();
+    for pid in parsed {
+        if let Some(ch) = pid.channel {
+            by_site.entry((pid.layer, pid.site)).or_default().push(ch);
+        }
+    }
+    for chs in by_site.values_mut() {
+        chs.sort_unstable();
+        chs.dedup();
+    }
+    if by_site.is_empty() {
+        bail!("zero_ablate requires channel-addressed ParamIds like `22.attn#171`");
+    }
+    Ok(by_site)
+}
+
 pub fn execute_intervene(
     model: &LoadedModel,
     tokenizer: &MlxcelTokenizer,
@@ -374,21 +404,8 @@ pub fn execute_intervene(
             )
         }
         "zero_ablate" => {
-            let joined = req.param_ids.join(",");
-            let parsed: Vec<ParamId> = parse_param_ids(&joined)?;
-            if parsed.is_empty() {
-                bail!("zero_ablate requires at least one valid `param_ids` entry");
-            }
-            let mut by_site: HashMap<(usize, BranchSite), Vec<usize>> = HashMap::new();
-            for pid in parsed {
-                if let Some(ch) = pid.channel {
-                    by_site.entry((pid.layer, pid.site)).or_default().push(ch);
-                }
-            }
+            let by_site = parse_zero_ablate_by_site(&req.param_ids)?;
             let cnt = by_site.len();
-            if cnt == 0 {
-                bail!("zero_ablate requires channel-addressed ParamIds like `22.attn#171`");
-            }
             (InterveneOp::ZeroParamIds { by_site }, cnt)
         }
         "remove_subspace" => {
@@ -691,4 +708,38 @@ pub fn execute_diff_pair(
         mean_gus_proxy: mean_gus,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_ablate_parses_multiple_separate_and_multi_channel_param_ids() {
+        let multi = vec!["17.mlp#744".to_string(), "15.attn#455".to_string()];
+        let by_site = parse_zero_ablate_by_site(&multi).expect("two separate ParamIds should parse");
+        assert_eq!(by_site.len(), 2);
+        assert_eq!(by_site.get(&(17, BranchSite::Mlp)), Some(&vec![744]));
+        assert_eq!(by_site.get(&(15, BranchSite::Attn)), Some(&vec![455]));
+
+        let combined = vec![
+            "51.mlp#679,4546".to_string(),
+            "22.attn#171".to_string(),
+            "51.mlp#679,12".to_string(),
+        ];
+        let by_site2 =
+            parse_zero_ablate_by_site(&combined).expect("mixed single and multi-channel entries");
+        assert_eq!(by_site2.len(), 2);
+        assert_eq!(
+            by_site2.get(&(51, BranchSite::Mlp)),
+            Some(&vec![12, 679, 4546])
+        );
+        assert_eq!(by_site2.get(&(22, BranchSite::Attn)), Some(&vec![171]));
+    }
+
+    #[test]
+    fn zero_ablate_rejects_empty_or_site_only_param_ids() {
+        assert!(parse_zero_ablate_by_site(&[]).is_err());
+        assert!(parse_zero_ablate_by_site(&["22.attn".to_string()]).is_err());
+    }
 }
