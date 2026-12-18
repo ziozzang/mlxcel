@@ -434,7 +434,7 @@ impl LoadedProbeModel {
 }
 
 fn validate_output_file(path_str: &str) -> Result<std::fs::File> {
-    let p = Path::new(path_str);
+    let p = super::validate_special_output_path(path_str)?;
     if p.is_dir() {
         bail!("output path '{}' is a directory", p.display());
     }
@@ -444,7 +444,7 @@ fn validate_output_file(path_str: &str) -> Result<std::fs::File> {
     {
         bail!("output parent directory '{}' does not exist", parent.display());
     }
-    std::fs::File::create(p).with_context(|| format!("failed to create {}", p.display()))
+    std::fs::File::create(&p).with_context(|| format!("failed to create {}", p.display()))
 }
 
 fn pool_stage_to_vec(

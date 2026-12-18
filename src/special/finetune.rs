@@ -290,13 +290,18 @@ fn update_job<F: FnOnce(&mut FinetuneJob)>(job_id: &str, f: F) {
 }
 
 /// POST /v1/special/finetune
-pub async fn post_finetune(Json(req): Json<FinetuneRequest>) -> Response {
-    if req.adapter_name.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "adapter_name must not be empty" })),
-        )
-            .into_response();
+pub async fn post_finetune(Json(mut req): Json<FinetuneRequest>) -> Response {
+    match super::sanitize_adapter_basename(&req.adapter_name) {
+        Ok(clean) => {
+            req.adapter_name = clean.to_string();
+        }
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -408,13 +413,14 @@ fn run_finetune_job(job_id: String, req: FinetuneRequest) {
     update_job(&job_id, |j| j.status = FinetuneStatus::Running);
 
     let result: anyhow::Result<(PathBuf, serde_json::Value, u64)> = (|| {
+        let safe_name = super::sanitize_adapter_basename(&req.adapter_name)?;
         let out_dir = adapters_output_dir();
         std::fs::create_dir_all(&out_dir)?;
         let ext = match req.module_type {
             AdapterKind::PleOverlay => "ple",
             AdapterKind::Rank2Diff | AdapterKind::PersonaCartridge => "safetensors",
         };
-        let artifact_path = out_dir.join(format!("{}.{ext}", req.adapter_name));
+        let artifact_path = out_dir.join(format!("{safe_name}.{ext}"));
         let spec_path = out_dir.join(format!("{job_id}.spec.json"));
         let metrics_path = out_dir.join(format!("{job_id}.metrics.json"));
 

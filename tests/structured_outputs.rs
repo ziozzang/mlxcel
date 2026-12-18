@@ -409,6 +409,8 @@ fn end_to_end_constrained_chat_completion_emits_schema_conforming_json() {
         admission_notification: None,
         count_prompt_only: false,
         model_reasoning_effort: None,
+        special_profile: None,
+        decoding_policy: None,
     };
 
     let result = provider

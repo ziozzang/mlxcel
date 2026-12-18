@@ -197,3 +197,145 @@ pub fn run_one_background_training_tick(
         (false, false) => {}
     }
 }
+
+/// Returns `true` when `MLXCEL_DISABLE_SPECIAL_API` is set to `"1"`, `"true"`, or `"yes"`.
+pub fn is_special_api_disabled() -> bool {
+    std::env::var("MLXCEL_DISABLE_SPECIAL_API")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Validate a user-supplied adapter or artifact basename (no directory separators,
+/// no `..`, no leading `.`, and restricted to `[A-Za-z0-9._-]`).
+pub fn sanitize_adapter_basename(raw: &str) -> anyhow::Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("adapter_name must not be empty");
+    }
+    if trimmed.len() > 128 {
+        anyhow::bail!("adapter_name exceeds 128 characters");
+    }
+    if trimmed.starts_with('.') || trimmed.contains("..") {
+        anyhow::bail!("invalid adapter_name '{trimmed}': leading '.' and '..' are forbidden");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        anyhow::bail!(
+            "invalid adapter_name '{trimmed}': only ASCII alphanumeric, '_', '-', and '.' are allowed"
+        );
+    }
+    Ok(trimmed)
+}
+
+/// Validate a user-supplied output dump file path from `/v1/special/*` endpoints,
+/// rejecting `..` parent-directory traversal, NUL bytes, hidden dotfile/dotdir segments
+/// (`.ssh`, `.git`, `.env`, etc.), system directories, and paths outside
+/// `MLXCEL_SPECIAL_OUTPUT_DIR` when that root is configured.
+pub fn validate_special_output_path(raw: &str) -> anyhow::Result<std::path::PathBuf> {
+    use std::path::{Component, Path, PathBuf};
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("output path must not be empty");
+    }
+    if trimmed.contains('\0') {
+        anyhow::bail!("output path contains NUL byte");
+    }
+    let path = Path::new(trimmed);
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                anyhow::bail!("path traversal ('..') is forbidden in special output path '{trimmed}'");
+            }
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.starts_with('.') {
+                    anyhow::bail!(
+                        "hidden dotfile/dotdir segment '{s}' is forbidden in special output path"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let resolved: PathBuf = if path.is_absolute() {
+        path.to_path_buf()
+    } else if path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        finetune::adapters_output_dir().join(path)
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+
+    const FORBIDDEN_PREFIXES: &[&str] = &[
+        "/etc", "/bin", "/sbin", "/usr", "/System", "/Library", "/boot", "/proc", "/sys", "/dev",
+        "/root", "/private/etc",
+    ];
+    let resolved_str = resolved.to_string_lossy();
+    for prefix in FORBIDDEN_PREFIXES {
+        if resolved_str == *prefix
+            || resolved_str
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            anyhow::bail!("writing under system directory '{prefix}' is forbidden");
+        }
+    }
+
+    if let Ok(allowed_root) = std::env::var("MLXCEL_SPECIAL_OUTPUT_DIR") {
+        let root_trim = allowed_root.trim();
+        if !root_trim.is_empty() {
+            let root = std::fs::canonicalize(root_trim)
+                .unwrap_or_else(|_| PathBuf::from(root_trim));
+            let check_parent = resolved
+                .parent()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .unwrap_or_else(|| {
+                    resolved
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf()
+                });
+            if !check_parent.starts_with(&root) {
+                anyhow::bail!(
+                    "output path '{}' is outside configured MLXCEL_SPECIAL_OUTPUT_DIR '{}'",
+                    resolved.display(),
+                    root.display()
+                );
+            }
+        }
+    }
+
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod path_security_tests {
+    use super::{sanitize_adapter_basename, validate_special_output_path};
+
+    #[test]
+    fn rejects_traversal_and_separators_in_adapter_basename() {
+        assert!(sanitize_adapter_basename("clean_adapter-v1.2").is_ok());
+        assert!(sanitize_adapter_basename("").is_err());
+        assert!(sanitize_adapter_basename("../escape").is_err());
+        assert!(sanitize_adapter_basename("a/../b").is_err());
+        assert!(sanitize_adapter_basename("sub/name").is_err());
+        assert!(sanitize_adapter_basename("sub\\name").is_err());
+        assert!(sanitize_adapter_basename(".hidden").is_err());
+    }
+
+    #[test]
+    fn rejects_parent_traversal_dotfiles_and_system_dirs_in_output_paths() {
+        assert!(validate_special_output_path("/tmp/mlxcel_probe_out.bin").is_ok());
+        assert!(validate_special_output_path("probe_dump.bin").is_ok());
+        assert!(validate_special_output_path("../escape.bin").is_err());
+        assert!(validate_special_output_path("/tmp/../etc/passwd").is_err());
+        assert!(validate_special_output_path("/tmp/.ssh/authorized_keys").is_err());
+        assert!(validate_special_output_path("/etc/hosts").is_err());
+        assert!(validate_special_output_path("/usr/local/bin/pwn").is_err());
+    }
+}

@@ -588,6 +588,7 @@ mod tests {
 
     #[test]
     fn parse_single_multi_and_uri_param_ids() {
+        let prev_geom = geometry_lock().write().ok().and_then(|mut g| g.take());
         let one = parse_param_ids("51.mlp#679").unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].layer, 51);
@@ -613,5 +614,8 @@ mod tests {
         let whole = parse_param_ids("layers.22.attn").unwrap();
         assert_eq!(whole[0].channel, None);
         assert_eq!(whole[0].short_id(), "22.attn");
+        if let Ok(mut g) = geometry_lock().write() {
+            *g = prev_geom;
+        }
     }
 }

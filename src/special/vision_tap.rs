@@ -79,14 +79,24 @@ fn dump_path_slot() -> &'static Mutex<Option<String>> {
     VISION_PREFILL_DUMP_PATH.get_or_init(|| Mutex::new(None))
 }
 
-pub fn set_dump_prefill_bin_path(path: Option<String>) {
-    let clean = path.filter(|s| !s.trim().is_empty());
+pub fn set_dump_prefill_bin_path(path: Option<String>) -> anyhow::Result<()> {
+    let clean = match path.filter(|s| !s.trim().is_empty()) {
+        Some(raw) => {
+            let safe = super::validate_special_output_path(&raw)?;
+            if let Some(parent) = safe.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::File::create(&safe)?;
+            Some(safe.to_string_lossy().to_string())
+        }
+        None => None,
+    };
     let active = clean.is_some();
-    if let Some(ref p) = clean {
-        let _ = std::fs::File::create(p);
-    }
     *dump_path_slot().lock().unwrap() = clean;
     VISION_PREFILL_DUMP_ACTIVE.store(active, Ordering::Release);
+    Ok(())
 }
 
 #[inline]

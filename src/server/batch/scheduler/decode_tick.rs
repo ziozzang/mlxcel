@@ -335,97 +335,114 @@ impl BatchScheduler {
         let decode_dynamics = batch_special
             .as_deref()
             .and_then(|p| p.decode_dynamics.clone());
-        if has_monitors {
-            let sample_now = seq_ids.first().is_none_or(|&s_id| {
-                crate::special::dynamics::should_sample_decode_monitors(
-                    s_id,
-                    decode_dynamics.as_deref(),
-                )
-            });
-            crate::special::monitor::reset_decode_trace_sampled(sample_now);
-        }
-        if let Some(&first_seq) = seq_ids.first() {
-            crate::special::dynamics::activate_for_sequence(first_seq, decode_dynamics.as_deref());
-        } else {
-            crate::special::dynamics::set_current_dynamics_override(None);
-        }
         crate::special::set_active_profile(batch_special.clone());
         self.ensure_lora_applied(batch_lora.as_ref());
         self.batch_observability.record_decode_step(seq_ids.len());
 
-        // Lookahead async_eval pipeline (issue #632). Eligible batches overlap
-        // the next forward with the current tick's host bookkeeping; anything
-        // outside the narrow eligibility window (see `lookahead_params`) runs
-        // the untouched synchronous path. `run_decode_tick` owns the state
-        // machine and always leaves the caches in the synchronous-decode
-        // invariant on any teardown, so the fallback is bit-exact.
-        self.run_decode_tick(seq_ids);
-        if has_monitors
-            && let Some(&first_seq) = seq_ids.first()
-        {
-            if let Some((monitor_name, _block_text)) = crate::special::monitor::finalize_pass(
-                first_seq,
-                batch_special.as_deref(),
-                "decode",
-            ) {
-                tracing::info!(
-                    seq_id = %first_seq,
-                    monitor = %monitor_name,
-                    "activation monitor triggered during decode; finishing sequence early"
+        // Thread-local activation monitors and LIF decode dynamics inspect row 0,
+        // so when `B > 1` on a monitored / dynamic profile, run each sequence as
+        // its own 1-row step so every concurrent request receives independent
+        // telemetry, blocking, and LIF membrane updates.
+        let run_seq_slices: Vec<&[SequenceId]> =
+            if (has_monitors || decode_dynamics.is_some()) && seq_ids.len() > 1 {
+                seq_ids.iter().map(std::slice::from_ref).collect()
+            } else {
+                vec![seq_ids]
+            };
+
+        for slice_ids in run_seq_slices {
+            if has_monitors {
+                let sample_now = slice_ids.first().is_none_or(|&s_id| {
+                    crate::special::dynamics::should_sample_decode_monitors(
+                        s_id,
+                        decode_dynamics.as_deref(),
+                    )
+                });
+                crate::special::monitor::reset_decode_trace_sampled(sample_now);
+            }
+            if let Some(&first_seq) = slice_ids.first() {
+                crate::special::dynamics::activate_for_sequence(
+                    first_seq,
+                    decode_dynamics.as_deref(),
                 );
-                if let Some(mut rows) = self.active_batch.get_rows_mut(&[first_seq])
-                    && let Some(seq) = rows.first_mut()
-                {
-                    let _ = seq
-                        .state
-                        .transition_to(SequenceState::Finished(FinishReason::Stop));
+            } else {
+                crate::special::dynamics::set_current_dynamics_override(None);
+            }
+
+            // Lookahead async_eval pipeline (issue #632). Eligible batches overlap
+            // the next forward with the current tick's host bookkeeping; anything
+            // outside the narrow eligibility window (see `lookahead_params`) runs
+            // the untouched synchronous path. `run_decode_tick` owns the state
+            // machine and always leaves the caches in the synchronous-decode
+            // invariant on any teardown, so the fallback is bit-exact.
+            self.run_decode_tick(slice_ids);
+            if has_monitors
+                && let Some(&first_seq) = slice_ids.first()
+            {
+                if let Some((monitor_name, _block_text)) = crate::special::monitor::finalize_pass(
+                    first_seq,
+                    batch_special.as_deref(),
+                    "decode",
+                ) {
+                    tracing::info!(
+                        seq_id = %first_seq,
+                        monitor = %monitor_name,
+                        "activation monitor triggered during decode; finishing sequence early"
+                    );
+                    if let Some(mut rows) = self.active_batch.get_rows_mut(&[first_seq])
+                        && let Some(seq) = rows.first_mut()
+                    {
+                        let _ = seq
+                            .state
+                            .transition_to(SequenceState::Finished(FinishReason::Stop));
+                    }
                 }
             }
-        }
-        if let Some(ref dyn_ctrl) = decode_dynamics
-            && let Some(&first_seq) = seq_ids.first()
-        {
-            let (in_think_tokens, past_think_close) = self
-                .active_batch
-                .get(first_seq)
-                .map(|seq| {
-                    let in_cnt = seq.thinking.in_block_count as usize;
-                    let closed = seq.thinking.token_ids.is_some()
-                        && seq.thinking.phase
-                            == crate::server::thinking_budget::ThinkingPhase::Closed;
-                    (in_cnt, closed)
-                })
-                .unwrap_or((0, false));
-            let latest = crate::special::monitor::peek_sequence_report(first_seq);
-            let live_mons = crate::special::monitor::peek_live_monitors(first_seq);
-            if let Some(upd) = crate::special::dynamics::step_after_decode(
-                first_seq,
-                dyn_ctrl,
-                latest.as_deref(),
-                live_mons.as_ref(),
-                in_think_tokens,
-                past_think_close,
-            ) {
-                if (upd.override_temp.is_some() || upd.force_close_thinking)
-                    && let Some(mut rows) = self.active_batch.get_rows_mut(&[first_seq])
-                    && let Some(seq) = rows.first_mut()
-                {
-                    if let Some(new_t) = upd.override_temp {
-                        seq.sampling.temperature = new_t;
-                    }
-                    if upd.force_close_thinking
-                        && let Some(ref flag) = seq.thinking.force_end
+            if let Some(ref dyn_ctrl) = decode_dynamics
+                && let Some(&first_seq) = slice_ids.first()
+            {
+                let (in_think_tokens, past_think_close) = self
+                    .active_batch
+                    .get(first_seq)
+                    .map(|seq| {
+                        let in_cnt = seq.thinking.in_block_count as usize;
+                        let closed = seq.thinking.token_ids.is_some()
+                            && seq.thinking.phase
+                                == crate::server::thinking_budget::ThinkingPhase::Closed;
+                        (in_cnt, closed)
+                    })
+                    .unwrap_or((0, false));
+                let latest = crate::special::monitor::peek_sequence_report(first_seq);
+                let live_mons = crate::special::monitor::peek_live_monitors(first_seq);
+                if let Some(upd) = crate::special::dynamics::step_after_decode(
+                    first_seq,
+                    dyn_ctrl,
+                    latest.as_deref(),
+                    live_mons.as_ref(),
+                    in_think_tokens,
+                    past_think_close,
+                ) {
+                    if (upd.override_temp.is_some() || upd.force_close_thinking)
+                        && let Some(mut rows) = self.active_batch.get_rows_mut(&[first_seq])
+                        && let Some(seq) = rows.first_mut()
                     {
-                        flag.store(true, std::sync::atomic::Ordering::Release);
+                        if let Some(new_t) = upd.override_temp {
+                            seq.sampling.temperature = new_t;
+                        }
+                        if upd.force_close_thinking
+                            && let Some(ref flag) = seq.thinking.force_end
+                        {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
                     }
+                    tracing::debug!(
+                        seq_id = %first_seq,
+                        phase = %upd.phase,
+                        membrane_s = upd.membrane_s,
+                        scale_mult = upd.scale_mult,
+                        "decode_dynamics state advanced"
+                    );
                 }
-                tracing::debug!(
-                    seq_id = %first_seq,
-                    phase = %upd.phase,
-                    membrane_s = upd.membrane_s,
-                    scale_mult = upd.scale_mult,
-                    "decode_dynamics state advanced"
-                );
             }
         }
         crate::special::dynamics::set_current_dynamics_override(None);

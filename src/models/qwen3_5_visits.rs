@@ -70,15 +70,35 @@ impl Qwen35Model {
         starts: impl FnOnce() -> Vec<i32>,
         mut run: impl FnMut(usize, &Qwen35DecoderLayer, &MlxArray) -> UniquePtr<MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        let phys_total = self.layers.len();
+        let dyn_schedule = crate::special::active_layer_schedule(phys_total);
+        let mut mhc_state = if dyn_schedule.is_some() {
+            crate::special::pseudo_mhc::PseudoMhcState::from_active(phys_total)
+        } else {
+            None
+        };
+        let plan: &[usize] = match dyn_schedule.as_deref() {
+            Some(sched) if sched.len() == visits => sched,
+            _ => &self.execution_plan,
+        };
         let mut boundary = self
             .boundary
             .as_ref()
             .map(|boundary| boundary.begin(starts(), mlxcel_core::array_shape(&h)[1]));
-        for (visit, layer) in self.visit_layers().enumerate().take(visits) {
+        for (visit, &phys_idx) in plan.iter().enumerate().take(visits) {
+            let _layer_guard =
+                crate::special::rank2_adapter::enter_layer_visit(visit, phys_idx, phys_total);
+            let layer = &self.layers[phys_idx];
             if let Some(injected) = boundary.as_mut().and_then(|pass| pass.apply(visit, &h)) {
                 h = injected;
             }
             h = run(visit, layer, &h);
+            if let Some(ref mut mhc) = mhc_state {
+                h = mhc.after_visit(visit, h);
+            }
+            if crate::special::layer_embed::after_layer_visit(visit, &h) {
+                break;
+            }
         }
         h
     }
@@ -138,7 +158,13 @@ impl Qwen35Model {
     /// which sizes the prefill mask; 0 when there is none or the cache vector
     /// is shorter.
     pub(super) fn fa_offset<C>(&self, caches: &[C], offset: impl Fn(&C) -> i32) -> i32 {
-        self.fa_visit
+        let visit_idx = match crate::special::active_layer_schedule(self.layers.len()) {
+            Some(sched) if sched.len() == caches.len() => {
+                sched.iter().position(|&p| !self.layers[p].is_linear)
+            }
+            _ => self.fa_visit,
+        };
+        visit_idx
             .and_then(|visit| caches.get(visit))
             .map_or(0, offset)
     }

@@ -517,7 +517,8 @@ pub fn current_layer_visit_info() -> Option<(usize, usize, usize, usize)> {
 
 #[inline]
 pub fn is_any_hook_active() -> bool {
-    crate::special::scanner::is_active()
+    crate::special::vision_tap::is_prefill_dump_active()
+        || crate::special::scanner::is_active()
         || crate::special::intervene::is_active()
         || crate::special::heretic_trainer::is_active()
         || crate::special::moderation::is_any_hook_active()

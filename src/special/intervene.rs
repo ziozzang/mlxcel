@@ -11,7 +11,7 @@
 //!    and composite `GUS` Genuine Understanding proxy).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
@@ -58,12 +58,37 @@ enum InterveneOp {
 
 thread_local! {
     static INTERVENE_STATE: RefCell<Option<InterveneOp>> = const { RefCell::new(None) };
+    static INTERVENE_HITS: RefCell<HashSet<(usize, BranchSite)>> = RefCell::new(HashSet::new());
+    static INTERVENE_RUNTIME_ERR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn record_intervene_hit(visit_idx: usize, site: BranchSite) {
+    INTERVENE_HITS.with(|h| {
+        h.borrow_mut().insert((visit_idx, site));
+    });
+}
+
+fn record_intervene_err(msg: String) {
+    INTERVENE_RUNTIME_ERR.with(|e| {
+        let mut slot = e.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(msg);
+        }
+    });
+}
+
+fn take_intervene_telemetry() -> (HashSet<(usize, BranchSite)>, Option<String>) {
+    let hits = INTERVENE_HITS.with(|h| h.borrow().clone());
+    let err = INTERVENE_RUNTIME_ERR.with(|e| e.borrow_mut().take());
+    (hits, err)
 }
 
 struct InterveneGuard;
 
 impl InterveneGuard {
     fn install(op: InterveneOp) -> Self {
+        INTERVENE_HITS.with(|h| h.borrow_mut().clear());
+        INTERVENE_RUNTIME_ERR.with(|e| *e.borrow_mut() = None);
         INTERVENE_STATE.with(|s| *s.borrow_mut() = Some(op));
         INTERVENE_HOOK_ACTIVE.store(true, Ordering::Release);
         Self
@@ -74,6 +99,8 @@ impl Drop for InterveneGuard {
     fn drop(&mut self) {
         INTERVENE_HOOK_ACTIVE.store(false, Ordering::Release);
         INTERVENE_STATE.with(|s| *s.borrow_mut() = None);
+        INTERVENE_HITS.with(|h| h.borrow_mut().clear());
+        INTERVENE_RUNTIME_ERR.with(|e| *e.borrow_mut() = None);
     }
 }
 
@@ -114,6 +141,11 @@ pub fn intercept_branch(
             } => {
                 let src_vec = vectors.get(&(visit_idx, site))?;
                 if src_vec.len() != h {
+                    record_intervene_err(format!(
+                        "full_rank_patch dimension mismatch at {visit_idx}.{}: vector len {} != hidden_size {h}",
+                        site.as_str(),
+                        src_vec.len()
+                    ));
                     return None;
                 }
                 let seq_len = if shape.len() == 3 { shape[1] } else { shape[0] };
@@ -141,6 +173,7 @@ pub fn intercept_branch(
                 for c in 0..h {
                     host[start + c] = inv * host[start + c] + a * src_vec[c];
                 }
+                record_intervene_hit(visit_idx, site);
                 let patched_f32 = mlxcel_core::from_slice_f32(&host, &shape);
                 Some(mlxcel_core::astype(&patched_f32, orig_dtype))
             }
@@ -151,10 +184,16 @@ pub fn intercept_branch(
                 }
                 let mut mask = vec![1.0f32; h];
                 for &ch in channels {
-                    if ch < h {
-                        mask[ch] = 0.0;
+                    if ch >= h {
+                        record_intervene_err(format!(
+                            "zero_ablate channel #{ch} at {visit_idx}.{} exceeds model hidden_size {h}",
+                            site.as_str()
+                        ));
+                        return None;
                     }
+                    mask[ch] = 0.0;
                 }
+                record_intervene_hit(visit_idx, site);
                 let mask_shape = if shape.len() == 3 {
                     vec![1, 1, h as i32]
                 } else {
@@ -170,15 +209,25 @@ pub fn intercept_branch(
                     return None;
                 }
                 let mut out = mlxcel_core::astype(branch, dtype::FLOAT32);
+                let mut applied_any = false;
                 for u in dirs {
                     if u.len() != h {
-                        continue;
+                        record_intervene_err(format!(
+                            "remove_subspace direction len {} at {visit_idx}.{} != model hidden_size {h}",
+                            u.len(),
+                            site.as_str()
+                        ));
+                        return None;
                     }
                     let u_col = mlxcel_core::from_slice_f32(u, &[h as i32, 1]);
                     let u_row = mlxcel_core::from_slice_f32(u, &[1, h as i32]);
                     let proj = mlxcel_core::matmul(&out, &u_col);
                     let comp = mlxcel_core::matmul(&proj, &u_row);
                     out = mlxcel_core::subtract(&out, &comp);
+                    applied_any = true;
+                }
+                if applied_any {
+                    record_intervene_hit(visit_idx, site);
                 }
                 Some(mlxcel_core::astype(&out, orig_dtype))
             }
@@ -350,7 +399,13 @@ pub fn execute_intervene(
     let tgt_toks = encode_prompt(tokenizer, &req.target_prompt, req.no_think, None, req.raw_mode)?;
 
     // 1. Clean BASE pass (first-token logits + greedy decode)
-    let prev_prof = super::current_profile();
+    struct ProfileRestoreGuard(Option<std::sync::Arc<super::ResolvedProfile>>);
+    impl Drop for ProfileRestoreGuard {
+        fn drop(&mut self) {
+            super::set_active_profile(self.0.take());
+        }
+    }
+    let _prof_guard = ProfileRestoreGuard(super::current_profile());
     super::set_active_profile(None);
     let base_logits = forward_last_logits_vec(model, &tgt_toks)?;
     let (base_text, base_tokens, base_top_probs, _, _) = greedy_generate_with_first_probs(
@@ -363,12 +418,16 @@ pub fn execute_intervene(
     )?;
 
     // 2. Build requested intervention op
-    let mut target_sites: Vec<(usize, BranchSite)> = req
-        .sites
-        .iter()
-        .filter_map(|s| parse_site_spec(s))
-        .collect();
+    let mut target_sites: Vec<(usize, BranchSite)> = Vec::new();
+    for s in &req.sites {
+        let parsed = parse_site_spec(s)
+            .ok_or_else(|| anyhow::anyhow!("invalid site specification '{s}'"))?;
+        target_sites.push(parsed);
+    }
     if let Some([lo, hi]) = req.layer_band {
+        if lo > hi {
+            bail!("invalid layer_band [{lo}, {hi}]: start exceeds end");
+        }
         for l in lo..=hi {
             target_sites.push((l, BranchSite::Attn));
             target_sites.push((l, BranchSite::Mlp));
@@ -377,7 +436,7 @@ pub fn execute_intervene(
     target_sites.sort_by_key(|&(l, s)| (l, s.as_str()));
     target_sites.dedup();
 
-    let (op, sites_intervened) = match req.mode.as_str() {
+    let (op, expected_sites): (InterveneOp, Vec<(usize, BranchSite)>) = match req.mode.as_str() {
         "full_rank_patch" | "patchscope" => {
             let src_prompt = req
                 .source_prompt
@@ -387,32 +446,42 @@ pub fn execute_intervene(
             let src_acts = collect_prompt_activations(model, &src_toks)?;
             let mut vectors = HashMap::new();
             if target_sites.is_empty() {
-                // Default to all captured sites if none specified
                 vectors = src_acts;
             } else {
+                let mut missing_src = Vec::new();
                 for key in &target_sites {
                     if let Some(v) = src_acts.get(key) {
                         vectors.insert(*key, v.clone());
+                    } else {
+                        missing_src.push(format!("{}.{}", key.0, key.1.as_str()));
                     }
+                }
+                if !missing_src.is_empty() {
+                    bail!(
+                        "full_rank_patch requested site(s) out of range: {}",
+                        missing_src.join(", ")
+                    );
                 }
             }
             if vectors.is_empty() {
                 bail!("full_rank_patch matched 0 source activation sites");
             }
-            let cnt = vectors.len();
+            let mut exp: Vec<(usize, BranchSite)> = vectors.keys().copied().collect();
+            exp.sort_by_key(|&(l, s)| (l, s.as_str()));
             (
                 InterveneOp::FullRankPatch {
                     vectors,
                     blend_alpha: req.blend_alpha,
                     patch_decode: req.patch_decode,
                 },
-                cnt,
+                exp,
             )
         }
         "zero_ablate" => {
             let by_site = parse_zero_ablate_by_site(&req.param_ids)?;
-            let cnt = by_site.len();
-            (InterveneOp::ZeroParamIds { by_site }, cnt)
+            let mut exp: Vec<(usize, BranchSite)> = by_site.keys().copied().collect();
+            exp.sort_by_key(|&(l, s)| (l, s.as_str()));
+            (InterveneOp::ZeroParamIds { by_site }, exp)
         }
         "remove_subspace" => {
             if req.adapters.is_empty() {
@@ -473,18 +542,45 @@ pub fn execute_intervene(
                     }
                 }
             }
-            let cnt = by_site.len();
-            if cnt == 0 {
+            if by_site.is_empty() {
                 bail!("remove_subspace found 0 matching sites");
             }
-            (InterveneOp::RemoveSubspace { by_site }, cnt)
+            let mut exp: Vec<(usize, BranchSite)> = by_site.keys().copied().collect();
+            exp.sort_by_key(|&(l, s)| (l, s.as_str()));
+            (InterveneOp::RemoveSubspace { by_site }, exp)
         }
         other => bail!("unknown intervene mode '{other}' (expected full_rank_patch | zero_ablate | remove_subspace)"),
     };
 
-    // 3. Intervened pass (first-token logits + greedy decode)
+    // 3. Intervened pass (first-token logits + greedy decode) with runtime hit verification
     let _guard = InterveneGuard::install(op);
     let int_logits = forward_last_logits_vec(model, &tgt_toks)?;
+    let (hit_sites, runtime_err) = take_intervene_telemetry();
+    if let Some(err) = runtime_err {
+        bail!("{err}");
+    }
+    let sites_intervened = hit_sites.len();
+    if sites_intervened == 0 {
+        bail!(
+            "intervene ({}) intercepted 0 runtime residual-branch taps (requested {} site(s)); verify layer indices and model hook wiring",
+            req.mode,
+            expected_sites.len()
+        );
+    }
+    let missing_sites: Vec<String> = expected_sites
+        .iter()
+        .filter(|k| !hit_sites.contains(k))
+        .map(|&(l, s)| format!("{l}.{}", s.as_str()))
+        .collect();
+    if !missing_sites.is_empty() {
+        bail!(
+            "intervene ({}) requested site(s) were not reached during forward pass: {} (intercepted {}/{})",
+            req.mode,
+            missing_sites.join(", "),
+            sites_intervened,
+            expected_sites.len()
+        );
+    }
     let (intervened_text, intervened_tokens, intervened_top_probs, _, _) =
         greedy_generate_with_first_probs(
             model,
@@ -494,8 +590,10 @@ pub fn execute_intervene(
             req.top_logprobs,
             false,
         )?;
+    if let (_, Some(err)) = take_intervene_telemetry() {
+        bail!("{err}");
+    }
     drop(_guard);
-    super::set_active_profile(prev_prof);
 
     let kl = kl_divergence_from_logits(&int_logits, &base_logits);
     let top1_flipped = base_top_probs.first().map(|x| x.token_id)
@@ -747,5 +845,100 @@ mod tests {
     fn zero_ablate_rejects_empty_or_site_only_param_ids() {
         assert!(parse_zero_ablate_by_site(&[]).is_err());
         assert!(parse_zero_ablate_by_site(&["22.attn".to_string()]).is_err());
+    }
+
+    #[test]
+    fn qwen35_zero_ablate_hits_runtime_visits_produces_nonzero_kl_and_rejects_oob() {
+        let _mlx_guard = crate::models::embedding_test_support::mlx_test_guard();
+        let (mut weights, config) =
+            crate::models::qwen3_5_tests::two_layer_weights_and_config(260);
+        // Replace tiny 0.01 synthetic weights (whose 3-matmul product is ~1e-5) with O(1)
+        // signed weights so residual-branch ablation produces a substantial logit shift.
+        for (idx, arr) in weights.values_mut().enumerate() {
+            let sh = mlxcel_core::array_shape(arr);
+            let n: usize = sh.iter().map(|&d| d as usize).product();
+            let vals: Vec<f32> = (0..n)
+                .map(|i| (((i * 37 + idx * 13 + 5) % 23) as f32 - 11.0) * 0.12)
+                .collect();
+            *arr = mlxcel_core::from_slice_f32(&vals, &sh);
+        }
+        let qwen = crate::models::Qwen35Model::from_weights(&weights, &config)
+            .expect("build O(1) two-layer Qwen35Model");
+        let loaded = LoadedModel::Qwen35(qwen);
+        let tokenizer = MlxcelTokenizer::stub_all_byte_fallback();
+
+        // 1. Valid multi-ParamId zero_ablate on Qwen3.5 hits both visits and produces KL > 0
+        let req = InterveneRequest {
+            mode: "zero_ablate".to_string(),
+            target_prompt: "Hello world".to_string(),
+            source_prompt: None,
+            sites: Vec::new(),
+            layer_band: None,
+            blend_alpha: 1.0,
+            patch_decode: false,
+            param_ids: vec![
+                "0.attn#0,1,2,3".to_string(),
+                "1.mlp#0,1,2,3".to_string(),
+            ],
+            adapters: Vec::new(),
+            max_tokens: 2,
+            top_logprobs: 4,
+            no_think: true,
+            raw_mode: true,
+        };
+        let rep = execute_intervene(&loaded, &tokenizer, &req)
+            .expect("Qwen3.5 zero_ablate must intercept runtime visits");
+        assert_eq!(rep.sites_intervened, 2);
+        assert!(
+            rep.first_token_kl > 0.0,
+            "expected non-zero KL on Qwen3.5 zero_ablate, got {}",
+            rep.first_token_kl
+        );
+
+        // 2. Out-of-range layer index must return Err instead of silent HTTP 200 / KL 0
+        let mut oob_layer = req.clone();
+        oob_layer.param_ids = vec!["0.attn#0".to_string(), "99.mlp#0".to_string()];
+        let err_layer = execute_intervene(&loaded, &tokenizer, &oob_layer)
+            .expect_err("out-of-range layer 99 must fail");
+        assert!(
+            err_layer.to_string().contains("99.mlp"),
+            "unexpected error: {err_layer}"
+        );
+
+        // 3. Out-of-range channel index must return Err instead of silent no-op
+        let mut oob_chan = req;
+        oob_chan.param_ids = vec!["0.attn#99999".to_string()];
+        let err_chan = execute_intervene(&loaded, &tokenizer, &oob_chan)
+            .expect_err("out-of-range channel 99999 must fail");
+        assert!(
+            err_chan.to_string().contains("exceeds model hidden_size"),
+            "unexpected error: {err_chan}"
+        );
+
+        // 4. Scanner activation collection & dynamic layer_loops also fire on Qwen3.5
+        let toks = super::super::scanner::encode_prompt(&tokenizer, "Hello world", true, None, true)
+            .expect("encode");
+        let acts = super::super::scanner::collect_prompt_activations(&loaded, &toks)
+            .expect("Qwen3.5 scanner activations");
+        assert_eq!(acts.len(), 4, "2 layers x (attn, mlp) = 4 tapped sites");
+
+        let loop_spec = vec![crate::special::LayerLoopSpec {
+            start: 0,
+            end: 2,
+            repeats: 2,
+            mhc_beta: None,
+            mhc_mode: None,
+            sharpen_eps: None,
+            sharpen_gain: None,
+        }];
+        let _loop_guard =
+            crate::special::enter_layer_loops_override(Some(std::sync::Arc::new(loop_spec)));
+        let looped_acts = super::super::scanner::collect_prompt_activations(&loaded, &toks)
+            .expect("Qwen3.5 looped activations");
+        assert_eq!(
+            looped_acts.len(),
+            8,
+            "2 layers x 2 repeats x (attn, mlp) = 8 tapped visit sites"
+        );
     }
 }
