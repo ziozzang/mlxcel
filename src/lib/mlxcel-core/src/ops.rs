@@ -189,3 +189,81 @@ pub fn wht_scaled(x: &ffi::MlxArray, scale: f32) -> UniquePtr<ffi::MlxArray> {
     );
     ffi::hadamard_transform_scaled(x, scale)
 }
+
+type VjpLossFn = unsafe extern "C" fn(
+    primal: *const ffi::MlxArray,
+    ctx: *mut std::ffi::c_void,
+) -> *mut ffi::MlxArray;
+
+unsafe extern "C" {
+    fn mlxcel_vjp_scalar_1(
+        primal: *const ffi::MlxArray,
+        loss_fn: VjpLossFn,
+        ctx: *mut std::ffi::c_void,
+        out_loss: *mut *mut ffi::MlxArray,
+        out_grad: *mut *mut ffi::MlxArray,
+        err_buf: *mut std::ffi::c_char,
+        err_cap: usize,
+    ) -> i32;
+}
+
+/// Compute `(loss, d(loss)/d(primal))` using MLX's native C++ reverse-mode
+/// automatic differentiation (`mlx::core::vjp`).
+///
+/// The closure `f` receives a traced view of `primal` and must return a scalar
+/// float32 MLX array representing the loss (built purely from lazy MLX ops
+/// without calling `eval` on intermediate traced tensors).
+pub fn value_and_grad_1<F>(
+    primal: &ffi::MlxArray,
+    mut f: F,
+) -> Result<(UniquePtr<ffi::MlxArray>, UniquePtr<ffi::MlxArray>), String>
+where
+    F: FnMut(&ffi::MlxArray) -> UniquePtr<ffi::MlxArray>,
+{
+    unsafe extern "C" fn trampoline<F>(
+        primal: *const ffi::MlxArray,
+        ctx: *mut std::ffi::c_void,
+    ) -> *mut ffi::MlxArray
+    where
+        F: FnMut(&ffi::MlxArray) -> UniquePtr<ffi::MlxArray>,
+    {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `ctx` points to `f` on the caller stack for the duration
+            // of `mlxcel_vjp_scalar_1`, and `primal` is a valid C++ `MlxArray`.
+            let closure = unsafe { &mut *(ctx as *mut F) };
+            let primal_ref = unsafe { &*primal };
+            let loss = closure(primal_ref);
+            loss.into_raw()
+        }));
+        result.unwrap_or(std::ptr::null_mut())
+    }
+
+    let mut out_loss: *mut ffi::MlxArray = std::ptr::null_mut();
+    let mut out_grad: *mut ffi::MlxArray = std::ptr::null_mut();
+    let mut err_buf = [0u8; 512];
+    let rc = unsafe {
+        mlxcel_vjp_scalar_1(
+            primal as *const ffi::MlxArray,
+            trampoline::<F>,
+            (&mut f as *mut F).cast::<std::ffi::c_void>(),
+            &mut out_loss,
+            &mut out_grad,
+            err_buf.as_mut_ptr().cast::<std::ffi::c_char>(),
+            err_buf.len(),
+        )
+    };
+    if rc != 0 || out_loss.is_null() || out_grad.is_null() {
+        let nul = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
+        let msg = String::from_utf8_lossy(&err_buf[..nul]).to_string();
+        return Err(if msg.is_empty() {
+            "mlxcel_vjp_scalar_1 failed".to_string()
+        } else {
+            msg
+        });
+    }
+    // SAFETY: `mlxcel_vjp_scalar_1` allocated both pointers with C++ `new MlxArray`,
+    // matching `cxx::UniquePtr<MlxArray>`'s deleter.
+    let loss = unsafe { UniquePtr::from_raw(out_loss) };
+    let grad = unsafe { UniquePtr::from_raw(out_grad) };
+    Ok((loss, grad))
+}

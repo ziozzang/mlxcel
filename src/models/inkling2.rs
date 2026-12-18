@@ -60,6 +60,10 @@ use super::model_owned::ModelOwnedSequenceState;
 /// Diagnostic override of Mini's `loop_config.num_passes` (the one-pass
 /// ablation in issue #3228). Unset uses the checkpoint's value.
 pub const LOOP_PASSES_ENV: &str = "MLXCEL_INKLING2_LOOP_PASSES";
+/// Optional RMS-preserving signed power sharpening exponent `ε` applied to Inkling 2's
+/// inter-pass message bank between Pass 1 and Pass 2 (enabling `3-Pass → Sharpened 2-Pass`).
+pub const INTER_PASS_SHARPEN_EPS_ENV: &str = "MLXCEL_INKLING2_SHARPEN_EPS";
+pub const INTER_PASS_SHARPEN_GAIN_ENV: &str = "MLXCEL_INKLING2_SHARPEN_GAIN";
 
 enum Head {
     /// Unquantized head kept as f32 `[vocab, hidden]`: the checkpoint asks
@@ -76,6 +80,7 @@ pub struct Inkling2Model {
     layers: Vec<Inkling2DecoderLayer>,
     layer_indices: Vec<usize>,
     loop_config: Option<Inkling2LoopConfig>,
+    inter_pass_sharpen: Option<(f32, f32)>,
     /// One f32 `[4, hidden]` (attn, k, v, mlp) query per core layer.
     message_queries: Vec<UniquePtr<MlxArray>>,
     final_input: AttentionResidual,
@@ -112,6 +117,24 @@ fn loop_passes_override() -> Result<Option<usize>, String> {
             .map(Some)
             .ok_or_else(|| format!("{LOOP_PASSES_ENV} must be an integer in 1..=64, got {raw:?}")),
         _ => Ok(None),
+    }
+}
+
+fn inter_pass_sharpen_override() -> Option<(f32, f32)> {
+    let eps = std::env::var(INTER_PASS_SHARPEN_EPS_ENV)
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let gain = std::env::var(INTER_PASS_SHARPEN_GAIN_ENV)
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    if eps.abs() > 1e-6 || (gain - 1.0).abs() > 1e-6 {
+        Some((eps, gain))
+    } else {
+        None
     }
 }
 
@@ -243,8 +266,10 @@ impl Inkling2Model {
             .map(|_| InklingLayerCache::new())
             .collect();
         let eos_token_ids = config.eos_token_ids();
+        let inter_pass_sharpen = inter_pass_sharpen_override();
         Ok(Self {
             loop_config: text.loop_config,
+            inter_pass_sharpen,
             config,
             embed_tokens,
             embed_norm,
@@ -344,6 +369,7 @@ impl Inkling2Model {
         );
         let _rows = self.row_invariant_scope(&mlxcel_core::array_shape(embeddings));
         let mut x = mlxcel_core::copy(embeddings);
+        crate::special::layer_embed::record_embed_input(&x);
         let mut blocks: Vec<UniquePtr<MlxArray>> = Vec::new();
         let mut prelude: Option<(UniquePtr<MlxArray>, Vec<UniquePtr<MlxArray>>)> = None;
         let mut bank: Option<UniquePtr<MlxArray>> = None;
@@ -364,7 +390,15 @@ impl Inkling2Model {
                             .collect();
                         states.push(mlxcel_core::astype(&x, dtype::FLOAT32));
                         let stacked = mlxcel_core::stack_owned(&states, -2);
-                        bank = Some(mlxcel_core::fast_rms_norm_no_weight(&stacked, 1e-6));
+                        let mut normed_bank = mlxcel_core::fast_rms_norm_no_weight(&stacked, 1e-6);
+                        if let Some((eps, gain)) = self.inter_pass_sharpen {
+                            normed_bank = crate::special::pseudo_mhc::sharpen_and_scale_delta(
+                                &normed_bank,
+                                eps,
+                                gain,
+                            );
+                        }
+                        bank = Some(normed_bank);
                         x = mlxcel_core::copy(prelude_x);
                         blocks = copy_all(prelude_blocks);
                     }
@@ -384,9 +418,17 @@ impl Inkling2Model {
                 _ => None,
             };
             capture(visit, &x);
+            let _layer_guard = crate::special::rank2_adapter::enter_layer_visit(
+                visit,
+                index,
+                self.layers.len(),
+            );
             let mut visit_rows: Vec<&mut InklingLayerCache> =
                 rows.iter_mut().map(|caches| &mut caches[visit]).collect();
             x = self.layers[index].forward(&x, &mut blocks, &mut visit_rows, messages.as_deref());
+            if crate::special::layer_embed::after_layer_visit(visit, &x) {
+                break;
+            }
         }
         let out = self.final_input.forward(&blocks, &x);
         let out = mlxcel_core::squeeze_axis(&mlxcel_core::utils::slice_axis(&out, -2, 0, 1), -2);
@@ -416,6 +458,10 @@ impl Inkling2Model {
     fn project(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
         let text = &self.config.text_config;
         let h = self.norm.forward(hidden);
+        crate::special::layer_embed::record_final_norm(&h);
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], dtype::FLOAT32);
+        }
         let h = mlxcel_core::astype(
             &mlxcel_core::astype(&h, mlxcel_core::array_dtype(&self.embed_norm.weight)),
             dtype::FLOAT32,

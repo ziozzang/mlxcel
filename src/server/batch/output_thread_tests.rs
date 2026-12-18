@@ -111,6 +111,8 @@ fn sequence(
         thinking: crate::server::thinking_budget::ThinkingState::disabled(),
         structured: None,
         routed: None,
+        special_profile: None,
+        decoding_policy: None,
     };
     (seq, rx)
 }

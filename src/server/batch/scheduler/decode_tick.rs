@@ -196,7 +196,7 @@ impl BatchScheduler {
             victim.token_only = None;
 
             // Allocate a fresh cache slot
-            match self.allocate_sequence_state() {
+            match self.allocate_sequence_state_for_profile(victim.special_profile.as_deref()) {
                 Ok(new_id) => {
                     victim.seq_id = new_id;
                     // Re-install the previously-saved MRoPE entry under
@@ -326,6 +326,30 @@ impl BatchScheduler {
             .iter_sequences()
             .next()
             .and_then(|seq| seq.lora_scales.clone());
+        let batch_special = self
+            .active_batch
+            .iter_sequences()
+            .next()
+            .and_then(|seq| seq.special_profile.clone());
+        let has_monitors = batch_special.as_deref().is_some_and(|p| p.has_monitors());
+        let decode_dynamics = batch_special
+            .as_deref()
+            .and_then(|p| p.decode_dynamics.clone());
+        if has_monitors {
+            let sample_now = seq_ids.first().is_none_or(|&s_id| {
+                crate::special::dynamics::should_sample_decode_monitors(
+                    s_id,
+                    decode_dynamics.as_deref(),
+                )
+            });
+            crate::special::monitor::reset_decode_trace_sampled(sample_now);
+        }
+        if let Some(&first_seq) = seq_ids.first() {
+            crate::special::dynamics::activate_for_sequence(first_seq, decode_dynamics.as_deref());
+        } else {
+            crate::special::dynamics::set_current_dynamics_override(None);
+        }
+        crate::special::set_active_profile(batch_special.clone());
         self.ensure_lora_applied(batch_lora.as_ref());
         self.batch_observability.record_decode_step(seq_ids.len());
 
@@ -336,6 +360,75 @@ impl BatchScheduler {
         // machine and always leaves the caches in the synchronous-decode
         // invariant on any teardown, so the fallback is bit-exact.
         self.run_decode_tick(seq_ids);
+        if has_monitors
+            && let Some(&first_seq) = seq_ids.first()
+        {
+            if let Some((monitor_name, _block_text)) = crate::special::monitor::finalize_pass(
+                first_seq,
+                batch_special.as_deref(),
+                "decode",
+            ) {
+                tracing::info!(
+                    seq_id = %first_seq,
+                    monitor = %monitor_name,
+                    "activation monitor triggered during decode; finishing sequence early"
+                );
+                if let Some(mut rows) = self.active_batch.get_rows_mut(&[first_seq])
+                    && let Some(seq) = rows.first_mut()
+                {
+                    let _ = seq
+                        .state
+                        .transition_to(SequenceState::Finished(FinishReason::Stop));
+                }
+            }
+        }
+        if let Some(ref dyn_ctrl) = decode_dynamics
+            && let Some(&first_seq) = seq_ids.first()
+        {
+            let (in_think_tokens, past_think_close) = self
+                .active_batch
+                .get(first_seq)
+                .map(|seq| {
+                    let in_cnt = seq.thinking.in_block_count as usize;
+                    let closed = seq.thinking.token_ids.is_some()
+                        && seq.thinking.phase
+                            == crate::server::thinking_budget::ThinkingPhase::Closed;
+                    (in_cnt, closed)
+                })
+                .unwrap_or((0, false));
+            let latest = crate::special::monitor::peek_sequence_report(first_seq);
+            let live_mons = crate::special::monitor::peek_live_monitors(first_seq);
+            if let Some(upd) = crate::special::dynamics::step_after_decode(
+                first_seq,
+                dyn_ctrl,
+                latest.as_deref(),
+                live_mons.as_ref(),
+                in_think_tokens,
+                past_think_close,
+            ) {
+                if (upd.override_temp.is_some() || upd.force_close_thinking)
+                    && let Some(mut rows) = self.active_batch.get_rows_mut(&[first_seq])
+                    && let Some(seq) = rows.first_mut()
+                {
+                    if let Some(new_t) = upd.override_temp {
+                        seq.sampling.temperature = new_t;
+                    }
+                    if upd.force_close_thinking
+                        && let Some(ref flag) = seq.thinking.force_end
+                    {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                tracing::debug!(
+                    seq_id = %first_seq,
+                    phase = %upd.phase,
+                    membrane_s = upd.membrane_s,
+                    scale_mult = upd.scale_mult,
+                    "decode_dynamics state advanced"
+                );
+            }
+        }
+        crate::special::dynamics::set_current_dynamics_override(None);
     }
 
     /// Raw synchronous decode dispatch for `seq_ids` (no observability
@@ -344,7 +437,14 @@ impl BatchScheduler {
     /// forward. This is the exact pre-#632 behavior and the pipeline's
     /// guaranteed fallback.
     pub(super) fn dispatch_sync_decode(&mut self, seq_ids: &[SequenceId]) {
-        if seq_ids.len() <= 1 || !self.engine.model().supports_batching() {
+        let any_mod = seq_ids.iter().any(|&id| {
+            self.active_batch
+                .get(id)
+                .and_then(|s| s.decoding_policy.as_deref())
+                .and_then(|d| d.moderation_session_id.as_deref())
+                .is_some()
+        });
+        if seq_ids.len() <= 1 || any_mod || !self.engine.model().supports_batching() {
             for &seq_id in seq_ids {
                 self.decode_single_step(seq_id);
             }
@@ -534,6 +634,14 @@ impl BatchScheduler {
             // Loop detection needs a post-commit host scan the steady path
             // skips (off by default, so no common-case cost).
             if seq.sampling.loop_detection.is_enabled() {
+                return false;
+            }
+            if seq
+                .decoding_policy
+                .as_deref()
+                .and_then(|d| d.moderation_session_id.as_deref())
+                .is_some()
+            {
                 return false;
             }
             // A trimmable KV tail (dense, or pool-backed paged), or a
@@ -1188,6 +1296,35 @@ impl BatchScheduler {
         };
         let input = mlxcel_core::step_inputs::stage_i32(&last_tokens, &[b as i32, 1]);
 
+        let _ve_decode_guard = if let Some(max_k) =
+            crate::special::virtual_engram::active_profile_needs_decode_tail()
+        {
+            let mut tails = Vec::with_capacity(b);
+            for &seq_id in seq_ids {
+                if let Some(s) = self.active_batch.get(seq_id) {
+                    let p_len = s.prompt_tokens.len();
+                    let g_len = s.generated_tokens.len();
+                    let total = p_len + g_len;
+                    let keep = max_k.min(total);
+                    let mut row_tail = Vec::with_capacity(keep);
+                    let start = total - keep;
+                    for idx in start..total {
+                        if idx < p_len {
+                            row_tail.push(s.prompt_tokens[idx]);
+                        } else {
+                            row_tail.push(s.generated_tokens[idx - p_len]);
+                        }
+                    }
+                    tails.push(row_tail);
+                } else {
+                    tails.push(Vec::new());
+                }
+            }
+            Some(crate::special::virtual_engram::enter_decode_batch(&tails))
+        } else {
+            None
+        };
+
         debug_assert!(
             {
                 let unique: HashSet<_> = seq_ids.iter().collect();
@@ -1369,8 +1506,48 @@ impl BatchScheduler {
                 return;
             }
         };
+        let mod_sid_opt = self
+            .active_batch
+            .get(seq_id)
+            .and_then(|s| s.decoding_policy.as_deref())
+            .and_then(|d| d.moderation_session_id.clone());
+        if let Some(ref sid) = mod_sid_opt {
+            if crate::special::moderation::is_session_abort_requested(sid) {
+                if let Some(seq) = self.active_batch.get_mut(seq_id) {
+                    let _ = seq
+                        .state
+                        .transition_to(SequenceState::Finished(FinishReason::Stop));
+                }
+                return;
+            }
+            crate::special::moderation::begin_session_pass(seq_id, Some(sid), "output_decode");
+        }
         let input = mlxcel_core::step_inputs::stage_i32(&[last_token], &[1, 1]);
         self.run_engine_step(std::slice::from_ref(&seq_id), &input);
+        if let Some(ref sid) = mod_sid_opt {
+            let (step_idx, new_tok) = self
+                .active_batch
+                .get(seq_id)
+                .map(|s| {
+                    (
+                        s.generated_tokens.len(),
+                        *s.generated_tokens.last().unwrap_or(&last_token),
+                    )
+                })
+                .unwrap_or((1, last_token));
+            let piece = self
+                .tokenizer
+                .decode(&[new_tok as u32], true)
+                .unwrap_or_default();
+            if crate::special::moderation::finalize_decode_step(seq_id, sid, step_idx, new_tok, &piece)
+                && let Some(seq) = self.active_batch.get_mut(seq_id)
+                && !seq.state.is_finished()
+            {
+                let _ = seq
+                    .state
+                    .transition_to(SequenceState::Finished(FinishReason::Stop));
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1469,6 +1646,14 @@ impl BatchScheduler {
                     .token_only
                     .as_ref()
                     .and_then(|row| row.speculative_stats());
+                if let Some(ref sp) = speculative {
+                    crate::special::moe_router::update_dispatch_speculative(
+                        seq.seq_id.as_u64(),
+                        sp.draft_rounds,
+                        sp.draft_n,
+                        sp.draft_n_accepted,
+                    );
+                }
                 if let Some(routed) = seq.routed.take() {
                     // Streaming on the output thread (#3669): it holds the
                     // detokenizer, so it streams the held tail, builds the
@@ -1594,6 +1779,8 @@ impl BatchScheduler {
     }
 
     pub(super) fn abort_sequence(&mut self, seq: SequenceInfo, error: &str) {
+        crate::special::moderation::clear_active_pass();
+        crate::special::moderation::finish_sequence(seq.seq_id);
         let _ = seq
             .response_tx
             .send(GenerateEvent::Error(error.to_string()));

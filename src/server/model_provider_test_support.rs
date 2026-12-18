@@ -245,6 +245,8 @@ impl ModelProvider {
                             generated_token_ids: vec![9001, 9002],
                             structured_output: None,
                             speculative,
+                            special_monitors: None,
+                            special_adaptive_loop: None,
                         }));
                     }
                     ModelRequest::PromptCacheWarmup { .. } => continue,
@@ -551,6 +553,8 @@ impl ModelProvider {
                             },
                             structured_output: None,
                             speculative,
+                            special_monitors: None,
+                            special_adaptive_loop: None,
                         }));
                     }
                     ModelRequest::PromptCacheWarmup { .. } => continue,

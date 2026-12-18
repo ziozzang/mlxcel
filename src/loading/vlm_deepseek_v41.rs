@@ -39,14 +39,20 @@ pub(crate) fn load_deepseek_v41_vlm(model_path: &Path) -> Result<LoadedModel> {
     let args = args.normalized().map_err(anyhow::Error::msg)?;
     let token_map =
         models::deepseek_v41::load_engram_token_map(model_path).map_err(anyhow::Error::msg)?;
-    let offload =
-        models::deepseek_v41::engram_offload_enabled() && !args.engram_layer_ids.is_empty();
+    let expert_stream = models::deepseek_v41::stream::V41ExpertStream::resolve(
+        model_path,
+        args.num_hidden_layers,
+        args.n_routed_experts,
+        args.num_experts_per_tok,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let stream_experts = expert_stream.is_some();
+    let offload = models::deepseek_v41::resolve_engram_offload(model_path, &args, stream_experts);
 
-    let raw = if offload {
-        // Skip the engram tables at load; the row-offloaded path reads only the
-        // requested rows from the shards.
+    let raw = if offload || stream_experts {
+        // Skip offloaded engram tables, streamed routed experts, and unused MTP shards.
         mlxcel_core::weights::load_weights_from_dir_index_filtered(model_path, |key| {
-            !key.contains(".engram.embed.")
+            models::deepseek_v41::should_keep_checkpoint_key(key, offload, stream_experts)
         })
         .map_err(anyhow::Error::msg)?
     } else {
@@ -54,16 +60,22 @@ pub(crate) fn load_deepseek_v41_vlm(model_path: &Path) -> Result<LoadedModel> {
     };
     let sanitized = models::deepseek_v41::DeepSeekV41Model::sanitize_for_vision(&raw, &args)
         .map_err(anyhow::Error::msg)?;
-    models::deepseek_v41::DeepSeekV41Model::validate_vision_weights(&sanitized, &args, offload)
-        .map_err(anyhow::Error::msg)?;
+    models::deepseek_v41::DeepSeekV41Model::validate_vision_weights_with_options(
+        &sanitized,
+        &args,
+        offload,
+        stream_experts,
+    )
+    .map_err(anyhow::Error::msg)?;
 
     let image_token_id = i32::try_from(args.image_token_id)
         .context("DeepSeek-V4.1 image_token_id does not fit in i32")?;
-    let text_model = models::deepseek_v41::DeepSeekV41Model::build_from_sanitized(
+    let text_model = models::deepseek_v41::DeepSeekV41Model::build_from_sanitized_with_stream(
         &sanitized,
         &args,
         token_map.as_deref(),
         offload.then_some(model_path),
+        expert_stream.as_ref(),
         Some(image_token_id),
     )
     .map_err(anyhow::Error::msg)?;

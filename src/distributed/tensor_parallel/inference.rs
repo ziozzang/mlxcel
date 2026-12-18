@@ -435,6 +435,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::StarCoder2 => "starcoder2",
         ModelType::Mellum => "mellum",
         ModelType::Flint => "flint",
+        ModelType::Kanana2O => "kanana2_o",
         ModelType::Laguna => "laguna",
         ModelType::Limite => "limite",
         ModelType::Ricursive => "ricursive",

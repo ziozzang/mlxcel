@@ -109,6 +109,11 @@ impl BertEmbeddingModel {
     pub fn args(&self) -> &BertArgs {
         self.encoder.args()
     }
+
+    /// Underlying encoder trunk for white-box layer-by-layer inspection.
+    pub fn encoder(&self) -> &BertEncoder {
+        &self.encoder
+    }
 }
 
 impl EmbeddingModel for BertEmbeddingModel {
@@ -258,6 +263,16 @@ impl BertSequenceClassifier {
     /// Resolved encoder geometry, including the config's `num_labels`.
     pub fn args(&self) -> &BertArgs {
         self.encoder.args()
+    }
+
+    /// Underlying encoder trunk for white-box layer-by-layer inspection.
+    pub fn encoder(&self) -> &BertEncoder {
+        &self.encoder
+    }
+
+    /// Score `[B, num_labels]` logits directly from a `[B, L, D]` hidden state tensor.
+    pub fn logits_from_hidden(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
+        self.head.forward(hidden)
     }
 
     /// Head width, i.e. the second axis of [`Self::logits`], read off the

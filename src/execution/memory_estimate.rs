@@ -902,8 +902,12 @@ fn compute_activation_bytes(dims: &ActivationDims, ctx_len: u64, batch: u64, mul
 
 /// Pick the weight-bytes figure and label its source.
 fn resolve_weight_bytes(model_dir: &Path) -> (u64, WeightsSource) {
-    // A streaming `qwen4_exp` load keeps only the arena of its routed experts.
+    // A streaming `qwen4_exp` or `deepseek_v41` load keeps only the arena of its routed experts
+    // (and drops offloaded Engram / unused MTP shards).
     if let Some(bytes) = crate::models::qwen4_exp::stream::preflight_resident_bytes(model_dir) {
+        return (bytes, WeightsSource::ExactSafetensors);
+    }
+    if let Some(bytes) = crate::models::deepseek_v41::stream::preflight_resident_bytes(model_dir) {
         return (bytes, WeightsSource::ExactSafetensors);
     }
     // A `ple_storage` checkpoint's weight index still names the hard-linked
@@ -1376,6 +1380,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::ExaOne4 => "exaone4",
         ModelType::ExaOneMoe => "exaone_moe",
         ModelType::SolarOpen => "solar_open",
+        ModelType::Kanana2O => "kanana2_o",
         ModelType::Olmo => "olmo",
         ModelType::Olmo2 => "olmo2",
         ModelType::Olmo3 => "olmo3",

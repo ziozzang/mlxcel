@@ -212,6 +212,8 @@ fn enqueue_with_sampling(
         admission_notification: None,
         count_prompt_only: false,
         model_reasoning_effort: None,
+        special_profile: None,
+        decoding_policy: None,
     };
     let (tx, rx) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));

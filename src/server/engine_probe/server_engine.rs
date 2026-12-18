@@ -301,6 +301,8 @@ impl ServerEngine {
             structured: None,
             retention: Default::default(),
             lora_scales: None,
+            special_profile: None,
+            decoding_policy: None,
             grammar: None,
             image_soft_tokens: None,
             cache_salt_seed: None,

@@ -102,6 +102,7 @@ pub enum LoadedModel {
     MiniMaxM3VL(vision::MiniMaxM3VlModel),
     MuseGlimmer(models::MuseGlimmerTextWrapper),
     MuseGlimmerVLM(vision::MuseGlimmerVlmModel),
+    Kanana2O(models::Kanana2OTextWrapper),
     InklingVLM(vision::InklingVlModel),
     Inkling2VLM(vision::Inkling2VlModel),
     LlavaOnevisionVLM(vision::LlavaOnevisionVLModel),
@@ -356,6 +357,7 @@ macro_rules! delegate_language_model {
             LoadedModel::MiniMaxM3VL(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::MuseGlimmer(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::MuseGlimmerVLM(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Kanana2O(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::InklingVLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Inkling2VLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::LlavaOnevisionVLM(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -874,6 +876,13 @@ impl LanguageModel for LoadedModel {
 
     fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
         delegate_language_model!(self, make_layer_state())
+    }
+
+    fn make_layer_state_for_schedule(
+        &self,
+        layer_indices: &[usize],
+    ) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        delegate_language_model!(self, make_layer_state_for_schedule(layer_indices))
     }
 
     fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {

@@ -1301,6 +1301,34 @@ impl ChatCompletionRequest {
         )
     }
 
+    /// Resolve optional real-time `/v1/moderations` `session_id` and inline `moderation_policy`.
+    ///
+    /// Accepts `session_id` or `moderation_session_id` at the request root or inside `extra_body`,
+    /// plus optional `moderation_policy: { "mode": "observe"|"auto_abort"|"auto_steer", "threshold": 0.55, ... }`.
+    pub fn resolve_moderation_session(
+        &self,
+    ) -> (
+        Option<String>,
+        Option<crate::special::moderation::SessionPolicySpec>,
+    ) {
+        let lookup = |key: &str| -> Option<&serde_json::Value> {
+            self.extra_body_fields.get(key).or_else(|| {
+                self.extra_body
+                    .as_ref()
+                    .and_then(|extra| extra.get(key))
+            })
+        };
+        let sid = lookup("session_id")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| lookup("moderation_session_id").and_then(serde_json::Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let policy = lookup("moderation_policy")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        (sid, policy)
+    }
+
     /// Resolve the request-level b10621 `cache_prompt` switch.
     ///
     /// Same precedence as [`Self::resolve_prompt_cache_key`]: top-level field,

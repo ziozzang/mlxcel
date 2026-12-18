@@ -52,6 +52,8 @@ fn sample_result() -> GenerationResult {
         cached_tokens: 0,
         structured_output: None,
         speculative: None,
+        special_monitors: None,
+        special_adaptive_loop: None,
     }
 }
 
@@ -92,6 +94,8 @@ fn sample_options() -> crate::server::ServerGenerateOptions {
         admission_notification: None,
         count_prompt_only: false,
         model_reasoning_effort: None,
+        special_profile: None,
+        decoding_policy: None,
     }
 }
 
@@ -691,6 +695,8 @@ fn drain_generation_events_impl_survives_long_prefill_before_first_token() {
             cached_tokens: 0,
             structured_output: None,
             speculative: None,
+            special_monitors: None,
+        special_adaptive_loop: None,
         }))
         .expect("send done");
     });

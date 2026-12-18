@@ -37,6 +37,10 @@ namespace mlx_cxx {
 
 using namespace mlx::core;
 
+// Non-zero while `mlxcel_vjp_scalar_1` is tracing a reverse-mode VJP graph on
+// the current thread. Zero during all normal inference (0 overhead).
+extern thread_local int g_vjp_trace_depth;
+
 // Helper to convert rust slice to std::vector<int32_t> (Shape)
 inline Shape to_shape(rust::Slice<const int32_t> slice) {
     return Shape(slice.begin(), slice.end());
@@ -134,11 +138,16 @@ inline array gelu_tanh_approx(const array& x) {
     auto one = array(1.0f, dtype);
     auto coeff = array(0.7978845608028654f, dtype);  // sqrt(2/pi)
     auto cubic_coeff = array(0.044715f, dtype);
-    auto x2 = mlx::core::multiply(x, x);
-    auto x3 = mlx::core::multiply(x2, x);
+    // Clamp only the saturation-CDF input `xc` to [-9, 9]:
+    //  - Bit-identical for all |x| <= 9 (where 1 - tanh(inner) already < 3e-29 << f32 ULP).
+    //  - Prevents f16 x^3 overflow (>65504 at |x| > 40.3) AND Apple Metal `tanh(z)`
+    //    exp(2z)/exp(2z) -> Inf/Inf = NaN saturation bug at |z| > 44.36 (e.g. CellGemma-E4B).
+    auto xc = mlx::core::clip(x, array(-9.0f, dtype), array(9.0f, dtype));
+    auto x2 = mlx::core::multiply(xc, xc);
+    auto x3 = mlx::core::multiply(x2, xc);
     auto inner = mlx::core::multiply(
         coeff,
-        mlx::core::add(x, mlx::core::multiply(cubic_coeff, x3)));
+        mlx::core::add(xc, mlx::core::multiply(cubic_coeff, x3)));
     auto cdf = mlx::core::multiply(half, mlx::core::add(one, mlx::core::tanh(inner)));
     return mlx::core::multiply(x, cdf);
 }

@@ -156,10 +156,16 @@ impl Qwen4ExpMoeBlock {
         } else {
             self.router.forward(&x_flat)
         };
-        let gates = mlxcel_core::softmax_precise(&logits, -1);
         let n_experts = *mlxcel_core::array_shape(&logits)
             .last()
             .expect("router logits");
+        let moe_hook = crate::special::moe_router::is_moe_hook_active();
+        let logits = if moe_hook {
+            crate::special::moe_router::apply_pre_router_overrides(logits, n_experts as usize)
+        } else {
+            logits
+        };
+        let gates = mlxcel_core::softmax_precise(&logits, -1);
         let kth = n_experts - self.num_experts_per_tok;
         let order = mlxcel_core::argpartition(&gates, kth, -1);
         let topk = mlxcel_core::slice(&order, &[0, kth], &[tokens, n_experts]);
@@ -168,15 +174,23 @@ impl Qwen4ExpMoeBlock {
             let sum = mlxcel_core::sum_axis_native_dtype(&scores, -1, true);
             scores = mlxcel_core::divide(&scores, &sum);
         }
+        if moe_hook {
+            scores = crate::special::moe_router::apply_post_topk_overrides(
+                &topk,
+                scores,
+                n_experts as usize,
+            );
+        }
 
         // The generic fused MoE kernel accumulates expert outputs in float32.
         // Qwen4 checkpoints require bf16 rounding before weighting and summing
         // the selected experts, including single-token decode.
+        let allow_sort = !decode_equivalent && !crate::special::ple_trainer::is_autograd_active();
         let expert_out = match &self.stream {
-            Some(stream) => stream.forward(&self.experts, &x_flat, &topk, !decode_equivalent),
+            Some(stream) => stream.forward(&self.experts, &x_flat, &topk, allow_sort),
             None => self
                 .experts
-                .forward_with_sort(&x_flat, &topk, !decode_equivalent),
+                .forward_with_sort(&x_flat, &topk, allow_sort),
         };
         let scores = mlxcel_core::expand_dims(&scores, -1);
         let weighted = mlxcel_core::multiply(&expert_out, &scores);
@@ -206,6 +220,18 @@ impl Qwen4ExpMoeBlock {
         };
         let shared_gate = mlxcel_core::sigmoid(&shared_gate);
         let shared_gate = mlxcel_core::reshape(&shared_gate, &[tokens, 1]);
+        let shared_gate = if moe_hook {
+            let sg = crate::special::moe_router::apply_shared_gate_override(shared_gate);
+            crate::special::moe_router::observe_router_probabilities(
+                &gates,
+                self.num_experts_per_tok as usize,
+                true,
+                Some(&sg),
+            );
+            sg
+        } else {
+            shared_gate
+        };
         let out = mlxcel_core::add(&routed, &mlxcel_core::multiply(&shared, &shared_gate));
         mlxcel_core::reshape(&out, &shape)
     }

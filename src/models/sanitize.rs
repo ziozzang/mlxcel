@@ -38,12 +38,16 @@ pub(crate) struct Gemma4WeightBacking {
 }
 
 fn is_gemma4_model_config(config: &Value) -> bool {
-    config.get("model_type").and_then(Value::as_str) == Some("gemma4")
-        || config
+    matches!(
+        config.get("model_type").and_then(Value::as_str),
+        Some("gemma4" | "gemma4_text")
+    ) || matches!(
+        config
             .get("text_config")
             .and_then(|text| text.get("model_type"))
-            .and_then(Value::as_str)
-            == Some("gemma4")
+            .and_then(Value::as_str),
+        Some("gemma4" | "gemma4_text")
+    )
 }
 
 /// Whether `config.json` declares any quantization, at the top level or under
@@ -313,9 +317,9 @@ fn normalize_nvfp4_keys(weights: &mut mlxcel_core::weights::WeightMap) {
         return;
     }
 
-    // Collect all key-value pairs that need remapping (text decoder AND vision
-    // front-end), then reinsert. Counting the full set here keeps the reported
-    // count honest: the vision keys are remapped too, not just the text ones.
+    // Collect all key-value pairs that need remapping (text decoder, vision
+    // front-end, AND audio front-end), then reinsert. Counting the full set
+    // here keeps the reported count honest.
     let remappings: Vec<(String, String)> = weights
         .keys()
         .filter_map(|k| {
@@ -325,6 +329,10 @@ fn normalize_nvfp4_keys(weights: &mut mlxcel_core::weights::WeightMap) {
                 format!("vision_tower.{rest}")
             } else if let Some(rest) = k.strip_prefix("model.embed_vision.") {
                 format!("embed_vision.{rest}")
+            } else if let Some(rest) = k.strip_prefix("model.audio_tower.") {
+                format!("audio_tower.{rest}")
+            } else if let Some(rest) = k.strip_prefix("model.embed_audio.") {
+                format!("embed_audio.{rest}")
             } else {
                 // Anything that is not one of these prefixes needs no remapping,
                 // and `?` drops it from the collected set.
@@ -1923,7 +1931,9 @@ fn tensor_view_to_array(
                 // from_f32 -> astype(bf16/f16) loader subgraph for every
                 // tensor use.
                 mlxcel_core::from_bytes_f16(tensor.data(), &shape, true)
-            } else if should_convert_bf16_to_f16() {
+            } else if should_convert_bf16_to_f16()
+                && std::env::var_os("MLXCEL_KEEP_BF16").is_none()
+            {
                 // Deliberately NOT `bf16_to_f16_at_load`, even though this is a
                 // load-time dtype choice. This function has no `config`, so it
                 // cannot honor the f16-fragile family exception, and calling the
@@ -2912,9 +2922,13 @@ pub fn bf16_to_f16_at_load(is_quantized: bool, config: Option<&Value>) -> bool {
     if std::env::var("MLXCEL_KEEP_BF16").is_ok() {
         return false;
     }
-    // EmbeddingGemma 2 specifies BFloat16-only execution: float16 overflows its
-    // activation dynamic range across the PLE + bidirectional Gemma 4 stack.
-    if config.is_some_and(is_embedding_gemma2_config) {
+    // EmbeddingGemma 2 and standalone Gemma 4 text-only PLE checkpoints
+    // (`model_type: "gemma4_text"`, e.g. `google/cellgemma-e4b`) specify
+    // BFloat16-only execution: float16 overflows activation dynamic range (>65504)
+    // across the 42-layer PLE stack from layer 1 onward.
+    if config.is_some_and(is_embedding_gemma2_config)
+        || config.is_some_and(|c| c.get("model_type").and_then(Value::as_str) == Some("gemma4_text"))
+    {
         return false;
     }
     // Published Sapiens2 checkpoints are bf16. An authentic upstream pose
@@ -4618,23 +4632,35 @@ mod tests {
             "model.vision_tower.patch_embedder.position_embedding_table".to_string(),
             mlxcel_core::from_slice_f32(&[1.0f32], &[1]),
         );
+        weights.insert(
+            "model.audio_tower.output_proj.weight".to_string(),
+            mlxcel_core::from_slice_f32(&[1.0f32], &[1]),
+        );
+        weights.insert(
+            "model.embed_audio.embedding_projection.weight".to_string(),
+            mlxcel_core::from_slice_f32(&[1.0f32], &[1]),
+        );
 
         normalize_nvfp4_keys(&mut weights);
 
-        // Vision keys stripped to the unprefixed convention.
+        // Vision & audio keys stripped to the unprefixed convention.
         assert!(weights.contains_key("vision_tower.encoder.layers.0.mlp.down_proj.linear.weight"));
         assert!(weights.contains_key("embed_vision.embedding_projection.weight"));
         assert!(weights.contains_key("vision_tower.std_bias"));
         assert!(weights.contains_key("vision_tower.patch_embedder.position_embedding_table"));
+        assert!(weights.contains_key("audio_tower.output_proj.weight"));
+        assert!(weights.contains_key("embed_audio.embedding_projection.weight"));
         // Text decoder key still remapped (language-model-under-model inversion).
         assert!(weights.contains_key("language_model.model.layers.0.mlp.gate_proj.weight"));
-        // No `model.`-prefixed vision key survives.
+        // No `model.`-prefixed vision or audio key survives.
         assert!(
             !weights
                 .keys()
                 .any(|k| k.starts_with("model.vision_tower.")
-                    || k.starts_with("model.embed_vision.")),
-            "prefixed vision keys must be removed; keys: {:?}",
+                    || k.starts_with("model.embed_vision.")
+                    || k.starts_with("model.audio_tower.")
+                    || k.starts_with("model.embed_audio.")),
+            "prefixed vision/audio keys must be removed; keys: {:?}",
             weights.keys().collect::<Vec<_>>()
         );
     }

@@ -281,6 +281,10 @@ pub struct SequenceInfo {
     /// `can_batch_with` rule); the scheduler applies the executing group's
     /// snapshot to the shared handles before its forwards.
     pub lora_scales: Option<std::sync::Arc<Vec<f32>>>,
+    /// Resolved dynamic special model profile (weight/activation adapters).
+    pub special_profile: Option<std::sync::Arc<crate::special::ResolvedProfile>>,
+    /// Resolved model-agnostic decoding policy (dual-phase temp, script mask).
+    pub decoding_policy: Option<std::sync::Arc<crate::special::DecodingPolicySpec>>,
     /// Log probability configuration for this request.
     pub logprobs_config: LogprobsConfig,
 
@@ -663,6 +667,7 @@ impl SequenceInfo {
         cached_tokens: usize,
         speculative: Option<SpeculativeStats>,
     ) -> ResultTemplate {
+        crate::special::moderation::finish_sequence(self.seq_id);
         ResultTemplate {
             created_at: self.created_at,
             prompt_len: self.prompt_tokens.len(),
@@ -676,6 +681,8 @@ impl SequenceInfo {
             bound: self.bounds.fired(),
             generated_token_ids: self.generated_tokens.clone(),
             speculative,
+            special_monitors: crate::special::monitor::take_sequence_report(self.seq_id),
+            special_adaptive_loop: crate::special::monitor::take_adaptive_loop_report(self.seq_id),
         }
     }
 }
@@ -697,6 +704,8 @@ pub(crate) struct ResultTemplate {
     bound: Option<BoundStop>,
     generated_token_ids: Vec<i32>,
     speculative: Option<SpeculativeStats>,
+    special_monitors: Option<Vec<crate::special::monitor::MonitorResult>>,
+    special_adaptive_loop: Option<crate::special::monitor::AdaptiveLoopTelemetry>,
 }
 
 impl ResultTemplate {
@@ -765,6 +774,8 @@ impl ResultTemplate {
         // excluded from `content` (measured against the pinned binary, #1477).
         // `generated_tokens` is exactly that sequence.
         result.generated_token_ids = self.generated_token_ids;
+        result.special_monitors = self.special_monitors;
+        result.special_adaptive_loop = self.special_adaptive_loop;
         // The drafter acceptance summary the caller's round loop produced
         // (#1314), or `None` on every classic-decode path.
         result.speculative = self.speculative;

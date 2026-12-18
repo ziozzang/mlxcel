@@ -907,8 +907,14 @@ impl BatchScheduler {
         let Some(&first) = seq.generated_tokens.last() else {
             return;
         };
+        let external_seed = crate::special::ngram_bank::seed_tokens_for_seq(seq.seq_id);
+        let seeded_buf: Option<Vec<i32>> = external_seed.map(|mut seed| {
+            seed.extend_from_slice(&seq.prompt_tokens);
+            seed
+        });
+        let drafter_prompt_slice: &[i32] = seeded_buf.as_deref().unwrap_or(&seq.prompt_tokens);
         let primed = with_row_drafter(self.full_model_drafter.as_ref(), &mut row, |drafter| {
-            drafter.prefill_from_target_hidden(&seq.prompt_tokens, logits, first, &seq.sampling)
+            drafter.prefill_from_target_hidden(drafter_prompt_slice, logits, first, &seq.sampling)
         });
         match primed {
             Some(Ok(())) => {}

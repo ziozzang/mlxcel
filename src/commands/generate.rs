@@ -1732,6 +1732,9 @@ fn print_generation_result(
     if let Some(line) = mlxcel::models::qwen4_exp::stream::expert_stream_stats_line() {
         println!("{line}");
     }
+    if let Some(line) = mlxcel::models::deepseek_v41::stream::expert_stream_stats_line() {
+        println!("{line}");
+    }
 
     Ok(())
 }
