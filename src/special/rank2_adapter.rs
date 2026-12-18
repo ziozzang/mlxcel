@@ -565,6 +565,10 @@ fn apply_active_rank2_visit(
     site: BranchSite,
     branch: UniquePtr<MlxArray>,
 ) -> UniquePtr<MlxArray> {
+    if crate::special::vision_tap::is_prefill_dump_active() {
+        crate::special::vision_tap::record_branch_prefill(visit_idx, site, &branch);
+    }
+
     if let Some(intercepted) =
         crate::special::scanner::intercept_branch(visit_idx, site, &branch)
     {

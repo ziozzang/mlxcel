@@ -1244,6 +1244,7 @@ pub fn run_one_tick(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
             let _ = notify.send(res);
         }
         PendingScannerTask::BatchScan { req, notify } => {
+            let _clean_guard = UnsteeredScannerProfileGuard::enter_clean();
             let res = super::probe_suite::execute_batch_scan(model, tokenizer, &req)
                 .map_err(|e| e.to_string());
             let _ = notify.send(res);
@@ -1484,6 +1485,16 @@ fn format_prompt(
         } else {
             format!("{bos}<|turn>user\n{prompt}<turn|>\n<|turn>model\n")
         }
+    } else if has_tok("<｜hy_start:opensource｜>") && has_tok("<｜hy_middle:opensource｜>") {
+        if no_think && has_tok("<think:opensource>") && has_tok("</think:opensource>") {
+            format!(
+                "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜><｜reasoning_mode:opensource｜>reasoning_effort:no_think<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>{prompt}<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>"
+            )
+        } else {
+            format!(
+                "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜><｜reasoning_mode:opensource｜>reasoning_effort:high<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>{prompt}<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>"
+            )
+        }
     } else if has_tok("<start_of_turn>") {
         let bos = if has_tok("<bos>") { "<bos>" } else { "" };
         format!("{bos}<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n")
@@ -1522,6 +1533,8 @@ fn collect_eos_ids(tokenizer: &MlxcelTokenizer) -> Vec<i32> {
         "<|endoftext|>",
         "<|eot_id|>",
         "<end_of_turn>",
+        "<｜hy_end:opensource｜>",
+        "<｜hy_EOT｜>",
         "</s>",
     ] {
         if let Ok(ids) = tokenizer.encode(marker, false)
@@ -1759,10 +1772,116 @@ fn greedy_generate_short(
     Ok(tokenizer.decode(&generated, true).unwrap_or_default())
 }
 
+type PromptActMap = HashMap<(usize, BranchSite), Vec<f32>>;
+type CachedPromptEntry = (PromptActMap, Option<(f32, f32)>);
+
+static PROMPT_ACT_CACHE: OnceLock<Mutex<(String, HashMap<Vec<i32>, CachedPromptEntry>)>> =
+    OnceLock::new();
+
+fn clean_prompt_cache_key(model: &LoadedModel) -> Option<String> {
+    use mlxcel_core::generate::LanguageModel;
+    if super::current_profile().is_none() {
+        Some(format!(
+            "{}|{:?}",
+            current_model_fingerprint(),
+            super::active_layer_schedule(model.num_layers())
+        ))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn lookup_cached_surprisal(model: &LoadedModel, tokens: &[i32]) -> Option<(f32, f32)> {
+    let key = clean_prompt_cache_key(model)?;
+    let lock = PROMPT_ACT_CACHE.get_or_init(|| Mutex::new((String::new(), HashMap::new())));
+    let g = lock.lock().unwrap();
+    if g.0 != key {
+        return None;
+    }
+    g.1.get(tokens).and_then(|(_, nll)| *nll)
+}
+
+pub(crate) fn prewarm_prompt_activations_batch(
+    model: &LoadedModel,
+    seqs: &[Vec<i32>],
+    want_nll: bool,
+) {
+    let Some(key) = clean_prompt_cache_key(model) else {
+        return;
+    };
+    let LoadedModel::HyV4(hy) = model else {
+        return;
+    };
+    let Some(flash) = hy.as_flash() else {
+        return;
+    };
+    if seqs.is_empty() {
+        return;
+    }
+    let lock = PROMPT_ACT_CACHE.get_or_init(|| Mutex::new((String::new(), HashMap::new())));
+    let mut missing: Vec<Vec<i32>> = Vec::new();
+    {
+        let mut g = lock.lock().unwrap();
+        if g.0 != key {
+            g.0 = key.clone();
+            g.1.clear();
+        }
+        for s in seqs {
+            let need = match g.1.get(s) {
+                None => true,
+                Some((_, nll_opt)) => want_nll && nll_opt.is_none(),
+            };
+            if need && !missing.contains(s) {
+                missing.push(s.clone());
+            }
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+    let computed = flash.collect_multi_prompt_scan_and_nll(&missing, want_nll);
+    let mut g = lock.lock().unwrap();
+    if g.1.len() + computed.len() > 2048 {
+        g.1.clear();
+    }
+    for (seq, (acts, nll_opt)) in missing.into_iter().zip(computed) {
+        if let Some((max_l, h)) = acts.iter().fold(
+            None::<(usize, usize)>,
+            |acc: Option<(usize, usize)>, ((l, _), v)| {
+                let nl = l + 1;
+                let nh = v.len();
+                match acc {
+                    Some((al, ah)) => Some((al.max(nl), ah.max(nh))),
+                    None => Some((nl, nh)),
+                }
+            },
+        ) {
+            observe_runtime_geometry(max_l, h);
+        }
+        g.1.insert(seq, (acts, nll_opt));
+    }
+}
+
 pub(crate) fn collect_prompt_activations(
     model: &LoadedModel,
     tokens: &[i32],
 ) -> Result<HashMap<(usize, BranchSite), Vec<f32>>> {
+    if let Some(key) = clean_prompt_cache_key(model) {
+        let lock = PROMPT_ACT_CACHE.get_or_init(|| Mutex::new((String::new(), HashMap::new())));
+        let hit = {
+            let mut g = lock.lock().unwrap();
+            if g.0 != key {
+                g.0 = key.clone();
+                g.1.clear();
+                None
+            } else {
+                g.1.get(tokens).map(|(acts, _)| acts.clone())
+            }
+        };
+        if let Some(acts) = hit {
+            return Ok(acts);
+        }
+    }
     let _ve_guard = super::virtual_engram::enter_prefill_piece(tokens, 0, tokens.len());
     let _guard = enter_collect_hook();
     let _ = forward_last_logits_f32(model, tokens)?;
@@ -1778,6 +1897,16 @@ pub(crate) fn collect_prompt_activations(
         }
     }) {
         observe_runtime_geometry(max_l, h);
+    }
+    if let Some(key) = clean_prompt_cache_key(model) {
+        let lock = PROMPT_ACT_CACHE.get_or_init(|| Mutex::new((String::new(), HashMap::new())));
+        let mut g = lock.lock().unwrap();
+        if g.0 == key {
+            if g.1.len() >= 2048 {
+                g.1.clear();
+            }
+            g.1.insert(tokens.to_vec(), (acts.clone(), None));
+        }
     }
     Ok(acts)
 }
@@ -2705,6 +2834,22 @@ fn execute_contrast_scan(
     } else {
         (&neg_items[..], &[][..])
     };
+
+    if !has_audio {
+        let mut all_toks: Vec<Vec<i32>> = Vec::with_capacity(pos_items.len() + neg_items.len());
+        for (p, _) in pos_items.iter().chain(neg_items.iter()) {
+            if let Ok(t) = encode_prompt(
+                tokenizer,
+                p,
+                req.no_think,
+                req.prompt_template.as_deref(),
+                req.raw_mode,
+            ) {
+                all_toks.push(t);
+            }
+        }
+        prewarm_prompt_activations_batch(model, &all_toks, false);
+    }
 
     let collect_item_acts =
         |(p, wav_opt): &(String, Option<String>)| -> Result<HashMap<(usize, BranchSite), Vec<f32>>> {
