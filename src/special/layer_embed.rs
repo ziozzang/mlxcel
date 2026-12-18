@@ -607,6 +607,7 @@ fn forward_for_layer_embed(
             input_embeddings: None,
             mask: None,
             last_pos: None,
+            row_last_pos: None,
             seq_ids: None,
         };
         let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;
