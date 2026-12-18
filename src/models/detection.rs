@@ -1147,7 +1147,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // `deepseek_v3` (#2384).
         "deepseek_v3" | "kimi_k2" | "joyai_llm_flash" => Ok(ModelType::DeepSeekV3),
         "deepseek_v32" | "deepseek_v3.2" => Ok(ModelType::DeepSeekV32),
-        "hy_v4" => Ok(ModelType::HyV4),
+        "hy_v4" | "hy_v4_flash" | "hy_v4_flash_text" => Ok(ModelType::HyV4),
         "deepseek_v4" => Ok(ModelType::DeepSeekV4),
         // DeepSeek-V4.1. The top-level VLM config nests the text decoder under
         // `text_config`; the text-only export names it `deepseek_v41_text`.

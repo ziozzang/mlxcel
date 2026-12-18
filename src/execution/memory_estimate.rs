@@ -906,6 +906,11 @@ fn resolve_weight_bytes(model_dir: &Path) -> (u64, WeightsSource) {
     if let Some(bytes) = crate::models::deepseek_v41::stream::preflight_resident_bytes(model_dir) {
         return (bytes, WeightsSource::ExactSafetensors);
     }
+    if let Some(bytes) =
+        crate::models::hy_v4::hy_v4_flash_preflight_resident_bytes(model_dir)
+    {
+        return (bytes, WeightsSource::ExactSafetensors);
+    }
     // A `ple_storage` checkpoint's weight index still names the hard-linked
     // shards holding the table. Count what actually becomes resident.
     if let Some(external) =

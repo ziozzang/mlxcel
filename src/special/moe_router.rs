@@ -992,6 +992,7 @@ pub fn execute_moe_probe(
     let mut all_visits: Vec<Vec<LayerRouterObservation>> = Vec::with_capacity(req.prompts.len());
     let mut token_counts: Vec<usize> = Vec::with_capacity(req.prompts.len());
 
+    let mut encoded_seqs: Vec<Vec<i32>> = Vec::with_capacity(req.prompts.len());
     for prompt in &req.prompts {
         let tokens = encode_prompt(
             tokenizer,
@@ -1001,8 +1002,60 @@ pub fn execute_moe_probe(
             req.raw_mode,
         )?;
         token_counts.push(tokens.len());
-        let visits = run_single_prefill_for_moe(model, &tokens, temp_prof.clone())?;
-        all_visits.push(visits);
+        encoded_seqs.push(tokens);
+    }
+
+    if temp_prof.is_none()
+        && let LoadedModel::HyV4(hy) = model
+        && let Some(flash) = hy.as_flash()
+    {
+        use mlxcel_core::generate::LanguageModel;
+        static MOE_OBS_CACHE: OnceLock<
+            RwLock<(String, HashMap<Vec<i32>, Vec<LayerRouterObservation>>)>,
+        > = OnceLock::new();
+        let cache_lock =
+            MOE_OBS_CACHE.get_or_init(|| RwLock::new((String::new(), HashMap::new())));
+        let fp = format!(
+            "{}|{:?}",
+            current_model_fingerprint(),
+            super::active_layer_schedule(model.num_layers())
+        );
+
+        let mut missing_seqs: Vec<Vec<i32>> = Vec::new();
+        {
+            let mut g = cache_lock.write().unwrap();
+            if g.0 != fp {
+                g.0 = fp.clone();
+                g.1.clear();
+            }
+            for toks in &encoded_seqs {
+                if !g.1.contains_key(toks) && !missing_seqs.contains(toks) {
+                    missing_seqs.push(toks.clone());
+                }
+            }
+        }
+        if !missing_seqs.is_empty() {
+            let prev_prof = super::current_profile();
+            super::set_active_profile(None);
+            let computed = flash.collect_multi_prompt_moe_router(&missing_seqs);
+            super::set_active_profile(prev_prof);
+            let mut g = cache_lock.write().unwrap();
+            if g.1.len() + computed.len() > 1024 {
+                g.1.clear();
+            }
+            for (seq, obs) in missing_seqs.into_iter().zip(computed) {
+                g.1.insert(seq, obs);
+            }
+        }
+        let g = cache_lock.read().unwrap();
+        for toks in &encoded_seqs {
+            all_visits.push(g.1.get(toks).cloned().unwrap_or_default());
+        }
+    } else {
+        for tokens in &encoded_seqs {
+            let visits = run_single_prefill_for_moe(model, tokens, temp_prof.clone())?;
+            all_visits.push(visits);
+        }
     }
 
     let first_visits = &all_visits[0];

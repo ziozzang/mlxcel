@@ -13,14 +13,19 @@
 //! captured images — directly separating *vision-tower blindness* from *LLM text-prior
 //! override* (Track 08 `VGI` causal attribution!).
 
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use mlxcel_core::{MlxArray, dtype};
 use serde::{Deserialize, Serialize};
 
+use super::rank2_adapter::BranchSite;
+
 static VISION_TAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static VISION_PREFILL_DUMP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static VISION_TAP_RING: OnceLock<Mutex<Vec<VisionCapture>>> = OnceLock::new();
+static VISION_PREFILL_DUMP_PATH: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 const MAX_CAPTURES: usize = 24;
 
 #[derive(Debug, Clone)]
@@ -31,6 +36,8 @@ struct VisionCapture {
     token_count: usize,
     hidden_dim: usize,
     mean_l2_norm: f32,
+    max_token_l2_norm: f32,
+    min_token_l2_norm: f32,
     token_dispersion_std: f32,
     mean_vec: Vec<f32>,
 }
@@ -43,6 +50,8 @@ pub struct VisionCaptureSummary {
     pub token_count: usize,
     pub hidden_dim: usize,
     pub mean_l2_norm: f32,
+    pub max_token_l2_norm: f32,
+    pub min_token_l2_norm: f32,
     pub token_dispersion_std: f32,
 }
 
@@ -62,6 +71,85 @@ pub struct VisionTapControlRequest {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub clear: bool,
+    #[serde(default)]
+    pub dump_prefill_bin_path: Option<String>,
+}
+
+fn dump_path_slot() -> &'static Mutex<Option<String>> {
+    VISION_PREFILL_DUMP_PATH.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_dump_prefill_bin_path(path: Option<String>) {
+    let clean = path.filter(|s| !s.trim().is_empty());
+    let active = clean.is_some();
+    if let Some(ref p) = clean {
+        let _ = std::fs::File::create(p);
+    }
+    *dump_path_slot().lock().unwrap() = clean;
+    VISION_PREFILL_DUMP_ACTIVE.store(active, Ordering::Release);
+}
+
+#[inline]
+pub fn is_prefill_dump_active() -> bool {
+    VISION_PREFILL_DUMP_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[cold]
+pub fn record_branch_prefill(visit_idx: usize, site: BranchSite, branch: &MlxArray) {
+    let shape = mlxcel_core::array_shape(branch);
+    if shape.len() < 2 {
+        return;
+    }
+    let h = *shape.last().unwrap_or(&0) as usize;
+    if h == 0 {
+        return;
+    }
+    let total_elems: usize = shape.iter().map(|&d| d.max(0) as usize).product();
+    let seq_tokens = total_elems / h;
+    if seq_tokens <= 1 {
+        return;
+    }
+    let Some(path) = dump_path_slot().lock().unwrap().clone() else {
+        return;
+    };
+    let flat = mlxcel_core::reshape(branch, &[seq_tokens as i32, h as i32]);
+    let f32_arr = mlxcel_core::contiguous(&mlxcel_core::astype(&flat, dtype::FLOAT32), false);
+    mlxcel_core::eval(&f32_arr);
+    let raw = mlxcel_core::array_to_raw_bytes(&f32_arr);
+    if raw.len() != seq_tokens * h * 4 {
+        return;
+    }
+    let vals: Vec<f32> = raw
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let last_row = &vals[(seq_tokens - 1) * h..seq_tokens * h];
+    let mut mean_acc = vec![0.0f64; h];
+    for t in 0..seq_tokens {
+        let r = &vals[t * h..(t + 1) * h];
+        for (c, &v) in r.iter().enumerate() {
+            mean_acc[c] += v as f64;
+        }
+    }
+    let inv = 1.0 / (seq_tokens as f64);
+    let mut buf = Vec::with_capacity(16 + 2 * h * 4);
+    let site_id: u32 = match site {
+        BranchSite::Attn => 0,
+        BranchSite::Mlp => 1,
+    };
+    buf.extend_from_slice(&(visit_idx as u32).to_le_bytes());
+    buf.extend_from_slice(&site_id.to_le_bytes());
+    buf.extend_from_slice(&(h as u32).to_le_bytes());
+    buf.extend_from_slice(&(seq_tokens as u32).to_le_bytes());
+    for &v in last_row {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for &s in &mean_acc {
+        buf.extend_from_slice(&((s * inv) as f32).to_le_bytes());
+    }
+    if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = fh.write_all(&buf);
+    }
 }
 
 fn ring() -> &'static Mutex<Vec<VisionCapture>> {
@@ -120,6 +208,8 @@ fn record_slow(arch: &str, features: &MlxArray) {
 
     let mut mean_vec = vec![0.0f64; h];
     let mut norm_sum = 0.0f64;
+    let mut max_norm = 0.0f64;
+    let mut min_norm = f64::INFINITY;
     for t in 0..token_count {
         let row = &vals[t * h..(t + 1) * h];
         let mut r2 = 0.0f64;
@@ -128,11 +218,20 @@ fn record_slow(arch: &str, features: &MlxArray) {
             mean_vec[c] += vf;
             r2 += vf * vf;
         }
-        norm_sum += r2.sqrt();
+        let rn = r2.sqrt();
+        norm_sum += rn;
+        if rn > max_norm {
+            max_norm = rn;
+        }
+        if rn < min_norm {
+            min_norm = rn;
+        }
     }
     let inv_t = 1.0 / (token_count as f64);
     let mean_f32: Vec<f32> = mean_vec.iter().map(|&s| (s * inv_t) as f32).collect();
     let mean_l2 = (norm_sum * inv_t) as f32;
+    let max_l2 = max_norm as f32;
+    let min_l2 = if min_norm.is_finite() { min_norm as f32 } else { 0.0 };
 
     // Cross-token dispersion RMS distance from mean vector
     let mut disp_sum = 0.0f64;
@@ -159,6 +258,8 @@ fn record_slow(arch: &str, features: &MlxArray) {
         token_count,
         hidden_dim: h,
         mean_l2_norm: mean_l2,
+        max_token_l2_norm: max_l2,
+        min_token_l2_norm: min_l2,
         token_dispersion_std: disp_std,
         mean_vec: mean_f32,
     });
@@ -175,6 +276,8 @@ pub fn snapshot_json() -> serde_json::Value {
             token_count: c.token_count,
             hidden_dim: c.hidden_dim,
             mean_l2_norm: c.mean_l2_norm,
+            max_token_l2_norm: c.max_token_l2_norm,
+            min_token_l2_norm: c.min_token_l2_norm,
             token_dispersion_std: c.token_dispersion_std,
         })
         .collect();

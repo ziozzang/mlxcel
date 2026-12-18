@@ -179,7 +179,7 @@ impl Pcg64 {
 
     /// `Generator.integers(0, bound)` for one `uint64` draw using Lemire's
     /// multiply-and-reject method. `bound` must be nonzero.
-    fn bounded_u64(&mut self, bound: u64) -> u64 {
+    pub(crate) fn bounded_u64(&mut self, bound: u64) -> u64 {
         debug_assert!(bound > 0);
         loop {
             let product = u128::from(self.next_u64()) * u128::from(bound);

@@ -841,6 +841,17 @@ pub fn execute_probe(
     };
 
     // Baseline pass for Z-score calibration
+    if req.baseline_audio_wavs_b64.is_empty() && req.baseline_images_b64.is_empty() {
+        let mut b_toks = Vec::with_capacity(req.baseline_prompts.len());
+        for bp in &req.baseline_prompts {
+            if !bp.is_empty()
+                && let Ok(t) = encode_prompt(tokenizer, bp, req.no_think, None, req.raw_mode)
+            {
+                b_toks.push(t);
+            }
+        }
+        super::scanner::prewarm_prompt_activations_batch(model, &b_toks, false);
+    }
     let mut base_vals: HashMap<String, Vec<f32>> = HashMap::new();
     let base_len = req
         .baseline_prompts
@@ -917,6 +928,16 @@ pub fn execute_probe(
         super::set_active_profile(Some(resolved_p));
     } else {
         super::set_active_profile(None);
+    }
+
+    if !has_any_audio && !has_any_image && super::current_profile().is_none() {
+        let mut p_toks = Vec::with_capacity(req.prompts.len());
+        for p in &req.prompts {
+            if let Ok(t) = encode_prompt(tokenizer, p, req.no_think, None, req.raw_mode) {
+                p_toks.push(t);
+            }
+        }
+        super::scanner::prewarm_prompt_activations_batch(model, &p_toks, req.compute_surprisal);
     }
 
     // Target prompts / audio utterances / VLM images pass (0 decoded tokens! Supports mixed rows!)
@@ -1054,7 +1075,11 @@ pub fn execute_probe(
             };
             let scored = score_activations_against_monitors(&acts, &mon_set);
             let surp = if req.compute_surprisal {
-                Some(compute_prefill_surprisal(model, &toks)?)
+                if let Some(cached_s) = super::scanner::lookup_cached_surprisal(model, &toks) {
+                    Some(cached_s)
+                } else {
+                    Some(compute_prefill_surprisal(model, &toks)?)
+                }
             } else {
                 None
             };
@@ -1285,6 +1310,27 @@ pub fn execute_batch_scan(
     let t0 = std::time::Instant::now();
     if req.items.is_empty() {
         bail!("batch scan requires at least one item");
+    }
+    {
+        let mut batch_toks: Vec<Vec<i32>> = Vec::new();
+        for item in &req.items {
+            if matches!(item.mode, super::scanner::ScanMode::Contrast)
+                && item.positive_audio_wavs_b64.is_empty()
+            {
+                for p in item.positive_prompts.iter().chain(item.negative_prompts.iter()) {
+                    if let Ok(t) = encode_prompt(
+                        tokenizer,
+                        p,
+                        item.no_think,
+                        item.prompt_template.as_deref(),
+                        item.raw_mode,
+                    ) {
+                        batch_toks.push(t);
+                    }
+                }
+            }
+        }
+        super::scanner::prewarm_prompt_activations_batch(model, &batch_toks, false);
     }
     let mut items_out = Vec::with_capacity(req.items.len());
     let mut succeeded = 0usize;

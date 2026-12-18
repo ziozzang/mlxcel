@@ -64,6 +64,8 @@
 mod attention;
 #[path = "hy_v4_config.rs"]
 mod config;
+#[path = "hy_v4_flash.rs"]
+pub mod flash;
 #[path = "hy_v4_hyper.rs"]
 mod hyper;
 #[path = "hy_v4_moe.rs"]
@@ -79,6 +81,7 @@ mod storage_tests;
 
 use std::path::Path;
 
+use mlxcel_core::cache::{CachePool, SequenceId, SequenceStateLayout};
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::slice_axis;
@@ -87,6 +90,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 pub(crate) use self::config::ParityArms;
 pub use self::config::{HyV4Config, IndexerType};
+pub use self::flash::stream::preflight_resident_bytes as hy_v4_flash_preflight_resident_bytes;
 
 use self::attention::HyV4Attention;
 use self::hyper::{IdentityHyperConnection, IdentityHyperHead, hc_expand};
@@ -134,8 +138,7 @@ impl DecoderLayer {
     }
 }
 
-/// Hy4 text model.
-pub struct HyV4Model {
+struct HyV4PreviewModel {
     embed_tokens: UnifiedEmbedding,
     layers: Vec<DecoderLayer>,
     hc_head: IdentityHyperHead,
@@ -145,6 +148,16 @@ pub struct HyV4Model {
     eos_token_ids: Vec<i32>,
 }
 
+enum HyV4Backend {
+    Preview(HyV4PreviewModel),
+    Flash(Box<flash::HyV4FlashModel>),
+}
+
+/// Hy4 / Hy4-flash text model.
+pub struct HyV4Model {
+    backend: HyV4Backend,
+}
+
 impl HyV4Model {
     pub fn forward(
         &self,
@@ -152,46 +165,24 @@ impl HyV4Model {
         caches: &mut [KVCache],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_rows(input_ids, caches, mask, None)
-    }
-
-    /// [`Self::forward`] projecting every position (`row == None`) or only
-    /// position `row` (`[B, 1, vocab]`, the prefill's sampled row).
-    fn forward_rows(
-        &self,
-        input_ids: &MlxArray,
-        caches: &mut [KVCache],
-        mask: Option<&MlxArray>,
-        row: Option<usize>,
-    ) -> UniquePtr<MlxArray> {
-        let h = self.embed_tokens.forward(input_ids);
-        let shape = mlxcel_core::array_shape(&h);
-        let (b, l, d) = (shape[0], shape[1], shape[2]);
-        let h = mlxcel_core::expand_dims(&h, 2);
-        let mut h = mlxcel_core::broadcast_to(&h, &[b, l, self.hc_mult, d]);
-
-        // The DSA selection a `full` layer hands to the `shared` layers after
-        // it; it never outlives one forward.
-        let mut topk: Option<UniquePtr<MlxArray>> = None;
-        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
-            h = layer.forward(&h, mask, cache, &mut topk);
-        }
-
-        // The head, the norm and the LM head act per position, so slicing the
-        // sampled row first yields what the full projection would have.
-        let h = match row {
-            Some(row) => slice_axis(&h, 1, row as i32, row as i32 + 1),
-            None => h,
-        };
-        let h = self.norm.forward(&self.hc_head.forward(&h));
-        match &self.lm_head {
-            Some(head) => head.forward(&h),
-            None => self.embed_tokens.as_linear(&h),
+        match &self.backend {
+            HyV4Backend::Preview(m) => m.forward_rows(input_ids, caches, mask, None),
+            HyV4Backend::Flash(m) => LanguageModel::forward(&**m, input_ids, caches, mask),
         }
     }
 
     pub fn make_caches(&self) -> Vec<KVCache> {
-        (0..self.layers.len()).map(|_| KVCache::new()).collect()
+        match &self.backend {
+            HyV4Backend::Preview(m) => (0..m.layers.len()).map(|_| KVCache::new()).collect(),
+            HyV4Backend::Flash(m) => LanguageModel::make_caches(&**m),
+        }
+    }
+
+    pub fn as_flash(&self) -> Option<&flash::HyV4FlashModel> {
+        match &self.backend {
+            HyV4Backend::Preview(_) => None,
+            HyV4Backend::Flash(m) => Some(&**m),
+        }
     }
 
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<(Self, HyV4Config), String> {
@@ -199,6 +190,15 @@ impl HyV4Model {
         let config = std::fs::read_to_string(model_dir.join("config.json"))
             .map_err(|e| format!("Failed to read config.json: {e}"))?;
         let config = HyV4Config::from_json_str(&config)?;
+        if let Some(fcfg) = &config.flash {
+            let flash_model = flash::HyV4FlashModel::load(model_dir, fcfg)?;
+            return Ok((
+                Self {
+                    backend: HyV4Backend::Flash(Box::new(flash_model)),
+                },
+                config,
+            ));
+        }
         let weights = crate::models::load_text_weights(model_dir, None)?;
         let model = Self::from_weights(&weights, &config)?;
         Ok((model, config))
@@ -207,6 +207,12 @@ impl HyV4Model {
     /// Build from a checkpoint-named weight map. Keys outside the model
     /// (`model.mtp_layers.*`, layers past `num_hidden_layers`) are never read.
     pub fn from_weights(weights: &WeightMap, config: &HyV4Config) -> Result<Self, String> {
+        if let Some(fcfg) = &config.flash {
+            let flash_model = flash::HyV4FlashModel::from_weights(weights, fcfg)?;
+            return Ok(Self {
+                backend: HyV4Backend::Flash(Box::new(flash_model)),
+            });
+        }
         Self::from_weights_with_arms(weights, config, ParityArms::from_env()?)
     }
 
@@ -252,14 +258,53 @@ impl HyV4Model {
         };
 
         Ok(Self {
-            embed_tokens,
-            layers,
-            hc_head,
-            norm,
-            lm_head,
-            hc_mult,
-            eos_token_ids: config.eos_token_ids.clone(),
+            backend: HyV4Backend::Preview(HyV4PreviewModel {
+                embed_tokens,
+                layers,
+                hc_head,
+                norm,
+                lm_head,
+                hc_mult,
+                eos_token_ids: config.eos_token_ids.clone(),
+            }),
         })
+    }
+}
+
+impl HyV4PreviewModel {
+    /// [`HyV4Model::forward`] projecting every position (`row == None`) or only
+    /// position `row` (`[B, 1, vocab]`, the prefill's sampled row).
+    fn forward_rows(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+        row: Option<usize>,
+    ) -> UniquePtr<MlxArray> {
+        let h = self.embed_tokens.forward(input_ids);
+        let shape = mlxcel_core::array_shape(&h);
+        let (b, l, d) = (shape[0], shape[1], shape[2]);
+        let h = mlxcel_core::expand_dims(&h, 2);
+        let mut h = mlxcel_core::broadcast_to(&h, &[b, l, self.hc_mult, d]);
+
+        // The DSA selection a `full` layer hands to the `shared` layers after
+        // it; it never outlives one forward.
+        let mut topk: Option<UniquePtr<MlxArray>> = None;
+        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+            h = layer.forward(&h, mask, cache, &mut topk);
+        }
+
+        // The head, the norm and the LM head act per position, so slicing the
+        // sampled row first yields what the full projection would have.
+        let h = match row {
+            Some(row) => slice_axis(&h, 1, row as i32, row as i32 + 1),
+            None => h,
+        };
+        let h = self.norm.forward(&self.hc_head.forward(&h));
+        match &self.lm_head {
+            Some(head) => head.forward(&h),
+            None => self.embed_tokens.as_linear(&h),
+        }
     }
 }
 
@@ -400,20 +445,131 @@ impl LanguageModel for HyV4Model {
         HyV4Model::forward(self, input_ids, caches, mask)
     }
 
+    fn forward_with_sequence_id(
+        &self,
+        input_ids: &MlxArray,
+        seq_id: Option<SequenceId>,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        match &self.backend {
+            HyV4Backend::Preview(_) => HyV4Model::forward(self, input_ids, caches, mask),
+            HyV4Backend::Flash(m) => {
+                LanguageModel::forward_with_sequence_id(&**m, input_ids, seq_id, caches, mask)
+            }
+        }
+    }
+
+    fn forward_with_embeddings(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        match &self.backend {
+            HyV4Backend::Preview(_) => match input_embeddings {
+                Some(_) => panic!("Hy4-preview does not implement forward_with_embeddings"),
+                None => HyV4Model::forward(self, input_ids, caches, mask),
+            },
+            HyV4Backend::Flash(m) => LanguageModel::forward_with_embeddings(
+                &**m,
+                input_ids,
+                input_embeddings,
+                caches,
+                mask,
+            ),
+        }
+    }
+
+    fn forward_with_embeddings_and_sequence_id(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        seq_id: Option<SequenceId>,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        match &self.backend {
+            HyV4Backend::Preview(_) => match input_embeddings {
+                Some(_) => {
+                    panic!("Hy4-preview does not implement forward_with_embeddings_and_sequence_id")
+                }
+                None => HyV4Model::forward(self, input_ids, caches, mask),
+            },
+            HyV4Backend::Flash(m) => LanguageModel::forward_with_embeddings_and_sequence_id(
+                &**m,
+                input_ids,
+                input_embeddings,
+                seq_id,
+                caches,
+                mask,
+            ),
+        }
+    }
+
     fn last_row_logits(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        _seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         caches: &mut [KVCache],
         mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
-        // No embeddings path: decline so the default keeps its behavior.
-        if input_embeddings.is_some() {
-            return None;
+        match &self.backend {
+            HyV4Backend::Preview(m) => {
+                if input_embeddings.is_some() {
+                    return None;
+                }
+                Some(m.forward_rows(input_ids, caches, mask, Some(last_pos)))
+            }
+            HyV4Backend::Flash(m) => LanguageModel::last_row_logits(
+                &**m,
+                input_ids,
+                input_embeddings,
+                seq_id,
+                caches,
+                mask,
+                last_pos,
+            ),
         }
-        Some(self.forward_rows(input_ids, caches, mask, Some(last_pos)))
+    }
+
+    fn reset_runtime_state(&self) {
+        if let HyV4Backend::Flash(m) = &self.backend {
+            LanguageModel::reset_runtime_state(&**m);
+        }
+    }
+
+    fn sequence_state_layout(&self) -> SequenceStateLayout {
+        match &self.backend {
+            HyV4Backend::Preview(m) => SequenceStateLayout::dense_kv_cache(m.layers.len()),
+            HyV4Backend::Flash(m) => LanguageModel::sequence_state_layout(&**m),
+        }
+    }
+
+    fn prepare_sequence_state(&self, seq_id: SequenceId) {
+        if let HyV4Backend::Flash(m) = &self.backend {
+            LanguageModel::prepare_sequence_state(&**m, seq_id);
+        }
+    }
+
+    fn sync_sequence_storage(
+        &self,
+        seq_id: SequenceId,
+        cache_pool: &mut CachePool,
+    ) -> Result<(), String> {
+        match &self.backend {
+            HyV4Backend::Preview(_) => Ok(()),
+            HyV4Backend::Flash(m) => LanguageModel::sync_sequence_storage(&**m, seq_id, cache_pool),
+        }
+    }
+
+    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
+        if let HyV4Backend::Flash(m) = &self.backend {
+            LanguageModel::release_sequence_state_by_id(&**m, seq_id);
+        }
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
@@ -421,10 +577,30 @@ impl LanguageModel for HyV4Model {
     }
 
     fn num_layers(&self) -> usize {
-        self.layers.len()
+        match &self.backend {
+            HyV4Backend::Preview(m) => m.layers.len(),
+            HyV4Backend::Flash(m) => m.num_layers(),
+        }
+    }
+
+    fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
+        match &self.backend {
+            HyV4Backend::Preview(_) => None,
+            HyV4Backend::Flash(m) => LanguageModel::kv_cache_storage_modes(&**m),
+        }
+    }
+
+    fn supports_padded_prefill(&self) -> bool {
+        match &self.backend {
+            HyV4Backend::Preview(_) => true,
+            HyV4Backend::Flash(m) => LanguageModel::supports_padded_prefill(&**m),
+        }
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        self.eos_token_ids.clone()
+        match &self.backend {
+            HyV4Backend::Preview(m) => m.eos_token_ids.clone(),
+            HyV4Backend::Flash(m) => m.eos_token_ids(),
+        }
     }
 }
