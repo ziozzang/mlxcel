@@ -149,6 +149,20 @@ impl Drop for LayerEmbedGuard {
     }
 }
 
+pub(crate) struct SavedCaptureState(Option<ActiveCaptureState>);
+
+pub(crate) fn take_saved_capture_state() -> Option<SavedCaptureState> {
+    CAPTURE_STATE.with(|s| s.borrow_mut().take().map( Some ).map(SavedCaptureState))
+}
+
+pub(crate) fn put_saved_capture_state(saved: Option<SavedCaptureState>) {
+    CAPTURE_STATE.with(|s| {
+        *s.borrow_mut() = saved.and_then(|w| w.0);
+    });
+    let active = CAPTURE_STATE.with(|s| s.borrow().is_some());
+    LAYER_EMBED_ACTIVE.store(active, Ordering::Release);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn enter_prompt_capture(
     capture_hidden_stages: bool,
@@ -488,6 +502,88 @@ fn collect_yes_no_token_ids(tokenizer: &MlxcelTokenizer) -> (Vec<usize>, Vec<usi
     (yes_ids, no_ids)
 }
 
+fn eval_rerank_pair_from_logits(
+    out: &MlxArray,
+    tokens: &[i32],
+    want_span_nll: bool,
+    want_yes_no: bool,
+    span_start_for_nll: usize,
+    yes_ids: &[usize],
+    no_ids: &[usize],
+) -> Result<(f32, f32)> {
+    let l = tokens.len();
+    let shape = mlxcel_core::array_shape(out);
+    if shape.len() != 3 || (shape[1] as usize) < l {
+        bail!("unexpected logits shape {shape:?} for compute_rerank_logits");
+    }
+    let vocab_i32 = shape[2];
+
+    let span_nll = if want_span_nll && l >= 2 {
+        let first_target = span_start_for_nll.clamp(1, l - 1);
+        let pred_start = first_target - 1;
+        let n_nll = l - first_target;
+        let slice_nll = mlxcel_core::slice(
+            out,
+            &[0, pred_start as i32, 0],
+            &[1, (l - 1) as i32, vocab_i32],
+        );
+        let f32_nll = mlxcel_core::astype(&slice_nll, dtype::FLOAT32);
+        let logp_nll = mlxcel_core::log_softmax(&f32_nll, -1);
+        let target_ids = mlxcel_core::from_slice_i32(
+            &tokens[first_target..l],
+            &[1, n_nll as i32, 1],
+        );
+        let picked = mlxcel_core::take_along_axis(&logp_nll, &target_ids, 2);
+        let mean_lp = mlxcel_core::mean_axis(&picked, 1, false);
+        let contig_lp = mlxcel_core::contiguous(&mean_lp, false);
+        mlxcel_core::eval(&contig_lp);
+        let raw = mlxcel_core::array_to_raw_bytes(&contig_lp);
+        if raw.len() >= 4 {
+            let lp = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            if lp.is_finite() { -lp } else { 0.0 }
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let yn_margin = if want_yes_no && (!yes_ids.is_empty() || !no_ids.is_empty()) {
+        let last_slice = mlxcel_core::slice(
+            out,
+            &[0, (l - 1) as i32, 0],
+            &[1, l as i32, vocab_i32],
+        );
+        let last_f32 = mlxcel_core::astype(&last_slice, dtype::FLOAT32);
+        let last_logp = mlxcel_core::log_softmax(&last_f32, -1);
+        let last_1d = mlxcel_core::reshape(&last_logp, &[vocab_i32]);
+        let mut gather_ids: Vec<i32> = Vec::with_capacity(yes_ids.len() + no_ids.len());
+        for &id in yes_ids {
+            gather_ids.push(id as i32);
+        }
+        for &id in no_ids {
+            gather_ids.push(id as i32);
+        }
+        let idx_arr = mlxcel_core::from_slice_i32(&gather_ids, &[gather_ids.len() as i32]);
+        let picked_yn = mlxcel_core::take(&last_1d, &idx_arr, 0);
+        let contig_yn = mlxcel_core::contiguous(&picked_yn, false);
+        mlxcel_core::eval(&contig_yn);
+        let raw = mlxcel_core::array_to_raw_bytes(&contig_yn);
+        let vals: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let ny = yes_ids.len();
+        let y_indices: Vec<usize> = (0..ny).collect();
+        let n_indices: Vec<usize> = (ny..vals.len()).collect();
+        logaddexp_slice(&vals, &y_indices) - logaddexp_slice(&vals, &n_indices)
+    } else {
+        0.0
+    };
+
+    Ok((span_nll, yn_margin))
+}
+
 fn forward_for_layer_embed(
     model: &LoadedModel,
     tokens: &[i32],
@@ -528,78 +624,16 @@ fn forward_for_layer_embed(
     };
 
     if compute_rerank_logits {
-        let shape = mlxcel_core::array_shape(&out);
-        if shape.len() != 3 || (shape[1] as usize) < l {
-            bail!("unexpected logits shape {shape:?} for compute_rerank_logits");
-        }
-        let vocab_i32 = shape[2];
-
-        // 1) GPU-fused `span_nll` via `take_along_axis` + `mean_axis` (transfers only 4 bytes!)
-        let span_nll = if want_span_nll && l >= 2 {
-            let first_target = span_start_for_nll.clamp(1, l - 1);
-            let pred_start = first_target - 1;
-            let n_nll = l - first_target;
-            let slice_nll = mlxcel_core::slice(
-                &out,
-                &[0, pred_start as i32, 0],
-                &[1, (l - 1) as i32, vocab_i32],
-            );
-            let f32_nll = mlxcel_core::astype(&slice_nll, dtype::FLOAT32);
-            let logp_nll = mlxcel_core::log_softmax(&f32_nll, -1);
-            let target_ids = mlxcel_core::from_slice_i32(
-                &tokens[first_target..l],
-                &[1, n_nll as i32, 1],
-            );
-            let picked = mlxcel_core::take_along_axis(&logp_nll, &target_ids, 2);
-            let mean_lp = mlxcel_core::mean_axis(&picked, 1, false);
-            let contig_lp = mlxcel_core::contiguous(&mean_lp, false);
-            mlxcel_core::eval(&contig_lp);
-            let raw = mlxcel_core::array_to_raw_bytes(&contig_lp);
-            if raw.len() >= 4 {
-                let lp = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                if lp.is_finite() { -lp } else { 0.0 }
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-
-        // 2) GPU-fused 1-row final-token `Yes/No` log-probability margin via `take` (transfers <= 32 bytes!)
-        let yn_margin = if want_yes_no && (!yes_ids.is_empty() || !no_ids.is_empty()) {
-            let last_slice = mlxcel_core::slice(
-                &out,
-                &[0, (l - 1) as i32, 0],
-                &[1, l as i32, vocab_i32],
-            );
-            let last_f32 = mlxcel_core::astype(&last_slice, dtype::FLOAT32);
-            let last_logp = mlxcel_core::log_softmax(&last_f32, -1);
-            let last_1d = mlxcel_core::reshape(&last_logp, &[vocab_i32]);
-            let mut gather_ids: Vec<i32> = Vec::with_capacity(yes_ids.len() + no_ids.len());
-            for &id in yes_ids {
-                gather_ids.push(id as i32);
-            }
-            for &id in no_ids {
-                gather_ids.push(id as i32);
-            }
-            let idx_arr = mlxcel_core::from_slice_i32(&gather_ids, &[gather_ids.len() as i32]);
-            let picked_yn = mlxcel_core::take(&last_1d, &idx_arr, 0);
-            let contig_yn = mlxcel_core::contiguous(&picked_yn, false);
-            mlxcel_core::eval(&contig_yn);
-            let raw = mlxcel_core::array_to_raw_bytes(&contig_yn);
-            let vals: Vec<f32> = raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            let ny = yes_ids.len();
-            let y_indices: Vec<usize> = (0..ny).collect();
-            let n_indices: Vec<usize> = (ny..vals.len()).collect();
-            logaddexp_slice(&vals, &y_indices) - logaddexp_slice(&vals, &n_indices)
-        } else {
-            0.0
-        };
-
-        return Ok(Some((span_nll, yn_margin)));
+        let pair = eval_rerank_pair_from_logits(
+            &out,
+            tokens,
+            want_span_nll,
+            want_yes_no,
+            span_start_for_nll,
+            yes_ids,
+            no_ids,
+        )?;
+        return Ok(Some(pair));
     }
 
     if !should_skip_lm_head() {
@@ -692,8 +726,9 @@ pub fn execute_layer_embeddings(
         encoded.push((toks, non_bos_start, span_start));
     }
 
-    // 1-prompt warm-up so Metal shader compilation doesn't skew `prompts_per_sec`.
-    {
+    // 1-prompt warm-up so Metal shader compilation doesn't skew `prompts_per_sec`
+    // (skip the extra warm-up pass on SSD-streamed `HyV4Flash` when running large batches).
+    if !matches!(model, LoadedModel::HyV4(hy) if hy.as_flash().is_some()) {
         let (ref w_toks, w_beg, w_sp) = encoded[0];
         let _g = enter_prompt_capture(
             capture_hidden_stages,
@@ -760,72 +795,170 @@ pub fn execute_layer_embeddings(
     };
 
     let t0 = Instant::now();
-    for (toks, non_bos_start, span_start) in &encoded {
-        token_counts.push(toks.len());
-        non_bos_starts.push(*non_bos_start);
-        if let (Some(sv), Some(sp)) = (span_starts_vec.as_mut(), *span_start) {
-            sv.push(sp);
-        }
-        let _g = enter_prompt_capture(
-            capture_hidden_stages,
-            req.capture_all_layers,
-            if multi_targets.is_empty() { eff_target } else { None },
-            multi_targets.clone(),
-            req.stop_after_visit,
-            req.skip_lm_head,
-            *non_bos_start,
-            *span_start,
-            want_tok_seq,
-        );
-        let logit_pair = forward_for_layer_embed(
-            model,
-            toks,
-            req.compute_rerank_logits,
-            want_span_nll,
-            want_yes_no,
-            span_start.unwrap_or((*non_bos_start).max(1)),
-            &yes_ids,
-            &no_ids,
-        )?;
-        if let Some((snll, ynm)) = logit_pair {
-            if let Some(ref mut v) = span_nlls_out {
-                v.push(snll);
-            }
-            if let Some(ref mut v) = yn_margins_out {
-                v.push(ynm);
+    if let LoadedModel::HyV4(hy) = model
+        && let Some(flash) = hy.as_flash()
+    {
+        for (toks, non_bos_start, span_start) in &encoded {
+            token_counts.push(toks.len());
+            non_bos_starts.push(*non_bos_start);
+            if let (Some(sv), Some(sp)) = (span_starts_vec.as_mut(), *span_start) {
+                sv.push(sp);
             }
         }
-        let (names, n_pools, h, raw_bytes, tok_seq_opt) = finish_prompt_capture()?;
-        if capture_hidden_stages {
-            if names.is_empty() {
-                bail!("layer_embed captured 0 stages");
-            }
-            if let Some(ref prev_names) = stage_names_out {
-                if prev_names.len() != names.len() || hidden_size_out != h || num_pools_out != n_pools {
-                    bail!(
-                        "inconsistent captured stage geometry {}x{}x{} vs {}x{}x{}",
-                        num_pools_out,
-                        prev_names.len(),
-                        hidden_size_out,
-                        n_pools,
-                        names.len(),
-                        h
+        let _active_guard = LayerEmbedGuard;
+        flash
+            .collect_multi_prompt_layer_embed(
+                &encoded,
+                req.stop_after_visit,
+                req.skip_lm_head,
+                req.compute_rerank_logits,
+                |_idx, nb, sp, h0| {
+                    let g = enter_prompt_capture(
+                        capture_hidden_stages,
+                        req.capture_all_layers,
+                        if multi_targets.is_empty() { eff_target } else { None },
+                        multi_targets.clone(),
+                        req.stop_after_visit,
+                        req.skip_lm_head,
+                        nb,
+                        sp,
+                        want_tok_seq,
                     );
+                    std::mem::forget(g);
+                    record_embed_input(h0);
+                },
+                |_idx| {
+                    let (names, n_pools, h, raw_bytes, tok_seq_opt) =
+                        finish_prompt_capture().map_err(|e| e.to_string())?;
+                    if capture_hidden_stages {
+                        if names.is_empty() {
+                            return Err("layer_embed captured 0 stages".to_string());
+                        }
+                        if let Some(ref prev_names) = stage_names_out {
+                            if prev_names.len() != names.len()
+                                || hidden_size_out != h
+                                || num_pools_out != n_pools
+                            {
+                                return Err(format!(
+                                    "inconsistent captured stage geometry {}x{}x{} vs {}x{}x{}",
+                                    num_pools_out,
+                                    prev_names.len(),
+                                    hidden_size_out,
+                                    n_pools,
+                                    names.len(),
+                                    h
+                                ));
+                            }
+                        } else {
+                            stage_names_out = Some(names);
+                            num_pools_out = n_pools;
+                            hidden_size_out = h;
+                        }
+                        if let Some(ref mut f) = bin_file {
+                            f.write_all(&raw_bytes).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    if let Some(ref mut tf) = tok_file {
+                        let (n_tok, raw_t) = tok_seq_opt
+                            .ok_or_else(|| "token_seq_arr missing at target_visit".to_string())?;
+                        tf.write_all(&n_tok.to_le_bytes())
+                            .map_err(|e| e.to_string())?;
+                        tf.write_all(&raw_t).map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                },
+                |_idx, toks, nb, sp, logits| {
+                    let (snll, ynm) = eval_rerank_pair_from_logits(
+                        logits,
+                        toks,
+                        want_span_nll,
+                        want_yes_no,
+                        sp.unwrap_or(nb.max(1)),
+                        &yes_ids,
+                        &no_ids,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if let Some(ref mut v) = span_nlls_out {
+                        v.push(snll);
+                    }
+                    if let Some(ref mut v) = yn_margins_out {
+                        v.push(ynm);
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+    } else {
+        for (toks, non_bos_start, span_start) in &encoded {
+            token_counts.push(toks.len());
+            non_bos_starts.push(*non_bos_start);
+            if let (Some(sv), Some(sp)) = (span_starts_vec.as_mut(), *span_start) {
+                sv.push(sp);
+            }
+            let _g = enter_prompt_capture(
+                capture_hidden_stages,
+                req.capture_all_layers,
+                if multi_targets.is_empty() { eff_target } else { None },
+                multi_targets.clone(),
+                req.stop_after_visit,
+                req.skip_lm_head,
+                *non_bos_start,
+                *span_start,
+                want_tok_seq,
+            );
+            let logit_pair = forward_for_layer_embed(
+                model,
+                toks,
+                req.compute_rerank_logits,
+                want_span_nll,
+                want_yes_no,
+                span_start.unwrap_or((*non_bos_start).max(1)),
+                &yes_ids,
+                &no_ids,
+            )?;
+            if let Some((snll, ynm)) = logit_pair {
+                if let Some(ref mut v) = span_nlls_out {
+                    v.push(snll);
                 }
-            } else {
-                stage_names_out = Some(names);
-                num_pools_out = n_pools;
-                hidden_size_out = h;
+                if let Some(ref mut v) = yn_margins_out {
+                    v.push(ynm);
+                }
             }
-            if let Some(ref mut f) = bin_file {
-                f.write_all(&raw_bytes)?;
+            let (names, n_pools, h, raw_bytes, tok_seq_opt) = finish_prompt_capture()?;
+            if capture_hidden_stages {
+                if names.is_empty() {
+                    bail!("layer_embed captured 0 stages");
+                }
+                if let Some(ref prev_names) = stage_names_out {
+                    if prev_names.len() != names.len()
+                        || hidden_size_out != h
+                        || num_pools_out != n_pools
+                    {
+                        bail!(
+                            "inconsistent captured stage geometry {}x{}x{} vs {}x{}x{}",
+                            num_pools_out,
+                            prev_names.len(),
+                            hidden_size_out,
+                            n_pools,
+                            names.len(),
+                            h
+                        );
+                    }
+                } else {
+                    stage_names_out = Some(names);
+                    num_pools_out = n_pools;
+                    hidden_size_out = h;
+                }
+                if let Some(ref mut f) = bin_file {
+                    f.write_all(&raw_bytes)?;
+                }
             }
-        }
-        if let Some(ref mut tf) = tok_file {
-            let (n_tok, raw_t) = tok_seq_opt
-                .ok_or_else(|| anyhow::anyhow!("token_seq_arr missing at target_visit"))?;
-            tf.write_all(&n_tok.to_le_bytes())?;
-            tf.write_all(&raw_t)?;
+            if let Some(ref mut tf) = tok_file {
+                let (n_tok, raw_t) = tok_seq_opt
+                    .ok_or_else(|| anyhow::anyhow!("token_seq_arr missing at target_visit"))?;
+                tf.write_all(&n_tok.to_le_bytes())?;
+                tf.write_all(&raw_t)?;
+            }
         }
     }
     let elapsed_sec = t0.elapsed().as_secs_f64();

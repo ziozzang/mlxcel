@@ -1347,7 +1347,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::DeepSeekV2 => &["deepseek_v2"],
         ModelType::DeepSeekV3 => &["deepseek_v3", "kimi_k2", "joyai_llm_flash"],
         ModelType::DeepSeekV32 => &["deepseek_v32", "deepseek_v3.2"],
-        ModelType::HyV4 => &["hy_v4"],
+        ModelType::HyV4 => &["hy_v4", "hy_v4_flash", "hy_v4_flash_text"],
         ModelType::DeepSeekV4 => &["deepseek_v4"],
         ModelType::DeepSeekV41 | ModelType::DeepSeekV41VLM => {
             &["deepseek_v41", "deepseek_v41_text"]

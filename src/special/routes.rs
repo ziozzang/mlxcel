@@ -572,6 +572,11 @@ pub async fn post_vision_tap(
     if req.clear {
         super::vision_tap::clear();
     }
+    if req.dump_prefill_bin_path.is_some() {
+        super::vision_tap::set_dump_prefill_bin_path(req.dump_prefill_bin_path);
+    } else if req.enabled == Some(false) {
+        super::vision_tap::set_dump_prefill_bin_path(None);
+    }
     if let Some(en) = req.enabled {
         super::vision_tap::set_enabled(en);
     }

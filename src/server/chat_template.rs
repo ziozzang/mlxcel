@@ -2122,7 +2122,42 @@ fn preprocess_python_conditional_expressions(mut out: String) -> String {
             "{%- if end_turn -%}<|eot|>{%- else -%}<|eom|>{%- endif -%}",
         ),
         ("args is not mapping", "not (args is mapping)"),
+        ("message['content'] is not mapping", "not (message['content'] is mapping)"),
+        ("content is not mapping", "not (content is mapping)"),
         ("v is not string", "not (v is string)"),
+        ("value is not string", "not (value is string)"),
+        ("t.defer_loading is not defined", "not (t.defer_loading is defined)"),
+        ("{}｜>'.format(HYTK)", "' ~ HYTK ~ '｜>'"),
+        ("{}>'.format(HYTK)", "' ~ HYTK ~ '>'"),
+        ("tojson(ensure_ascii=False)", "tojson"),
+        (
+            "{%- if not reasoning_effort is defined %}\n    {%- set reasoning_effort = 'high' %}",
+            "{%- if not reasoning_effort is defined %}\n    {%- if enable_thinking is defined and not enable_thinking %}\n        {%- set reasoning_effort = 'no_think' %}\n    {%- else %}\n        {%- set reasoning_effort = 'high' %}\n    {%- endif %}",
+        ),
+        (
+            "{%- set t = tool['function'] if tool is mapping and 'function' in tool else tool -%}",
+            "{%- if tool is mapping and 'function' in tool -%}{%- set t = tool['function'] -%}{%- else -%}{%- set t = tool -%}{%- endif -%}",
+        ),
+        (
+            "{%- set func = tool['function'] if tool is mapping and 'function' in tool else tool -%}",
+            "{%- if tool is mapping and 'function' in tool -%}{%- set func = tool['function'] -%}{%- else -%}{%- set func = tool -%}{%- endif -%}",
+        ),
+        (
+            "{%- set message_id = tool_message['tool_call_id'] if tool_message['tool_call_id'] is defined else tool_message['id'] -%}",
+            "{%- if tool_message['tool_call_id'] is defined -%}{%- set message_id = tool_message['tool_call_id'] -%}{%- else -%}{%- set message_id = tool_message['id'] -%}{%- endif -%}",
+        ),
+        (
+            "{%- for tool_message in (order_ns.ordered if order_ns.matched else tool_messages) -%}",
+            "{%- set _iter_tools = tool_messages -%}{%- if order_ns.matched -%}{%- set _iter_tools = order_ns.ordered -%}{%- endif -%}{%- for tool_message in _iter_tools -%}",
+        ),
+        (
+            "{%- set tool_call_id = tool['id'] if tool['id'] is defined and tool['id'] else tool['tool_call_id'] %}",
+            "{%- if tool['id'] is defined and tool['id'] %}{%- set tool_call_id = tool['id'] %}{%- else %}{%- set tool_call_id = tool['tool_call_id'] %}{%- endif %}",
+        ),
+        (
+            "{%- set prev_ns.tool_call_ids = ids_ns.ids if ids_ns.complete else [] %}",
+            "{%- if ids_ns.complete %}{%- set prev_ns.tool_call_ids = ids_ns.ids %}{%- else %}{%- set prev_ns.tool_call_ids = [] %}{%- endif %}",
+        ),
     ];
     for (from, to) in replacements {
         if out.contains(from) {

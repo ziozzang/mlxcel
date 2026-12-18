@@ -3000,6 +3000,21 @@ where
                 preparation,
             }))
         }
+        VlmRuntimeRef::Hy4Flash(model) => {
+            let (embeddings, image_blocks, total_image_tokens) = model
+                .prepare_vlm_inputs(prompt_tokens, images)
+                .map_err(anyhow::Error::msg)?;
+            let preparation = Some(VlmPreparationSummary::QwenVlm {
+                image_blocks,
+                video_blocks: 0,
+                total_image_tokens,
+                total_video_tokens: 0,
+            });
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation,
+            }))
+        }
         VlmRuntimeRef::HunyuanVl(model) => {
             // Per image the merger emits mh * (mw + 1) + 2 rows (newline column
             // plus begin/end framing), so the prompt needs exactly that many
