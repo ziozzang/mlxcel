@@ -4936,12 +4936,22 @@ impl Gemma4TextModel {
             // `input_layernorm` (same launch shape and reduction as MLX's
             // kernel). Not handed to the layer that may trim the tail first
             // (its input changes shape there), nor across the per-row verify
-            // path.
-            let next_norm = self.layers.get(i + 1).and_then(|next| {
-                let trims = trim_row.is_some() && i + 1 == self.config.first_kv_shared_layer_idx();
-                (!trims && row_offsets.is_none() && !profile_per_layer)
-                    .then_some(&next.input_layernorm)
-            });
+            // path, nor when Pseudo-mHC / layer-embedding hooks alter `h`
+            // between visits; resolves the actual next visit index under
+            // custom `layer_loops` schedules.
+            let next_norm = visits
+                .get(visit_idx + 1)
+                .copied()
+                .filter(|_| mhc_state.is_none() && !crate::special::layer_embed::is_active())
+                .and_then(|next_idx| {
+                    let next = self.layers.get(next_idx)?;
+                    let trims = !tail_trimmed
+                        && trim_row.is_some()
+                        && (next_idx == self.config.first_kv_shared_layer_idx()
+                            || next.self_attn.is_kv_shared_layer);
+                    (!trims && row_offsets.is_none() && !profile_per_layer)
+                        .then_some(&next.input_layernorm)
+                });
             let normed_input = normed_h.take();
             let (next_h, stored_kv, next_normed) = if let Some(offsets) = row_offsets.as_deref() {
                 let (next_h, stored_kv, inexact) = layer.forward_verify_rows(

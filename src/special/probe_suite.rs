@@ -1998,9 +1998,16 @@ pub fn execute_diff_mri(
                 req.no_think,
             )?;
             if let Some(ref save_p) = req.reference_path {
+                let safe = super::validate_special_output_path(save_p)?;
+                if let Some(parent) = safe.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
                 let s = serde_json::to_string_pretty(&fp)?;
-                std::fs::write(save_p, s)
-                    .with_context(|| format!("failed to write reference fingerprint to {save_p}"))?;
+                std::fs::write(&safe, s).with_context(|| {
+                    format!("failed to write reference fingerprint to {}", safe.display())
+                })?;
             }
             Ok(serde_json::json!({
                 "action": "fingerprint",

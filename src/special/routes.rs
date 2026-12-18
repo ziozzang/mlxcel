@@ -568,19 +568,28 @@ pub async fn get_vision_tap() -> Json<serde_json::Value> {
 /// POST /v1/special/vision_tap
 pub async fn post_vision_tap(
     Json(req): Json<super::vision_tap::VisionTapControlRequest>,
-) -> Json<serde_json::Value> {
+) -> Response {
     if req.clear {
         super::vision_tap::clear();
     }
-    if req.dump_prefill_bin_path.is_some() {
-        super::vision_tap::set_dump_prefill_bin_path(req.dump_prefill_bin_path);
+    let dump_res = if req.dump_prefill_bin_path.is_some() {
+        super::vision_tap::set_dump_prefill_bin_path(req.dump_prefill_bin_path)
     } else if req.enabled == Some(false) {
-        super::vision_tap::set_dump_prefill_bin_path(None);
+        super::vision_tap::set_dump_prefill_bin_path(None)
+    } else {
+        Ok(())
+    };
+    if let Err(err) = dump_res {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response();
     }
     if let Some(en) = req.enabled {
         super::vision_tap::set_enabled(en);
     }
-    Json(super::vision_tap::snapshot_json())
+    Json(super::vision_tap::snapshot_json()).into_response()
 }
 
 /// GET /v1/special/trace

@@ -757,19 +757,25 @@ pub fn execute_layer_embeddings(
 
     let mut bin_file = match req.output_bin_path.as_deref() {
         Some(path) if !path.trim().is_empty() => {
-            if let Some(parent) = std::path::Path::new(path).parent() {
+            let safe = super::validate_special_output_path(path)?;
+            if let Some(parent) = safe.parent()
+                && !parent.as_os_str().is_empty()
+            {
                 std::fs::create_dir_all(parent)?;
             }
-            Some(std::io::BufWriter::new(std::fs::File::create(path)?))
+            Some(std::io::BufWriter::new(std::fs::File::create(&safe)?))
         }
         _ => None,
     };
     let mut tok_file = match req.output_token_seq_bin_path.as_deref() {
         Some(path) if !path.trim().is_empty() => {
-            if let Some(parent) = std::path::Path::new(path).parent() {
+            let safe = super::validate_special_output_path(path)?;
+            if let Some(parent) = safe.parent()
+                && !parent.as_os_str().is_empty()
+            {
                 std::fs::create_dir_all(parent)?;
             }
-            Some(std::io::BufWriter::new(std::fs::File::create(path)?))
+            Some(std::io::BufWriter::new(std::fs::File::create(&safe)?))
         }
         _ => None,
     };
