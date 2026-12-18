@@ -3991,6 +3991,19 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
         startup.port,
         &api_keys,
     )?;
+    if let Ok(resolution) =
+        crate::server::transport::resolve_listen_target(&startup.host, startup.port)
+    {
+        let local_only = match &resolution.target {
+            crate::server::transport::ListenTarget::Unix(_) => true,
+            crate::server::transport::ListenTarget::Tcp { host, .. } => is_loopback_bind_host(host),
+        };
+        crate::special::configure_special_api_for_listener(
+            local_only,
+            !api_keys.is_empty(),
+            &startup.host,
+        );
+    }
     // Server-side MCP tool loop (#1457): refused before any child process
     // starts and before the model loads.
     validate_mcp_startup(&startup, &api_keys, no_chat)?;
