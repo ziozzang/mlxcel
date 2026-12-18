@@ -80,6 +80,11 @@ impl Drop for InterveneGuard {
 /// Fast-path interceptor invoked from `rank2_adapter::apply_active_rank2_visit`.
 /// Costs a single relaxed atomic load when no intervention is running.
 #[inline]
+pub fn is_active() -> bool {
+    INTERVENE_HOOK_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[inline]
 pub fn intercept_branch(
     visit_idx: usize,
     site: BranchSite,
@@ -223,6 +228,7 @@ fn forward_last_logits_vec(model: &LoadedModel, tokens: &[i32]) -> Result<Vec<f3
             input_embeddings: None,
             mask: None,
             last_pos: Some(l.saturating_sub(1)),
+            row_last_pos: None,
             seq_ids: None,
         };
         let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;

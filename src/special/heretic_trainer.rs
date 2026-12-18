@@ -160,6 +160,11 @@ impl Drop for TrialOverrideGuard {
 /// Fast-path intercept invoked by `rank2_adapter::apply_active_rank2_site`.
 /// Returns `None` immediately in 1 CPU instruction when no Heretic job is active.
 #[inline]
+pub fn is_active() -> bool {
+    INTERCEPT_MODE.with(Cell::get) != MODE_IDLE
+}
+
+#[inline]
 pub fn intercept_branch(
     layer_idx: usize,
     site: BranchSite,
@@ -1488,6 +1493,7 @@ fn eval_last_logits_f32(model: &LoadedModel, tokens: &[i32]) -> Result<Vec<f32>>
             input_embeddings: None,
             mask: None,
             last_pos: Some(last_pos),
+            row_last_pos: None,
             seq_ids: None,
         };
         let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;

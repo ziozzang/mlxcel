@@ -515,6 +515,16 @@ pub fn current_layer_visit_info() -> Option<(usize, usize, usize, usize)> {
         .map(|ctx| (ctx.visit_idx, ctx.phys_idx, ctx.physical_layers, ctx.rep_idx))
 }
 
+#[inline]
+pub fn is_any_hook_active() -> bool {
+    crate::special::scanner::is_active()
+        || crate::special::intervene::is_active()
+        || crate::special::heretic_trainer::is_active()
+        || crate::special::moderation::is_any_hook_active()
+        || super::current_profile().is_some()
+        || super::dynamics::current_dynamics_override().is_some()
+}
+
 /// Apply active Rank-2 / Heretic directional terms using the thread-local
 /// layer context set by [`enter_layer`] / [`enter_layer_visit`].
 #[inline]
