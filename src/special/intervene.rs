@@ -378,6 +378,12 @@ fn parse_zero_ablate_by_site(
     for pid in parsed {
         if let Some(ch) = pid.channel {
             by_site.entry((pid.layer, pid.site)).or_default().push(ch);
+        } else {
+            bail!(
+                "zero_ablate requires channel-addressed ParamIds like `22.attn#171` (got `{}.{}` without `#channel`)",
+                pid.layer,
+                pid.site.as_str()
+            );
         }
     }
     for chs in by_site.values_mut() {
@@ -906,13 +912,23 @@ mod tests {
         );
 
         // 3. Out-of-range channel index must return Err instead of silent no-op
-        let mut oob_chan = req;
+        let mut oob_chan = req.clone();
         oob_chan.param_ids = vec!["0.attn#99999".to_string()];
         let err_chan = execute_intervene(&loaded, &tokenizer, &oob_chan)
             .expect_err("out-of-range channel 99999 must fail");
         assert!(
             err_chan.to_string().contains("exceeds model hidden_size"),
             "unexpected error: {err_chan}"
+        );
+
+        // 3b. Mixed channeled + channel-less ParamIds must fail instead of dropping channel-less entry
+        let mut mixed_no_chan = req;
+        mixed_no_chan.param_ids = vec!["0.attn#0".to_string(), "1.mlp".to_string()];
+        let err_no_chan = execute_intervene(&loaded, &tokenizer, &mixed_no_chan)
+            .expect_err("channel-less ParamId in zero_ablate must fail");
+        assert!(
+            err_no_chan.to_string().contains("without `#channel`"),
+            "unexpected error: {err_no_chan}"
         );
 
         // 4. Scanner activation collection & dynamic layer_loops also fire on Qwen3.5

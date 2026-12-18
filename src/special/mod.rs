@@ -198,11 +198,37 @@ pub fn run_one_background_training_tick(
     }
 }
 
-/// Returns `true` when `MLXCEL_DISABLE_SPECIAL_API` is set to `"1"`, `"true"`, or `"yes"`.
-pub fn is_special_api_disabled() -> bool {
-    std::env::var("MLXCEL_DISABLE_SPECIAL_API")
+static SPECIAL_REMOTE_AUTO_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn env_flag_truthy(name: &str) -> bool {
+    std::env::var(name)
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Auto-disable `/v1/special/*` management routes when binding a non-loopback `--host`
+/// without `--api-key` (unless `MLXCEL_ALLOW_REMOTE_SPECIAL_API=1` is explicitly set).
+pub fn configure_special_api_for_listener(local_only: bool, has_api_keys: bool, host: &str) {
+    use std::sync::atomic::Ordering;
+    let auto_disable =
+        !local_only && !has_api_keys && !env_flag_truthy("MLXCEL_ALLOW_REMOTE_SPECIAL_API");
+    SPECIAL_REMOTE_AUTO_DISABLED.store(auto_disable, Ordering::Release);
+    if auto_disable && !env_flag_truthy("MLXCEL_DISABLE_SPECIAL_API") {
+        tracing::warn!(
+            "/v1/special/* white-box management API is auto-disabled because --host {host:?} is \
+             not loopback and no --api-key is configured. Configure --api-key, bind to 127.0.0.1 / \
+             localhost, or set MLXCEL_ALLOW_REMOTE_SPECIAL_API=1 to expose it."
+        );
+    }
+}
+
+/// Returns `true` when `MLXCEL_DISABLE_SPECIAL_API=1` is set OR when the listener
+/// auto-disabled `/v1/special/*` on an unauthenticated non-loopback interface.
+pub fn is_special_api_disabled() -> bool {
+    use std::sync::atomic::Ordering;
+    env_flag_truthy("MLXCEL_DISABLE_SPECIAL_API")
+        || SPECIAL_REMOTE_AUTO_DISABLED.load(Ordering::Acquire)
 }
 
 /// Validate a user-supplied adapter or artifact basename (no directory separators,
