@@ -309,6 +309,22 @@ async fn non_stream_completion(
     let mut options =
         build_generate_options_with_live(&request.params, &state.config, &live, false);
     options.priority = priority;
+    options.special_profile = crate::special::global_registry().resolve(&request.model);
+    let decoding_policy = crate::special::global_registry().resolve_decoding_policy(&request.model);
+    if !decoding_policy.is_empty() {
+        crate::special::decoding_policy::apply_script_mask(
+            &decoding_policy,
+            &state.tokenizer,
+            &mut options.sampling.token_bias,
+        );
+        crate::special::decoding_policy::apply_initial_dual_temp(
+            &decoding_policy,
+            request.params.temperature.is_some(),
+            false,
+            &mut options.sampling,
+        );
+        options.decoding_policy = Some(decoding_policy);
+    }
     options.reasoning_budget = budget_override;
     // `/v1/completions` takes a raw prompt just like `/completion`;
     // the request body is not routed through the chat template so the prompt
@@ -322,7 +338,16 @@ async fn non_stream_completion(
     // to reach the chat-shaped routes only, so a long shared prefix sent here
     // was re-prefilled on every request whatever the flag said. This route has
     // no per-request `cache_prompt` field, so the server-wide switch governs.
-    options.prompt_cache_ctx = build_raw_prompt_cache_context(&state, None);
+    options.prompt_cache_ctx = build_raw_prompt_cache_context(&state, None).map(|mut ctx| {
+        if let Some(salt) = options
+            .special_profile
+            .as_ref()
+            .and_then(|p| p.adapter_cache_salt.as_ref())
+        {
+            ctx.model_id = salt.clone();
+        }
+        ctx
+    });
 
     // In the legacy format, `logprobs` is a number (top-k); 0 means return only
     // the selected token's log-prob, None means don't return logprobs at all.
@@ -390,7 +415,9 @@ async fn non_stream_completion(
         // #1473: this route now consults the prompt cache, so report what it
         // supplied. Always present when the cache is on, so a client can tell
         // "cache on, cold" from "cache off".
-        .with_cached_tokens(result.cached_tokens, state.prompt_cache.is_some()),
+        .with_cached_tokens(result.cached_tokens, state.prompt_cache.is_some())
+        .with_special_monitors(result.special_monitors)
+        .with_special_adaptive_loop(result.special_adaptive_loop),
     ))
 }
 
@@ -420,6 +447,22 @@ async fn stream_completion(
     let mut options =
         build_generate_options_with_live(&request.params, &state.config, &live, false);
     options.priority = priority;
+    options.special_profile = crate::special::global_registry().resolve(&request.model);
+    let decoding_policy = crate::special::global_registry().resolve_decoding_policy(&request.model);
+    if !decoding_policy.is_empty() {
+        crate::special::decoding_policy::apply_script_mask(
+            &decoding_policy,
+            &state.tokenizer,
+            &mut options.sampling.token_bias,
+        );
+        crate::special::decoding_policy::apply_initial_dual_temp(
+            &decoding_policy,
+            request.params.temperature.is_some(),
+            false,
+            &mut options.sampling,
+        );
+        options.decoding_policy = Some(decoding_policy);
+    }
     options.reasoning_budget = budget_override;
     options.diffusion.diffusing = request.params.diffusion.diffusing;
     // see non_stream_completion — raw-text endpoint, no
@@ -432,7 +475,16 @@ async fn stream_completion(
     // to reach the chat-shaped routes only, so a long shared prefix sent here
     // was re-prefilled on every request whatever the flag said. This route has
     // no per-request `cache_prompt` field, so the server-wide switch governs.
-    options.prompt_cache_ctx = build_raw_prompt_cache_context(&state, None);
+    options.prompt_cache_ctx = build_raw_prompt_cache_context(&state, None).map(|mut ctx| {
+        if let Some(salt) = options
+            .special_profile
+            .as_ref()
+            .and_then(|p| p.adapter_cache_salt.as_ref())
+        {
+            ctx.model_id = salt.clone();
+        }
+        ctx
+    });
 
     // #1473: this route now consults the prompt cache, so the streaming usage
     // chunk reports what it supplied, exactly as the chat stream does.

@@ -262,8 +262,18 @@ impl ExternalPleTable {
 
     fn dequantize(&self, records: &[u8], count: usize) -> UniquePtr<MlxArray> {
         let row_width = self.row_width;
-        let stride = self.shared.stride;
         let quantization = self.quantization;
+        let n = count as i32;
+        match quantization.mode {
+            PleMode::Bf16 => {
+                return mlxcel_core::from_bytes_f16(records, &[n, row_width as i32], true);
+            }
+            PleMode::F16 => {
+                return mlxcel_core::from_bytes_f16(records, &[n, row_width as i32], false);
+            }
+            PleMode::Affine | PleMode::Nvfp4 => {}
+        }
+        let stride = self.shared.stride;
         let mut offsets = Vec::new();
         let mut within = 0;
         for &(name, _, item) in quantization.tensors() {
@@ -279,7 +289,6 @@ impl ExternalPleTable {
             }
             staged
         };
-        let n = count as i32;
         let groups = (row_width / quantization.group_size()) as i32;
         let weight = mlxcel_core::from_bytes(
             &column(0),
@@ -295,6 +304,7 @@ impl ExternalPleTable {
                 mlxcel_core::from_bytes(&column(1), &[n, groups], mlxcel_core::dtype::UINT8),
                 None,
             ),
+            PleMode::Bf16 | PleMode::F16 => unreachable!("handled above"),
         };
         let biases_ptr: *const MlxArray = biases
             .as_ref()

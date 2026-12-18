@@ -141,8 +141,12 @@ pub(crate) fn build_prompt_cache_request_context(
     // Digest the resolved multimodal payload. Empty slices (text-only) hash to
     // `MultimodalDigest::empty()`, leaving the composed key unchanged.
     let mm_digest = multimodal_digest_from_vecs(image_data, audio_data);
+    let effective_model_id = crate::special::global_registry()
+        .resolve(&request.model)
+        .and_then(|p| p.adapter_cache_salt.clone())
+        .unwrap_or_else(|| state.display_model_id().to_string());
     Some(PromptCacheRequestContext {
-        model_id: state.display_model_id().to_string(),
+        model_id: effective_model_id,
         // Key cache entries by the effective adapter scales (#1439) so a
         // POST /lora-adapters swap can never resurrect KV computed under a
         // different configuration. Chat requests always carry the server
@@ -391,13 +395,28 @@ pub async fn chat_completions(
     headers: HeaderMap,
     request: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Response {
-    let request = match super::parse_json_request(request) {
+    let mut request = match super::parse_json_request(request) {
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
     if let Some(response) = super::chat_not_available(&state) {
         return response.into_response();
     }
+
+    // Real-time `/v1/moderations` session header fallback (`X-Moderation-Session-Id` / `X-Session-Id`).
+    if request.resolve_moderation_session().0.is_none()
+        && let Some(hdr_sid) = headers
+            .get("x-moderation-session-id")
+            .or_else(|| headers.get("x-session-id"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        request
+            .extra_body_fields
+            .insert("session_id".to_string(), serde_json::Value::String(hdr_sid.to_string()));
+    }
+    let attached_mod_sid = request.resolve_moderation_session().0;
 
     let stream_owner = super::stream::request_stream_owner(&state, &headers);
     let conversation_id = request
@@ -408,7 +427,7 @@ pub async fn chat_completions(
         .as_deref()
         .map(|id| state.stream_sessions.reserve(id, stream_owner.clone()));
 
-    match PendingStream::run(
+    let mut resp = match PendingStream::run(
         pending_stream.as_ref(),
         chat_completion_request(
             &state,
@@ -422,7 +441,14 @@ pub async fn chat_completions(
     {
         Ok(response) => response,
         Err(error) => generation_error_to_response(error).into_response(),
+    };
+    if let Some(sid) = attached_mod_sid
+        && let Ok(val) = axum::http::HeaderValue::from_str(&sid)
+    {
+        resp.headers_mut()
+            .insert("x-moderation-session-id", val);
     }
+    resp
 }
 
 async fn chat_completion_request(
@@ -845,7 +871,9 @@ pub(crate) async fn non_stream_chat_completion(
             )
             .with_cached_tokens(cached_tokens, prompt_cache_enabled)
             .with_florence2_result(florence2_result)
-            .with_timings(timings.clone()),
+            .with_timings(timings.clone())
+            .with_special_monitors(result.special_monitors.clone())
+            .with_special_adaptive_loop(result.special_adaptive_loop.clone()),
         ));
     }
 
@@ -914,7 +942,9 @@ pub(crate) async fn non_stream_chat_completion(
             )
             .with_cached_tokens(cached_tokens, prompt_cache_enabled)
             .with_reasoning_content_alias_field(shaped.reasoning_content, reasoning_alias_field)
-            .with_timings(timings.clone());
+            .with_timings(timings.clone())
+            .with_special_monitors(result.special_monitors.clone())
+            .with_special_adaptive_loop(result.special_adaptive_loop.clone());
             if result.finish_reason == "length" {
                 response.choices[0].finish_reason = Some(result.finish_reason);
             }
@@ -958,7 +988,9 @@ pub(crate) async fn non_stream_chat_completion(
             .with_reasoning_content_alias_field(shaped.reasoning_content, reasoning_alias_field)
             .with_florence2_result(florence2_result)
             .with_reasoning_only(reasoning_only)
-            .with_timings(timings.clone()),
+            .with_timings(timings.clone())
+            .with_special_monitors(result.special_monitors.clone())
+            .with_special_adaptive_loop(result.special_adaptive_loop.clone()),
         ));
     }
 
@@ -1027,7 +1059,9 @@ pub(crate) async fn non_stream_chat_completion(
         .with_reasoning_content_alias_field(shaped.reasoning_content, reasoning_alias_field)
         .with_florence2_result(florence2_result)
         .with_reasoning_only(reasoning_only)
-        .with_timings(timings.clone()),
+        .with_timings(timings.clone())
+        .with_special_monitors(result.special_monitors)
+        .with_special_adaptive_loop(result.special_adaptive_loop),
     ))
 }
 

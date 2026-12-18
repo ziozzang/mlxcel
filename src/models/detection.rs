@@ -1221,6 +1221,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "exaone" => Ok(ModelType::ExaOne),
         "exaone4" => Ok(ModelType::ExaOne4),
         "exaone_moe" => Ok(ModelType::ExaOneMoe),
+        "kanana2_o" | "kanana2_o_text" => Ok(ModelType::Kanana2O),
         "olmo" => Ok(ModelType::Olmo),
         "olmo2" => Ok(ModelType::Olmo2),
         "olmo3" => Ok(ModelType::Olmo3),

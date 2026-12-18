@@ -39,14 +39,47 @@
 //! model builder picks it unless `MLXCEL_ENGRAM_OFFLOAD` is set).
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use mlxcel_core::{MlxArray, UniquePtr};
 
+/// Open a shard file for positional reads without polluting the unified OS page cache.
+fn open_uncached_file(path: &Path) -> Result<File, String> {
+    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` is a valid open descriptor; `F_NOCACHE` takes an int flag.
+        unsafe {
+            libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn pread_exact(file: &File, buf: &mut [u8], offset: u64, path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+        .map_err(|e| format!("pread {}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn pread_exact(_file: &File, buf: &mut [u8], offset: u64, path: &Path) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("seek {}: {e}", path.display()))?;
+    f.read_exact(buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))
+}
+
 /// One tensor plane inside a shard.
 struct RowSource {
     path: PathBuf,
+    file: File,
     /// Byte offset of element zero (header length included).
     data_offset: u64,
     /// Bytes per row.
@@ -60,8 +93,8 @@ struct RowSource {
 }
 
 impl RowSource {
-    /// Read the requested rows into one contiguous buffer, opening the shard
-    /// once for the whole gather instead of once per row.
+    /// Read the requested rows into one contiguous buffer via parallel positional
+    /// `pread` on the persistent uncached descriptor using the shared V4.1 I/O pool.
     fn read_rows(&self, rows: &[usize]) -> Result<Vec<u8>, String> {
         let row_bytes = usize::try_from(self.row_bytes).map_err(|_| {
             format!(
@@ -76,10 +109,10 @@ impl RowSource {
                 self.path.display()
             )
         })?;
-        let mut bytes = vec![0_u8; total];
-        let mut file = std::fs::File::open(&self.path)
-            .map_err(|e| format!("open {}: {e}", self.path.display()))?;
-        let mut cursor = 0_usize;
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let mut offsets = Vec::with_capacity(rows.len());
         for &row in rows {
             if row >= self.rows {
                 return Err(format!(
@@ -92,11 +125,57 @@ impl RowSource {
                 .checked_mul(self.row_bytes)
                 .and_then(|delta| self.data_offset.checked_add(delta))
                 .ok_or_else(|| format!("{}: engram row offset overflows", self.path.display()))?;
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|e| format!("seek {}: {e}", self.path.display()))?;
-            file.read_exact(&mut bytes[cursor..cursor + row_bytes])
-                .map_err(|e| format!("read {}: {e}", self.path.display()))?;
-            cursor += row_bytes;
+            offsets.push(offset);
+        }
+        let mut bytes = vec![0_u8; total];
+        if rows.len() <= 2 {
+            for (idx, &offset) in offsets.iter().enumerate() {
+                pread_exact(
+                    &self.file,
+                    &mut bytes[idx * row_bytes..(idx + 1) * row_bytes],
+                    offset,
+                    &self.path,
+                )?;
+            }
+            return Ok(bytes);
+        }
+
+        let base_addr = bytes.as_mut_ptr() as usize;
+        let file_ptr = &self.file as *const File as usize;
+        let path_ptr = &self.path as *const PathBuf as usize;
+        let offsets_ptr = offsets.as_ptr() as usize;
+        let count = offsets.len();
+        let err_slot: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let err_ptr = &err_slot as *const std::sync::Mutex<Option<String>> as usize;
+
+        super::stream::run_parallel_io(count, 16, move |start, end| {
+            // SAFETY: `run_parallel_io` blocks until every worker finishes, so `bytes`,
+            // `self.file`, `self.path`, `offsets`, and `err_slot` outlive all tasks,
+            // and `[start..end]` partitions disjoint `row_bytes` slices of `bytes`.
+            unsafe {
+                let file = &*(file_ptr as *const File);
+                let path = &*(path_ptr as *const PathBuf);
+                let offs = std::slice::from_raw_parts(offsets_ptr as *const u64, count);
+                for idx in start..end {
+                    let dst = std::slice::from_raw_parts_mut(
+                        (base_addr + idx * row_bytes) as *mut u8,
+                        row_bytes,
+                    );
+                    if let Err(e) = pread_exact(file, dst, offs[idx], path) {
+                        let mut guard = (&*(err_ptr as *const std::sync::Mutex<Option<String>>))
+                            .lock()
+                            .unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        if let Some(err) = err_slot.into_inner().unwrap() {
+            return Err(err);
         }
         Ok(bytes)
     }
@@ -126,7 +205,9 @@ fn mlx_dtype(name: &str) -> Option<(i32, u64)> {
         "F16" => (mlxcel_core::dtype::FLOAT16, 2),
         "BF16" => (mlxcel_core::dtype::BFLOAT16, 2),
         "U32" => (mlxcel_core::dtype::UINT32, 4),
-        "U8" | "I8" | "F8_E4M3" => (mlxcel_core::dtype::UINT8, 1),
+        "U8" | "I8" | "F8_E4M3" | "F8_E8M0" | "F8_E4M3FN" | "F8_E8M0FNU" => {
+            (mlxcel_core::dtype::UINT8, 1)
+        }
         _ => return None,
     })
 }
@@ -323,8 +404,10 @@ fn row_source(
             "{raw}: tensor ends at byte {data_end}, past the {file_len}-byte shard"
         ));
     }
+    let file = open_uncached_file(&path)?;
     Ok(Some(RowSource {
         path,
+        file,
         data_offset,
         row_bytes,
         rows: rows as usize,
@@ -380,26 +463,58 @@ impl OffloadedEngramTable {
                 biases.rows
             ));
         }
-        // A packed plane stores `dims * bits / 32` uint32 per row.
-        let dims = if scales.is_some() && weight.dtype == mlxcel_core::dtype::UINT32 {
-            if bits <= 0 {
+        // A packed plane stores `dims * bits / 32` uint32 per row, whereas the
+        // official HF checkpoint stores `F8_E4M3` (`UINT8` `[rows, 256]`) or
+        // `I8` (`UINT8` `[rows, dims/2]`) alongside `F8_E8M0` scales (`UINT8`
+        // `[rows, dims/32]`). Resolve the effective `(dims, group_size, bits, mode)`
+        // for both converted and native block-float tables.
+        let (dims, eff_group_size, eff_bits, eff_mode) = if let Some(sc) = &scales {
+            if weight.dtype == mlxcel_core::dtype::UINT32 {
+                if bits <= 0 {
+                    return Err(format!(
+                        "{prefix}: quantized engram table needs a positive bit width, got {bits}"
+                    ));
+                }
+                if group_size <= 0 {
+                    return Err(format!(
+                        "{prefix}: quantized engram table needs a positive group size, got {group_size}"
+                    ));
+                }
+                let packed = u64::from(weight.row_shape[0] as u32)
+                    .checked_mul(32)
+                    .ok_or_else(|| format!("{prefix}.weight: packed width overflows"))?
+                    / bits as u64;
+                let d = usize::try_from(packed).map_err(|_| {
+                    format!("{prefix}.weight: packed width does not fit in memory")
+                })?;
+                (d, group_size, bits, mode.to_string())
+            } else if weight.dtype == mlxcel_core::dtype::UINT8 && biases.is_none() {
+                let w_cols = weight.row_shape[0] as usize;
+                let s_cols = *sc.row_shape.first().unwrap_or(&0) as usize;
+                if w_cols == 0 || !w_cols.is_multiple_of(4) || s_cols == 0 {
+                    return Err(format!(
+                        "{prefix}.weight: native byte-packed engram row width {w_cols} / scale width {s_cols} is invalid"
+                    ));
+                }
+                // Official DeepSeek-V4.1 engram: F8_E4M3 [rows, 256] + F8_E8M0 [rows, 8] -> 256 / 8 == 32 (mxfp8).
+                // Byte-packed FP4 engram: I8/U8 [rows, 128] + F8_E8M0 [rows, 8] -> (128 * 2) / 8 == 32 (mxfp4).
+                if w_cols == s_cols * 32 {
+                    (w_cols, 32, 8, "mxfp8".to_string())
+                } else if w_cols * 2 == s_cols * 32 {
+                    (w_cols * 2, 32, 4, "mxfp4".to_string())
+                } else {
+                    return Err(format!(
+                        "{prefix}: cannot infer mxfp layout from byte row width {w_cols} and scale width {s_cols}"
+                    ));
+                }
+            } else {
                 return Err(format!(
-                    "{prefix}: quantized engram table needs a positive bit width, got {bits}"
+                    "{prefix}.weight: unsupported quantized engram dtype {}",
+                    weight.dtype
                 ));
             }
-            if group_size <= 0 {
-                return Err(format!(
-                    "{prefix}: quantized engram table needs a positive group size, got {group_size}"
-                ));
-            }
-            let packed = u64::from(weight.row_shape[0] as u32)
-                .checked_mul(32)
-                .ok_or_else(|| format!("{prefix}.weight: packed width overflows"))?
-                / bits as u64;
-            usize::try_from(packed)
-                .map_err(|_| format!("{prefix}.weight: packed width does not fit in memory"))?
         } else {
-            weight.row_shape[0] as usize
+            (weight.row_shape[0] as usize, group_size, bits, mode.to_string())
         };
         Ok(Some(Self {
             rows,
@@ -407,9 +522,9 @@ impl OffloadedEngramTable {
             weight,
             scales,
             biases,
-            group_size,
-            bits,
-            mode: mode.to_string(),
+            group_size: eff_group_size,
+            bits: eff_bits,
+            mode: eff_mode,
         }))
     }
 
@@ -425,9 +540,14 @@ impl OffloadedEngramTable {
     /// Read `rows` and dequantize them into one array of `rows.len()` rows.
     fn read_rows(&self, rows: &[usize]) -> Result<UniquePtr<MlxArray>, String> {
         let count = rows.len();
-        let weight = self.weight.to_array(&self.weight.read_rows(rows)?, count);
+        let raw_weight = self.weight.to_array(&self.weight.read_rows(rows)?, count);
         let Some(scales) = &self.scales else {
-            return Ok(mlxcel_core::astype(&weight, mlxcel_core::dtype::FLOAT32));
+            return Ok(mlxcel_core::astype(&raw_weight, mlxcel_core::dtype::FLOAT32));
+        };
+        let weight = if mlxcel_core::array_dtype(&raw_weight) == mlxcel_core::dtype::UINT8 {
+            mlxcel_core::view(&raw_weight, mlxcel_core::dtype::UINT32)
+        } else {
+            raw_weight
         };
         let scales_arr = scales.to_array(&scales.read_rows(rows)?, count);
         let biases_arr = match &self.biases {

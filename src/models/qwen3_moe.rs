@@ -229,13 +229,27 @@ impl SparseMoeBlock {
 
         // Get router logits
         let logits = self.router.forward(&x_flat);
+        let n_experts = mlxcel_core::array_shape(&logits)[1];
+        let moe_hook = crate::special::moe_router::is_moe_hook_active();
+        let logits = if moe_hook {
+            crate::special::moe_router::apply_pre_router_overrides(logits, n_experts as usize)
+        } else {
+            logits
+        };
 
         // Apply softmax to get routing probabilities
         let gates = mlxcel_core::softmax(&logits, -1);
+        if moe_hook {
+            crate::special::moe_router::observe_router_probabilities(
+                &gates,
+                self.num_experts_per_tok,
+                true,
+                None,
+            );
+        }
 
         // Top-k selection using argpartition
         let k = self.num_experts_per_tok as i32;
-        let n_experts = mlxcel_core::array_shape(&logits)[1];
         let kth = n_experts - k;
 
         let indices = mlxcel_core::argpartition(&logits, kth, -1);
@@ -252,6 +266,13 @@ impl SparseMoeBlock {
         if self.norm_topk_prob {
             let sum = mlxcel_core::sum_axis(&scores, -1, true);
             scores = mlxcel_core::divide(&scores, &sum);
+        }
+        if moe_hook {
+            scores = crate::special::moe_router::apply_post_topk_overrides(
+                &topk_indices,
+                scores,
+                n_experts as usize,
+            );
         }
 
         // Apply experts and weighted-sum. Fused single-token decode kernel
@@ -773,11 +794,19 @@ impl DecoderLayer {
         // Pre-norm attention
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward(&normed, cache, mask);
+        let attn_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            attn_out,
+        );
         let h = mlxcel_core::add(x, &attn_out);
 
         // Pre-norm MLP/MoE
         let normed = self.post_attention_layernorm.forward(&h);
         let mlp_out = self.mlp.forward(&normed);
+        let mlp_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            mlp_out,
+        );
         mlxcel_core::add(&h, &mlp_out)
     }
 
@@ -878,6 +907,10 @@ impl DecoderLayer {
             mask,
         );
         let attn_out = self.self_attn.o_proj.forward(&attn_concat);
+        let attn_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            attn_out,
+        );
         let h = mlxcel_core::add(x, &attn_out);
         let attn_ms = if profile {
             mlxcel_core::eval(&h);
@@ -901,6 +934,10 @@ impl DecoderLayer {
             }
             _ => self.mlp.forward(&normed),
         };
+        let mlp_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            mlp_out,
+        );
         let out = mlxcel_core::add(&h, &mlp_out);
         let mlp_ms = if profile {
             mlxcel_core::eval(&out);
@@ -1029,23 +1066,39 @@ impl Qwen3MoeModel {
         // Embed tokens
         let mut h = self.embed_tokens.forward(input_ids);
 
-        // Pass through transformer layers
+        // Pass through transformer layers (supports dynamic per-profile `layer_loops`)
         let mut attn_ms_total = 0.0f64;
         let mut moe_ms_total = 0.0f64;
-        for (i, layer) in self.layers.iter().enumerate() {
-            if profile_blocks {
-                let is_moe = matches!(layer.mlp, MLPType::MoE(_));
-                let (next_h, attn_ms, mlp_ms) = layer.forward_profiled(&h, &mut caches[i], mask);
-                h = next_h;
-                attn_ms_total += attn_ms;
-                moe_ms_total += mlp_ms;
-                let mlp_tag = if is_moe { "E" } else { "M" };
-                eprintln!(
-                    "[QWEN3_MOE_BLOCK {}] attn={:.2}ms mlp{}={:.2}ms",
-                    i, attn_ms, mlp_tag, mlp_ms
-                );
-            } else {
-                h = layer.forward(&h, &mut caches[i], mask);
+        let n = self.layers.len();
+        if let Some(schedule) = crate::special::active_layer_schedule(n)
+            && caches.len() == schedule.len()
+        {
+            let mut mhc_state = crate::special::pseudo_mhc::PseudoMhcState::from_active(n);
+            for (visit_idx, &phys_idx) in schedule.iter().enumerate() {
+                let _layer_guard =
+                    crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n);
+                h = self.layers[phys_idx].forward(&h, &mut caches[visit_idx], mask);
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
+            }
+        } else {
+            for (i, layer) in self.layers.iter().enumerate() {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(i);
+                if profile_blocks {
+                    let is_moe = matches!(layer.mlp, MLPType::MoE(_));
+                    let (next_h, attn_ms, mlp_ms) = layer.forward_profiled(&h, &mut caches[i], mask);
+                    h = next_h;
+                    attn_ms_total += attn_ms;
+                    moe_ms_total += mlp_ms;
+                    let mlp_tag = if is_moe { "E" } else { "M" };
+                    eprintln!(
+                        "[QWEN3_MOE_BLOCK {}] attn={:.2}ms mlp{}={:.2}ms",
+                        i, attn_ms, mlp_tag, mlp_ms
+                    );
+                } else {
+                    h = layer.forward(&h, &mut caches[i], mask);
+                }
             }
         }
 
@@ -1086,24 +1139,46 @@ impl Qwen3MoeModel {
 
         let mut attn_ms_total = 0.0f64;
         let mut mlp_ms_total = 0.0f64;
-        for layer_idx in 0..self.layers.len() {
-            let mut layer_caches: Vec<&mut KVCache> = batch_caches
-                .iter_mut()
-                .map(|caches| &mut caches[layer_idx])
-                .collect();
-            let (next_h, attn_ms, mlp_ms) = self.layers[layer_idx].forward_batched_timed(
-                &h,
-                &mut layer_caches,
-                mask,
-                profile_blocks,
-            );
-            h = next_h;
-            if profile_blocks {
-                attn_ms_total += attn_ms;
-                mlp_ms_total += mlp_ms;
-                eprintln!(
-                    "[QWEN3_MOE_BLOCK {layer_idx}] b={b} attn={attn_ms:.2}ms mlp={mlp_ms:.2}ms"
+        let n = self.layers.len();
+        if let Some(schedule) = crate::special::active_layer_schedule(n)
+            && batch_caches.iter().all(|c| c.len() == schedule.len())
+        {
+            for (visit_idx, &phys_idx) in schedule.iter().enumerate() {
+                let _layer_guard =
+                    crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n);
+                let mut layer_caches: Vec<&mut KVCache> = batch_caches
+                    .iter_mut()
+                    .map(|caches| &mut caches[visit_idx])
+                    .collect();
+                let (next_h, _, _) = self.layers[phys_idx].forward_batched_timed(
+                    &h,
+                    &mut layer_caches,
+                    mask,
+                    false,
                 );
+                h = next_h;
+            }
+        } else {
+            for layer_idx in 0..n {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer(layer_idx);
+                let mut layer_caches: Vec<&mut KVCache> = batch_caches
+                    .iter_mut()
+                    .map(|caches| &mut caches[layer_idx])
+                    .collect();
+                let (next_h, attn_ms, mlp_ms) = self.layers[layer_idx].forward_batched_timed(
+                    &h,
+                    &mut layer_caches,
+                    mask,
+                    profile_blocks,
+                );
+                h = next_h;
+                if profile_blocks {
+                    attn_ms_total += attn_ms;
+                    mlp_ms_total += mlp_ms;
+                    eprintln!(
+                        "[QWEN3_MOE_BLOCK {layer_idx}] b={b} attn={attn_ms:.2}ms mlp={mlp_ms:.2}ms"
+                    );
+                }
             }
         }
         if profile_blocks {

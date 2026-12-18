@@ -73,6 +73,8 @@ fn options(
         count_prompt_only: false,
         model_reasoning_effort: None,
         diffusion: Default::default(),
+        special_profile: None,
+        decoding_policy: None,
     }
 }
 

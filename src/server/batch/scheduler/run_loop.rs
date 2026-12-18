@@ -395,6 +395,18 @@ impl BatchScheduler {
                     self.run_next_prompt_cache_warmup();
                     self.publish_metrics();
                 }
+                BatchSchedulerAction::Idle
+                    if crate::special::has_pending_background_training() =>
+                {
+                    // Time-sliced native in-server training (N-gram PLE or model-agnostic
+                    // Heretic contrast): runs one micro-tick per idle slot, yielding
+                    // immediately to any foreground inference requests between ticks.
+                    self.discard_lookahead();
+                    crate::special::run_one_background_training_tick(
+                        self.engine.model(),
+                        &self.tokenizer,
+                    );
+                }
                 // b10621 `--sleep-idle-seconds` (#1440): with a window
                 // configured the block is bounded, and its expiry returns from
                 // the loop so the worker can drop this scheduler (freeing the
@@ -411,12 +423,24 @@ impl BatchScheduler {
                 }
                 BatchSchedulerAction::Idle => {
                     self.batch_observability.scheduler_idle();
-                    let received = match self.sleep_idle {
-                        Some(window) => self
-                            .request_rx
-                            .recv_timeout(window)
-                            .map_err(|err| matches!(err, mpsc::RecvTimeoutError::Timeout)),
-                        None => self.request_rx.recv().map_err(|_| false),
+                    let poll_step = std::time::Duration::from_millis(50);
+                    let deadline = self.sleep_idle.map(|w| Instant::now() + w);
+                    let received = loop {
+                        if crate::special::has_pending_background_training() {
+                            break Err(None);
+                        }
+                        let wait = match deadline {
+                            Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                                Some(rem) if !rem.is_zero() => rem.min(poll_step),
+                                _ => break Err(Some(true)),
+                            },
+                            None => poll_step,
+                        };
+                        match self.request_rx.recv_timeout(wait) {
+                            Ok(req) => break Ok(req),
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break Err(Some(false)),
+                        }
                     };
                     match received {
                         Ok(req) => {
@@ -431,7 +455,10 @@ impl BatchScheduler {
                             }
                             self.publish_metrics();
                         }
-                        Err(true) => {
+                        Err(None) => {
+                            // Woken early by native in-server PLE trainer work.
+                        }
+                        Err(Some(true)) => {
                             tracing::info!(
                                 idle_seconds = self.sleep_idle.map(|d| d.as_secs()),
                                 "Idle window expired, entering sleeping state"
@@ -439,7 +466,7 @@ impl BatchScheduler {
                             self.idle_sleep_due = true;
                             break;
                         }
-                        Err(false) => {
+                        Err(Some(false)) => {
                             tracing::info!("Request channel closed, scheduler exiting");
                             break;
                         }

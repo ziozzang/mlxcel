@@ -296,6 +296,8 @@ fn make_slice_sequence_with_id(
         merged_eos: Vec::new(),
         thinking: ThinkingState::disabled(),
         structured: None,
+        special_profile: None,
+        decoding_policy: None,
     };
     (seq, rx)
 }

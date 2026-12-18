@@ -135,8 +135,10 @@ impl IQuestLoopCoderModel {
         // materialized tensors, so this loop would then pin one full K/V window
         // per layer. See `set_kv_cache_layer_modes`, which is why those modes
         // are refused rather than wired.
-        let mut pass1_kv = Vec::with_capacity(self.layers.len());
+        let n = self.layers.len();
+        let mut pass1_kv = Vec::with_capacity(n);
         for (i, layer) in self.layers.iter().enumerate() {
+            let _layer_guard = crate::special::rank2_adapter::enter_layer_visit(i, i, n);
             let (out, keys, values) = layer.forward_pass1(&h, &mut caches[i].pass1, offset);
             h = out;
             pass1_kv.push((keys, values));
@@ -144,6 +146,7 @@ impl IQuestLoopCoderModel {
 
         // Pass 2. Same weights, same positions, gated global/local mix.
         for (i, layer) in self.layers.iter().enumerate() {
+            let _layer_guard = crate::special::rank2_adapter::enter_layer_visit(n + i, i, n);
             let (keys, values) = &pass1_kv[i];
             h = layer.forward_pass2(
                 &h,
@@ -171,7 +174,9 @@ impl IQuestLoopCoderModel {
             let refs: Vec<_> = xs.iter().map(|x| &**x).collect();
             mlxcel_core::concatenate_many(&refs, 0)
         };
+        let n = self.layers.len();
         for (i, layer) in self.layers.iter().enumerate() {
+            let _layer_guard = crate::special::rank2_adapter::enter_layer_visit(i, i, n);
             let (q, k, v) = layer
                 .self_attn
                 .get_qkv_batched(&layer.input_layernorm.forward(&h), &offsets);
@@ -184,10 +189,15 @@ impl IQuestLoopCoderModel {
                 outputs.push(layer.self_attn.attend(&row(&q), &k, &v, 0));
                 kvs.push((k, v));
             }
-            h = layer.feed_forward(&h, &layer.self_attn.project_out(&join(outputs)));
+            let attn_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+                crate::special::rank2_adapter::BranchSite::Attn,
+                layer.self_attn.project_out(&join(outputs)),
+            );
+            h = layer.feed_forward(&h, &attn_out);
             pass1.push(kvs);
         }
         for (i, layer) in self.layers.iter().enumerate() {
+            let _layer_guard = crate::special::rank2_adapter::enter_layer_visit(n + i, i, n);
             let (q, k, v) = layer
                 .self_attn
                 .get_qkv_batched(&layer.input_layernorm.forward(&h), &offsets);
@@ -207,7 +217,11 @@ impl IQuestLoopCoderModel {
                 );
             }
             let mixed = super::iquestloopcoder::mix_gated(&gate, &join(globals), &join(locals));
-            h = layer.feed_forward(&h, &layer.self_attn.project_out(&mixed));
+            let attn_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+                crate::special::rank2_adapter::BranchSite::Attn,
+                layer.self_attn.project_out(&mixed),
+            );
+            h = layer.feed_forward(&h, &attn_out);
         }
         self.logits(&h)
     }

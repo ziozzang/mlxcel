@@ -630,7 +630,10 @@ impl TransformerBlock {
         let (q, k, v) = self.self_attn.get_qkv(&normed, offset);
         let (k_all, v_all) = cache.update_and_fetch(k, v);
         let attn = self.self_attn.attend(&q, &k_all, &v_all, 0);
-        let attn_out = self.self_attn.project_out(&attn);
+        let attn_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            self.self_attn.project_out(&attn),
+        );
         let h = self.feed_forward(x, &attn_out);
         (h, k_all, v_all)
     }
@@ -663,7 +666,10 @@ impl TransformerBlock {
         let attn_local = self.self_attn.attend(&q2, &k2_all, &v2_all, window);
 
         let mixed = mix_gated(&g, &attn_global, &attn_local);
-        let attn_out = self.self_attn.project_out(&mixed);
+        let attn_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            self.self_attn.project_out(&mixed),
+        );
         self.feed_forward(x, &attn_out)
     }
 
@@ -676,7 +682,10 @@ impl TransformerBlock {
     /// same tail.
     pub(crate) fn feed_forward(&self, x: &MlxArray, attn_out: &MlxArray) -> UniquePtr<MlxArray> {
         let (normed, h) = fused_add_rms_norm(&self.post_attention_layernorm, attn_out, x);
-        let ff_out = self.mlp.forward(&normed);
+        let ff_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            self.mlp.forward(&normed),
+        );
         mlxcel_core::add(&h, &ff_out)
     }
 

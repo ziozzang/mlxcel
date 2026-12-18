@@ -142,7 +142,8 @@ pub(crate) fn fused_gate(seq: &SequenceInfo) -> FusedRowGate<'_> {
     FusedRowGate {
         sampling: &seq.sampling,
         needs_mask: seq.structured.is_some(),
-        needs_override: !seq.thinking.is_disabled(),
+        needs_override: !seq.thinking.is_disabled()
+            || crate::special::ngram_bank::has_active_logit_guidance(seq.seq_id),
         logprobs_enabled: seq.logprobs_config.enabled,
     }
 }
@@ -158,6 +159,25 @@ pub(crate) fn step_row<'s>(
         let gate = fused_gate(seq);
         (gate.needs_mask, gate.needs_override)
     };
+    // Model-agnostic dual-phase thinking temperature (`think_temp -> answer_temp`):
+    // synced with native `ThinkingState` (works for every model's thinking markers)
+    // and configurable `close_tags` fallback.
+    if let Some(policy) = seq.decoding_policy.as_ref() {
+        crate::special::decoding_policy::maybe_switch_dual_temp(
+            policy,
+            &seq.thinking,
+            &seq.generated_tokens,
+            tokenizer,
+            &mut seq.sampling,
+        );
+    }
+    crate::special::ngram_bank::apply_step_ngram_bias(
+        seq.seq_id,
+        &seq.prompt_tokens,
+        &seq.generated_tokens,
+        &mut seq.sampling.token_bias,
+    );
+
     let SequenceInfo {
         seq_id,
         sampler,

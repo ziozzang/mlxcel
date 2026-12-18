@@ -160,7 +160,9 @@ fn safetensors_dtype_itemsize(dtype: &str) -> Option<u64> {
         "F64" | "I64" | "U64" => Some(8),
         "F32" | "I32" | "U32" => Some(4),
         "BF16" | "F16" | "I16" | "U16" => Some(2),
-        "F8_E5M2" | "F8_E4M3" | "I8" | "U8" | "BOOL" => Some(1),
+        "F8_E5M2" | "F8_E4M3" | "F8_E8M0" | "F8_E4M3FN" | "F8_E8M0FNU" | "I8" | "U8" | "BOOL" => {
+            Some(1)
+        }
         _ => None,
     }
 }

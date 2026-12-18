@@ -1013,11 +1013,21 @@ impl TransformerBlock {
         // Pre-norm attention
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward_llama4(&normed, cache, mask);
+        let attn_out = crate::special::rank2_adapter::apply_active_rank2_site(
+            self.layer_idx,
+            crate::special::rank2_adapter::BranchSite::Attn,
+            attn_out,
+        );
         let h = mlxcel_core::add(x, &attn_out);
 
         // Pre-norm feed-forward
         let normed = self.post_attention_layernorm.forward(&h);
         let ff_out = self.feed_forward.forward(&normed);
+        let ff_out = crate::special::rank2_adapter::apply_active_rank2_site(
+            self.layer_idx,
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            ff_out,
+        );
         mlxcel_core::add(&h, &ff_out)
     }
 
@@ -1028,9 +1038,19 @@ impl TransformerBlock {
     ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
         if let Some(attn_out) = self.self_attn.forward_batched_decode_rows(&normed, caches) {
+            let attn_out = crate::special::rank2_adapter::apply_active_rank2_site(
+                self.layer_idx,
+                crate::special::rank2_adapter::BranchSite::Attn,
+                attn_out,
+            );
             let h = mlxcel_core::add(x, &attn_out);
             let normed = self.post_attention_layernorm.forward(&h);
             let ff_out = self.feed_forward.forward(&normed);
+            let ff_out = crate::special::rank2_adapter::apply_active_rank2_site(
+                self.layer_idx,
+                crate::special::rank2_adapter::BranchSite::Mlp,
+                ff_out,
+            );
             return mlxcel_core::add(&h, &ff_out);
         }
 
@@ -1061,9 +1081,19 @@ impl TransformerBlock {
     ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward(&normed, cache, mask);
+        let attn_out = crate::special::rank2_adapter::apply_active_rank2_site(
+            self.layer_idx,
+            crate::special::rank2_adapter::BranchSite::Attn,
+            attn_out,
+        );
         let h = mlxcel_core::add(x, &attn_out);
         let normed = self.post_attention_layernorm.forward(&h);
         let ff_out = self.feed_forward.forward(&normed);
+        let ff_out = crate::special::rank2_adapter::apply_active_rank2_site(
+            self.layer_idx,
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            ff_out,
+        );
         mlxcel_core::add(&h, &ff_out)
     }
 

@@ -238,6 +238,18 @@ impl PrefillQueue {
             .map(|seq| seq.lora_scales.clone())
     }
 
+    /// Peek at the resolved special adapter profile of the next sequence that
+    /// [`Self::dequeue`] would return, without removing it.
+    pub fn peek_special_profile(
+        &self,
+    ) -> Option<Option<std::sync::Arc<crate::special::ResolvedProfile>>> {
+        self.high
+            .front()
+            .or_else(|| self.normal.front())
+            .or_else(|| self.low.front())
+            .map(|seq| seq.special_profile.clone())
+    }
+
     /// Peek at the priority of the next sequence that would be dequeued.
     pub fn peek_priority(&self) -> Option<RequestPriority> {
         if !self.high.is_empty() {
@@ -390,6 +402,8 @@ mod tests {
             eos_token_ids: vec![2],
             priority,
             lora_scales: None,
+            special_profile: None,
+            decoding_policy: None,
             logprobs_config: Default::default(),
             vlm_embeddings: None,
             images: Vec::new(),

@@ -199,6 +199,14 @@ pub struct ChatCompletionResponse {
     /// that rule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timings: Option<super::native_completion::NativeTimings>,
+    /// Real-time activation monitor telemetry (`flag` / `block` / `steer`) when
+    /// the request's virtual profile attaches `monitors`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub special_monitors: Option<Vec<crate::special::monitor::MonitorResult>>,
+    /// Adaptive Test-Time Compute loop routing telemetry when the request's virtual
+    /// profile declares `adaptive_loops`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub special_adaptive_loop: Option<crate::special::monitor::AdaptiveLoopTelemetry>,
 }
 
 impl ChatCompletionResponse {
@@ -257,6 +265,8 @@ impl ChatCompletionResponse {
                 prompt_tokens_details: None,
             },
             timings: None,
+            special_monitors: None,
+            special_adaptive_loop: None,
         }
     }
 
@@ -308,6 +318,8 @@ impl ChatCompletionResponse {
                 prompt_tokens_details: None,
             },
             timings: None,
+            special_monitors: None,
+            special_adaptive_loop: None,
         }
     }
 
@@ -341,6 +353,26 @@ impl ChatCompletionResponse {
         timings: Option<super::native_completion::NativeTimings>,
     ) -> Self {
         self.timings = timings;
+        self
+    }
+
+    /// Attach real-time activation monitor telemetry when the profile bound monitors.
+    #[must_use]
+    pub fn with_special_monitors(
+        mut self,
+        monitors: Option<Vec<crate::special::monitor::MonitorResult>>,
+    ) -> Self {
+        self.special_monitors = monitors;
+        self
+    }
+
+    /// Attach Adaptive Test-Time Compute routing telemetry when the profile bound `adaptive_loops`.
+    #[must_use]
+    pub fn with_special_adaptive_loop(
+        mut self,
+        adaptive_loop: Option<crate::special::monitor::AdaptiveLoopTelemetry>,
+    ) -> Self {
+        self.special_adaptive_loop = adaptive_loop;
         self
     }
 
@@ -428,6 +460,10 @@ pub struct CompletionResponse {
     pub system_fingerprint: Option<String>,
     pub choices: Vec<CompletionChoice>,
     pub usage: Usage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub special_monitors: Option<Vec<crate::special::monitor::MonitorResult>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub special_adaptive_loop: Option<crate::special::monitor::AdaptiveLoopTelemetry>,
 }
 
 impl CompletionResponse {
@@ -477,7 +513,27 @@ impl CompletionResponse {
                 total_tokens: prompt_tokens + completion_tokens,
                 prompt_tokens_details: None,
             },
+            special_monitors: None,
+            special_adaptive_loop: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_special_monitors(
+        mut self,
+        monitors: Option<Vec<crate::special::monitor::MonitorResult>>,
+    ) -> Self {
+        self.special_monitors = monitors;
+        self
+    }
+
+    #[must_use]
+    pub fn with_special_adaptive_loop(
+        mut self,
+        adaptive_loop: Option<crate::special::monitor::AdaptiveLoopTelemetry>,
+    ) -> Self {
+        self.special_adaptive_loop = adaptive_loop;
+        self
     }
 
     /// Populate `usage.prompt_tokens_details.cached_tokens`, exactly as

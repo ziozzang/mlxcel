@@ -81,6 +81,9 @@ mod sanitize;
 #[path = "deepseek_v41_block.rs"]
 mod block;
 
+#[path = "deepseek_v41_stream.rs"]
+pub mod stream;
+
 #[cfg(test)]
 #[path = "deepseek_v41_tests.rs"]
 mod deepseek_v41_tests;
@@ -94,6 +97,7 @@ pub(crate) use rope::V41Rope;
 pub(crate) use sanitize::{repack as repack_source_weight, split_o_a_groups};
 
 use std::path::Path;
+use std::sync::Arc;
 
 use mlxcel_core::cache::{CachePool, SequenceId, SequenceStateLayout};
 use mlxcel_core::generate::LanguageModel;
@@ -148,12 +152,72 @@ pub struct DeepSeekV41Model {
     hidden_size: usize,
 }
 
-/// `MLXCEL_ENGRAM_OFFLOAD` selects the row-offloaded engram table path.
-pub(crate) fn engram_offload_enabled() -> bool {
-    matches!(
-        std::env::var("MLXCEL_ENGRAM_OFFLOAD").as_deref(),
-        Ok("1") | Ok("true")
-    )
+/// Auto-offload rule for large Engram tables when `MLXCEL_ENGRAM_OFFLOAD` is unset (`auto`).
+pub(crate) fn should_offload_engram_bytes(
+    engram_bytes: u64,
+    resident_without_mtp: u64,
+    working_set: u64,
+) -> bool {
+    if engram_bytes == 0 {
+        return false;
+    }
+    if engram_bytes >= (4_u64 << 30) {
+        return true;
+    }
+    working_set > 0 && resident_without_mtp > (working_set / 4).saturating_mul(3)
+}
+
+pub(crate) fn resolve_engram_offload(
+    model_dir: &Path,
+    args: &ModelArgs,
+    streaming_experts: bool,
+) -> bool {
+    if args.engram_layer_ids.is_empty() {
+        return false;
+    }
+    if let Ok(raw) = std::env::var("MLXCEL_ENGRAM_OFFLOAD") {
+        let norm = raw.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "1" | "true" | "on" | "yes") {
+            return true;
+        }
+        if matches!(norm.as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+    }
+    if streaming_experts {
+        return true;
+    }
+    if let Some((tot, eng, mtp, _)) = stream::scan_checkpoint_byte_breakdown(model_dir) {
+        let ws = {
+            let w = mlxcel_core::get_wired_limit() as u64;
+            if w > 0 {
+                w
+            } else {
+                mlxcel_core::host_memory::host_memory_status()
+                    .map_or(0, |s| s.usable_bytes())
+            }
+        };
+        return should_offload_engram_bytes(eng, tot.saturating_sub(mtp), ws);
+    }
+    false
+}
+
+pub(crate) fn should_keep_checkpoint_key(
+    key: &str,
+    offload_engram: bool,
+    stream_experts: bool,
+) -> bool {
+    let stripped = key.strip_prefix("language_model.").unwrap_or(key);
+    if stripped.starts_with("mtp.") {
+        return false;
+    }
+    if offload_engram && stripped.contains(".engram.embed.") {
+        return false;
+    }
+    if stream_experts && stream::is_routed_expert_key(key) {
+        return false;
+    }
+    true
 }
 
 impl DeepSeekV41Model {
@@ -165,13 +229,19 @@ impl DeepSeekV41Model {
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
         let args = args.normalized()?;
         let token_map = load_token_map(model_dir)?;
-        let offload = engram_offload_enabled() && !args.engram_layer_ids.is_empty();
+        let expert_stream = stream::V41ExpertStream::resolve(
+            model_dir,
+            args.num_hidden_layers,
+            args.n_routed_experts,
+            args.num_experts_per_tok,
+        )?;
+        let stream_experts = expert_stream.is_some();
+        let offload = resolve_engram_offload(model_dir, &args, stream_experts);
 
-        let weights = if offload {
-            // Skip the engram table tensors entirely: they dominate the
-            // checkpoint, so materializing them would defeat the offload.
+        let weights = if offload || stream_experts {
+            // Skip offloaded engram tables, streamed routed experts, and unused MTP drafting shards.
             mlxcel_core::weights::load_weights_from_dir_index_filtered(model_dir, |key| {
-                !key.contains(".engram.embed.")
+                should_keep_checkpoint_key(key, offload, stream_experts)
             })?
         } else {
             crate::models::load_text_weights(model_dir, None)?
@@ -181,6 +251,7 @@ impl DeepSeekV41Model {
             &args,
             token_map.as_deref(),
             offload.then_some(model_dir),
+            expert_stream.as_ref(),
             false,
         )?;
         Ok((model, args))
@@ -190,7 +261,7 @@ impl DeepSeekV41Model {
     /// offloading needs the checkpoint directory and is unavailable here; the
     /// engram tables must be resident.
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
-        Self::build(weights, args, None, None, false)
+        Self::build(weights, args, None, None, None, false)
     }
 
     /// Sanitize a checkpoint for the VLM path: text names plus the top-level
@@ -204,12 +275,19 @@ impl DeepSeekV41Model {
 
     /// Strict coverage check for the VLM path (vision tensors plus the
     /// image-only router bias).
-    pub(crate) fn validate_vision_weights(
+    pub(crate) fn validate_vision_weights_with_options(
         weights: &WeightMap,
         args: &ModelArgs,
         offload_engram: bool,
+        stream_experts: bool,
     ) -> Result<(), String> {
-        sanitize::validate_weight_coverage(weights, args, offload_engram, true)
+        sanitize::validate_weight_coverage_with_options(
+            weights,
+            args,
+            offload_engram,
+            stream_experts,
+            true,
+        )
     }
 
     fn build(
@@ -217,6 +295,7 @@ impl DeepSeekV41Model {
         args: &ModelArgs,
         token_map: Option<&[i64]>,
         offload_dir: Option<&Path>,
+        expert_stream: Option<&Arc<stream::V41ExpertStream>>,
         keep_vision: bool,
     ) -> Result<Self, String> {
         let args = args.clone().normalized()?;
@@ -225,7 +304,13 @@ impl DeepSeekV41Model {
         } else {
             sanitize::sanitize_weights(weights, &args)?
         };
-        sanitize::validate_weight_coverage(&weights, &args, offload_dir.is_some(), keep_vision)?;
+        sanitize::validate_weight_coverage_with_options(
+            &weights,
+            &args,
+            offload_dir.is_some(),
+            expert_stream.is_some(),
+            keep_vision,
+        )?;
         let image_token_id = if keep_vision {
             Some(i32::try_from(args.image_token_id).map_err(|_| {
                 format!(
@@ -236,15 +321,23 @@ impl DeepSeekV41Model {
         } else {
             None
         };
-        Self::build_from_sanitized(&weights, &args, token_map, offload_dir, image_token_id)
+        Self::build_from_sanitized_with_stream(
+            &weights,
+            &args,
+            token_map,
+            offload_dir,
+            expert_stream,
+            image_token_id,
+        )
     }
 
     /// Build the text decoder from an already sanitized weight map.
-    pub(crate) fn build_from_sanitized(
+    pub(crate) fn build_from_sanitized_with_stream(
         weights: &WeightMap,
         args: &ModelArgs,
         token_map: Option<&[i64]>,
         offload_dir: Option<&Path>,
+        expert_stream: Option<&Arc<stream::V41ExpertStream>>,
         image_token_id: Option<i32>,
     ) -> Result<Self, String> {
         let args = args.clone().normalized()?;
@@ -276,6 +369,7 @@ impl DeepSeekV41Model {
                 layer_idx,
                 layout.as_ref(),
                 offload_dir,
+                expert_stream,
             )?);
         }
         let norm = RMSNorm::new(
@@ -314,7 +408,10 @@ impl DeepSeekV41Model {
     }
 
     fn make_internal_caches(&self) -> Vec<V41LayerCache> {
-        (0..self.layers.len())
+        let n_layers = self.layers.len();
+        let total_visits =
+            crate::special::active_layer_schedule(n_layers).map_or(n_layers, |s| s.len());
+        (0..total_visits)
             .map(|_| V41LayerCache::new(self.sliding_window))
             .collect()
     }
@@ -414,6 +511,7 @@ impl DeepSeekV41Model {
             Some(embeddings) => mlxcel_core::copy(embeddings),
             None => self.embed_tokens.forward(input_ids),
         };
+        crate::special::layer_embed::record_embed_input(&h);
         let dim = *mlxcel_core::array_shape(&h).last().expect("embed output");
         let h = mlxcel_core::expand_dims(&h, 2);
         let mut h = mlxcel_core::broadcast_to(&h, &[b, l, self.hc_mult, dim]);
@@ -423,6 +521,20 @@ impl DeepSeekV41Model {
         let zeros_tail = mlxcel_core::zeros(&[b, l, self.hc_mult - 1], mlxcel_core::dtype::FLOAT32);
         let ones = mlxcel_core::full_f32(&[b, l, 1], 1.0, mlxcel_core::dtype::FLOAT32);
         let mut pre_mix = mlxcel_core::concatenate(&ones, &zeros_tail, -1);
+
+        let n_layers = self.layers.len();
+        let active_schedule =
+            crate::special::active_layer_schedule(n_layers).filter(|s| caches.len() == s.len());
+        let is_looped = active_schedule.is_some();
+        let visits: Vec<usize> = match active_schedule {
+            Some(s) => s,
+            None => (0..n_layers).collect(),
+        };
+        let mut mhc_state = if is_looped {
+            crate::special::pseudo_mhc::PseudoMhcState::from_active(n_layers)
+        } else {
+            None
+        };
 
         let engram_hashes = match (&self.engram_hash, caches.first_mut()) {
             (Some(hash), Some(cache)) => Some(hash.forward(
@@ -436,14 +548,17 @@ impl DeepSeekV41Model {
 
         let mut captured = Vec::new();
         let mut shared = SharedState::default();
-        for (index, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
+        for (visit_idx, (&phys_idx, cache)) in visits.iter().zip(caches.iter_mut()).enumerate() {
+            let _layer_guard =
+                crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n_layers);
+            let layer = &self.layers[phys_idx];
             if let (Some(engram), Some(hashes)) = (&layer.engram, &engram_hashes) {
                 let index = engram.layer_hash_index() as i32;
                 let slice = mlxcel_core::utils::slice_axis(hashes, 2, index, index + 1);
                 let slice = mlxcel_core::squeeze_axis(&slice, 2);
                 h = engram.forward(&h, &slice, engram_mask.as_deref());
             }
-            if capture_layer_ids.is_some_and(|ids| ids.contains(&index)) {
+            if capture_layer_ids.is_some_and(|ids| ids.contains(&phys_idx)) {
                 captured.push(mlxcel_core::mean_axis(&h, 2, false));
             }
             let (next, next_pre) = layer.forward(
@@ -456,6 +571,15 @@ impl DeepSeekV41Model {
             );
             h = next;
             pre_mix = next_pre;
+            if let Some(ref mut mhc) = mhc_state {
+                h = mhc.after_visit(visit_idx, h);
+            }
+            if crate::special::layer_embed::is_active() {
+                let collapsed_tap = hc_collapse(&h, &pre_mix);
+                if crate::special::layer_embed::after_layer_visit(visit_idx, &collapsed_tap) {
+                    break;
+                }
+            }
         }
         for cache in caches.iter() {
             cache.eval_state();
@@ -464,6 +588,14 @@ impl DeepSeekV41Model {
         let h = hc_collapse(&h, &pre_mix);
         let h = mlxcel_core::generate::select_row(h, row);
         let h = self.norm.forward(&h);
+        crate::special::layer_embed::record_final_norm(&h);
+        crate::special::persona_cartridge::evaluate_active_persona_gate(&h);
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return (
+                mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32),
+                captured,
+            );
+        }
         let logits = match &self.lm_head {
             Some(head) => head.forward(&mlxcel_core::astype(&h, mlxcel_core::dtype::FLOAT32)),
             None => self.embed_tokens.as_linear(&h),
@@ -477,10 +609,18 @@ impl DeepSeekV41Model {
         input_embeddings: Option<&MlxArray>,
         seq_id: Option<SequenceId>,
     ) -> UniquePtr<MlxArray> {
+        let expected_visits = crate::special::active_layer_schedule(self.layers.len())
+            .map_or(self.layers.len(), |s| s.len());
         self.sequence_state.with_or_create_sequence_state(
             seq_id,
             || self.make_internal_caches(),
-            |caches| self.forward_with_caches(input_ids, input_embeddings, caches, None),
+            |caches| {
+                if caches.len() != expected_visits {
+                    let mut tmp = self.make_internal_caches();
+                    return self.forward_with_caches(input_ids, input_embeddings, &mut tmp, None);
+                }
+                self.forward_with_caches(input_ids, input_embeddings, caches, None)
+            },
         )
     }
 
@@ -541,10 +681,23 @@ impl LanguageModel for DeepSeekV41Model {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
+        let expected_visits = crate::special::active_layer_schedule(self.layers.len())
+            .map_or(self.layers.len(), |s| s.len());
         Some(self.sequence_state.with_or_create_sequence_state(
             seq_id,
             || self.make_internal_caches(),
-            |caches| self.forward_with_caches(input_ids, input_embeddings, caches, Some(last_pos)),
+            |caches| {
+                if caches.len() != expected_visits {
+                    let mut tmp = self.make_internal_caches();
+                    return self.forward_with_caches(
+                        input_ids,
+                        input_embeddings,
+                        &mut tmp,
+                        Some(last_pos),
+                    );
+                }
+                self.forward_with_caches(input_ids, input_embeddings, caches, Some(last_pos))
+            },
         ))
     }
 
@@ -554,7 +707,10 @@ impl LanguageModel for DeepSeekV41Model {
     }
 
     fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.layers.len())
+        let n_layers = self.layers.len();
+        let total_visits =
+            crate::special::active_layer_schedule(n_layers).map_or(n_layers, |s| s.len());
+        SequenceStateLayout::model_owned(total_visits)
     }
 
     fn prepare_sequence_state(&self, seq_id: SequenceId) {

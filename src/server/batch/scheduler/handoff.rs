@@ -22,6 +22,8 @@ type PrefillHandoff = (Vec<u8>, Option<AcceptedFeedback>);
 
 impl BatchScheduler {
     pub(super) fn release_sequence_caches(&mut self, seq_id: SequenceId) {
+        crate::special::ngram_bank::release_sequence(seq_id);
+        crate::special::moderation::finish_sequence(seq_id);
         self.prompt_cache_prompt_end_stored.remove(&seq_id);
         self.burst_boundary_captured.remove(&seq_id);
         self.prompt_cache_adopted_lineage.remove(&seq_id);
@@ -424,6 +426,8 @@ impl BatchScheduler {
             // Disaggregated handoffs carry no snapshot; the scheduler
             // resolves the server default at application time (#1439).
             lora_scales: None,
+            special_profile: None,
+            decoding_policy: None,
             // The handoff wire format carries neither generation bound, so a
             // disaggregated request is served without them rather than with a
             // guessed value (#1477).
@@ -597,6 +601,8 @@ impl BatchScheduler {
             // Disaggregated handoffs carry no snapshot; the scheduler
             // resolves the server default at application time (#1439).
             lora_scales: None,
+            special_profile: None,
+            decoding_policy: None,
             // The handoff wire format carries neither generation bound, so a
             // disaggregated request is served without them rather than with a
             // guessed value (#1477).
@@ -634,6 +640,13 @@ impl BatchScheduler {
             anyhow::bail!(
                 "handoff decode admission failed: the active batch runs a different LoRA \
                  adapter configuration"
+            );
+        }
+        if !self.special_profile_compatible_with_active(seq.special_profile.as_ref()) {
+            self.release_sequence_caches(seq_id);
+            anyhow::bail!(
+                "handoff decode admission failed: the active batch runs a different special \
+                 adapter profile"
             );
         }
         if self.active_batch.add(seq).is_err() {

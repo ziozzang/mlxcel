@@ -28,7 +28,38 @@ use serde_json::{Map, Value, json};
 use super::ple_manifest::trust::{read_header, resolve_contained};
 use super::ple_manifest::{MANIFEST_VERSION, PleQuantization};
 
-const PLE_MARKER: &str = ".ple.ple_embedding.ngram_embedding.shards.";
+const PLE_SHARDS_MARKER: &str = ".ple.ple_embedding.ngram_embedding.shards.";
+const PLE_SHARD_UNDERSCORE_MARKER: &str = ".ple.ple_embedding.ngram_embedding.shard_";
+
+fn is_ple_shard_key(key: &str) -> bool {
+    key.contains(PLE_SHARDS_MARKER) || key.contains(PLE_SHARD_UNDERSCORE_MARKER)
+}
+
+/// Extract `(stem, tensor_prefix, shard_number)` from either MLX-converted
+/// `...ngram_embedding.shards.{i}.{tensor}` or HuggingFace raw
+/// `...ngram_embedding.shard_{i}.{tensor}` keys.
+fn parse_ple_shard_key(key: &str) -> Result<Option<(&str, &str, u64)>> {
+    if key.contains(PLE_SHARDS_MARKER) {
+        let prefix = key.rsplit_once('.').map(|(head, _)| head).unwrap_or(key);
+        let (stem, shard) = prefix
+            .rsplit_once('.')
+            .ok_or_else(|| anyhow!("malformed PLE key {key}"))?;
+        let number = shard
+            .parse()
+            .with_context(|| format!("malformed PLE shard number in {key}"))?;
+        Ok(Some((stem, prefix, number)))
+    } else if let Some(idx) = key.find(PLE_SHARD_UNDERSCORE_MARKER) {
+        let prefix = key.rsplit_once('.').map(|(head, _)| head).unwrap_or(key);
+        let stem = &key[..idx + ".ple.ple_embedding.ngram_embedding".len()];
+        let after = &prefix[idx + PLE_SHARD_UNDERSCORE_MARKER.len()..];
+        let number = after
+            .parse()
+            .with_context(|| format!("malformed PLE shard number in {key}"))?;
+        Ok(Some((stem, prefix, number)))
+    } else {
+        Ok(None)
+    }
+}
 pub const MANIFEST_NAME: &str = "ple-store.json";
 pub const DEFAULT_ROW_FILE: &str = "ple-q4.rows";
 const PROVENANCE_NAME: &str = "EXTERNAL_PLE.json";
@@ -130,17 +161,13 @@ fn build_ranges(
 ) -> Result<RangeManifest> {
     let mut prefixes: Vec<(u64, String)> = Vec::new();
     let mut stems: Vec<&str> = Vec::new();
-    for key in weight_map.keys().filter(|key| key.contains(PLE_MARKER)) {
-        let prefix = key.rsplit_once('.').map(|(head, _)| head).unwrap_or(key);
+    for key in weight_map.keys() {
+        let Some((stem, prefix, number)) = parse_ple_shard_key(key)? else {
+            continue;
+        };
         if prefixes.iter().any(|(_, known)| known == prefix) {
             continue;
         }
-        let (stem, shard) = prefix
-            .rsplit_once('.')
-            .ok_or_else(|| anyhow!("malformed PLE key {key}"))?;
-        let number = shard
-            .parse()
-            .with_context(|| format!("malformed PLE shard number in {key}"))?;
         prefixes.push((number, prefix.to_string()));
         stems.push(stem);
     }
@@ -173,16 +200,33 @@ fn build_ranges(
     let mut quantization = None;
     let mut row_width = 0usize;
     for (_, prefix) in &prefixes {
-        let params = quantization_block
-            .get(prefix.as_str())
-            .filter(|value| value.is_object())
-            .unwrap_or(&quantization_block);
-        let current = PleQuantization::from_fields(
-            params["bits"].as_u64(),
-            params["group_size"].as_u64(),
-            params["mode"].as_str(),
-        )
-        .ok_or_else(|| anyhow!("unsupported PLE quantization on {prefix}: {params}"))?;
+        let has_scales = weight_map.contains_key(&format!("{prefix}.scales"));
+        let current = if !has_scales {
+            let weight_desc = headers.descriptor(&format!("{prefix}.weight"))?;
+            match weight_desc["dtype"].as_str() {
+                Some("BF16") => PleQuantization::from_fields(Some(16), Some(1), Some("bf16"))
+                    .expect("bf16 is valid"),
+                Some("F16") => PleQuantization::from_fields(Some(16), Some(1), Some("f16"))
+                    .expect("f16 is valid"),
+                other => {
+                    bail!(
+                        "unsupported unquantized PLE dtype {:?} on {prefix}.weight (expected BF16 or F16)",
+                        other
+                    );
+                }
+            }
+        } else {
+            let params = quantization_block
+                .get(prefix.as_str())
+                .filter(|value| value.is_object())
+                .unwrap_or(&quantization_block);
+            PleQuantization::from_fields(
+                params["bits"].as_u64(),
+                params["group_size"].as_u64(),
+                params["mode"].as_str(),
+            )
+            .ok_or_else(|| anyhow!("unsupported PLE quantization on {prefix}: {params}"))?
+        };
         if quantization.is_some_and(|known| known != current) {
             bail!("all PLE shards must use the same quantization");
         }
@@ -203,22 +247,32 @@ fn build_ranges(
             .map_or_else(Vec::new, |dims| {
                 dims.iter().filter_map(Value::as_u64).collect()
             });
-        let [row_count, words] = shape[..] else {
-            bail!("PLE tensor {prefix}.weight has an invalid quantized shape layout: {shape:?}");
+        let [row_count, cols] = shape[..] else {
+            bail!("PLE tensor {prefix}.weight has an invalid shape layout: {shape:?}");
         };
-        let alignment = current.row_alignment();
-        let words_per_block = (current.packed_row_bytes(alignment) / 4) as u64;
-        if words == 0 || !words.is_multiple_of(words_per_block) {
-            bail!(
-                "PLE tensor {prefix}.weight shape {shape:?} requires a positive row_width divisible by the row alignment {alignment}"
-            );
-        }
-        let width = (words / words_per_block)
-            .checked_mul(alignment as u64)
-            .filter(|&width| width <= i32::MAX as u64 && words <= i32::MAX as u64 / 32)
-            .ok_or_else(|| {
-                anyhow!("PLE tensor {prefix}.weight row_width exceeds the MLX i32 dimension limit")
-            })? as usize;
+        let width = if current.is_dense() {
+            if cols == 0 || cols > i32::MAX as u64 {
+                bail!("PLE tensor {prefix}.weight has an invalid dense row_width: {cols}");
+            }
+            cols as usize
+        } else {
+            let words = cols;
+            let alignment = current.row_alignment();
+            let words_per_block = (current.packed_row_bytes(alignment) / 4) as u64;
+            if words == 0 || !words.is_multiple_of(words_per_block) {
+                bail!(
+                    "PLE tensor {prefix}.weight shape {shape:?} requires a positive row_width divisible by the row alignment {alignment}"
+                );
+            }
+            (words / words_per_block)
+                .checked_mul(alignment as u64)
+                .filter(|&width| width <= i32::MAX as u64 && words <= i32::MAX as u64 / 32)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "PLE tensor {prefix}.weight row_width exceeds the MLX i32 dimension limit"
+                    )
+                })? as usize
+        };
         if row_width != 0 && width != row_width {
             bail!(
                 "PLE shards disagree on row_width: {prefix} has {width}, earlier shards have {row_width}"
@@ -410,7 +464,7 @@ pub fn prepare_external_ple_model(
 
     let kept: Map<String, Value> = weight_map
         .into_iter()
-        .filter(|(key, _)| !key.contains(PLE_MARKER))
+        .filter(|(key, _)| !is_ple_shard_key(key))
         .collect();
     let mut linked: Vec<String> = kept
         .values()
@@ -489,7 +543,7 @@ pub fn prepare_external_ple_model(
         .get_mut("quantization")
         .and_then(Value::as_object_mut)
     {
-        quantization.retain(|key, _| !key.contains(PLE_MARKER));
+        quantization.retain(|key, _| !is_ple_shard_key(key));
     }
     write_json(&target.join("config.json"), &config)?;
     write_json(

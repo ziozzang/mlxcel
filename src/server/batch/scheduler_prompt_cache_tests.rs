@@ -591,6 +591,8 @@ fn sequence_info_fields_transport_cache_hit_metadata() {
         merged_eos: Vec::new(),
         thinking: crate::server::thinking_budget::ThinkingState::disabled(),
         structured: None,
+        special_profile: None,
+        decoding_policy: None,
     };
 
     assert_eq!(seq.prefill_start_offset, 73);

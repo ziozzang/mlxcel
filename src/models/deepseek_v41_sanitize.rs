@@ -298,10 +298,11 @@ pub(crate) fn sanitize_weights_with_mode(
 /// Minimal load-parity check: every canonical tensor the builder reads must
 /// be present. A missing tensor fails the load instead of silently
 /// zero-initialising.
-pub(crate) fn validate_weight_coverage(
+pub(crate) fn validate_weight_coverage_with_options(
     weights: &WeightMap,
     args: &ModelArgs,
     offload_engram: bool,
+    stream_experts: bool,
     keep_vision: bool,
 ) -> Result<(), String> {
     let mut required: Vec<String> = vec![
@@ -326,9 +327,6 @@ pub(crate) fn validate_weight_coverage(
             "self_attn.sinks",
             "mlp.gate.weight",
             "mlp.gate.e_score_correction_bias",
-            "mlp.experts.switch_mlp.gate_proj.weight",
-            "mlp.experts.switch_mlp.up_proj.weight",
-            "mlp.experts.switch_mlp.down_proj.weight",
             "mlp.shared_experts.gate_proj.weight",
             "mlp.shared_experts.up_proj.weight",
             "mlp.shared_experts.down_proj.weight",
@@ -340,6 +338,15 @@ pub(crate) fn validate_weight_coverage(
             "ffn_hc.scale",
         ] {
             required.push(format!("{p}.{leaf}"));
+        }
+        if !stream_experts {
+            for leaf in [
+                "mlp.experts.switch_mlp.gate_proj.weight",
+                "mlp.experts.switch_mlp.up_proj.weight",
+                "mlp.experts.switch_mlp.down_proj.weight",
+            ] {
+                required.push(format!("{p}.{leaf}"));
+            }
         }
         if keep_vision {
             required.push(format!("{p}.mlp.gate.e_score_correction_bias_vl"));

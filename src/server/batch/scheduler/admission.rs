@@ -254,6 +254,14 @@ impl BatchScheduler {
             return;
         }
 
+        if images.is_empty() && audio.is_empty() && videos.is_empty() {
+            crate::special::virtual_engram::maybe_augment_kv_prefix_tokens(
+                self.engine.model(),
+                options.special_profile.as_deref(),
+                &mut prompt_tokens,
+            );
+        }
+
         // b10621 context admission (#1472): a prompt that does not fit the
         // per-slot KV bound is refused with upstream's own wording
         // (server-context.cpp, ERROR_TYPE_EXCEED_CONTEXT_SIZE), whether or
@@ -484,8 +492,13 @@ impl BatchScheduler {
         {
             bypass.log_once();
         }
+        let has_layer_loops = options
+            .special_profile
+            .as_deref()
+            .is_some_and(|p| p.has_layer_loops() || p.spec.virtual_engram.is_some());
         let ctx_ref = if (is_multimodal && !vlm_sharing_ok)
             || (!is_multimodal && self.request_memory_policy_enabled())
+            || has_layer_loops
         {
             None
         } else {
@@ -507,7 +520,8 @@ impl BatchScheduler {
                 if outcome == PrefixAdoptOutcome::DenseMiss {
                     self.batch_metrics.record_prompt_cache_miss();
                 }
-                let seq_id = match self.allocate_sequence_state() {
+                let seq_id =
+                    match self.allocate_sequence_state_for_profile(options.special_profile.as_deref()) {
                     Ok(id) => id,
                     Err(err) => {
                         tracing::warn!("Cache pool allocation failed: {err}");
@@ -707,11 +721,18 @@ impl BatchScheduler {
         // layer supplies `thinking_enter_block_on_start` as `true` when the
         // rendered prompt primes `<think>` (chat endpoints) and `false` for
         // raw text endpoints.
+        let dyn_reasoning_control = options.reasoning_control.clone().or_else(|| {
+            options
+                .special_profile
+                .as_ref()
+                .filter(|p| p.decode_dynamics.is_some())
+                .map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        });
         let thinking = self.build_thinking_state(
             options.reasoning_budget,
             options.thinking_enter_block_on_start,
             options.thinking_primed_close.as_deref(),
-            options.reasoning_control.clone(),
+            dyn_reasoning_control,
             // b10621 `--reasoning-budget-message` (#1470): tokenized here,
             // where the model's vocabulary lives, and memoised so a configured
             // message costs one encode for the life of the scheduler rather
@@ -727,6 +748,7 @@ impl BatchScheduler {
         // stored only when VLM sharing is enabled (#124 step c); otherwise
         // they keep opting out of the cache entirely.
         if !self.request_memory_policy_enabled()
+            && !has_layer_loops
             && self.prompt_cache_active()
             && (!is_multimodal || vlm_sharing_ok)
             && let Some(mut ctx) = options.prompt_cache_ctx.clone()
@@ -764,6 +786,27 @@ impl BatchScheduler {
 
         let retention = self.resolve_sequence_retention(&options, &prompt_tokens);
 
+        // Model-agnostic decoding policy fallback: if a route did not resolve
+        // one explicitly (e.g., Anthropic / Responses / native routes), inherit
+        // the server-wide `defaults` policy so every model and endpoint gets
+        // config-driven `script_mask` and `dual_temp` automatically.
+        let decoding_policy = match options.decoding_policy.clone() {
+            Some(p) => Some(p),
+            None => {
+                let defaults = crate::special::global_registry().defaults_policy();
+                if defaults.is_empty() {
+                    None
+                } else {
+                    crate::special::decoding_policy::apply_script_mask(
+                        &defaults,
+                        &self.tokenizer,
+                        &mut sampling.token_bias,
+                    );
+                    Some(defaults)
+                }
+            }
+        };
+
         let sampler = RowSampler::new(&sampling);
         let seq = SequenceInfo {
             routed: None,
@@ -776,6 +819,8 @@ impl BatchScheduler {
             eos_token_ids: self.config_eos.clone(),
             priority: options.priority,
             lora_scales: options.lora_scales.clone(),
+            special_profile: options.special_profile.clone(),
+            decoding_policy,
             logprobs_config: options.logprobs,
             vlm_embeddings,
             images,
@@ -963,6 +1008,14 @@ impl BatchScheduler {
     /// window keeps the peek-based estimate: over-charging there only ends the
     /// window early and routes the head through this gate.
     pub(super) fn prefill_block_need(&self, seq: &SequenceInfo) -> usize {
+        if self
+            .engine
+            .pool()
+            .get(seq.seq_id)
+            .is_some_and(|s| s.paged.is_none())
+        {
+            return 0;
+        }
         let estimate = self.estimate_prefill_blocks(seq.prompt_tokens.len());
         if estimate == 0 {
             return 0;
