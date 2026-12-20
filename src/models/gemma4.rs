@@ -4768,8 +4768,17 @@ impl Gemma4TextModel {
         // two families' masks are derived per family at the trim point below,
         // which is why a family whose plain masks are unavailable can still
         // decline the trim.
+        let n_layers = self.layers.len();
+        let active_schedule =
+            crate::special::active_layer_schedule(n_layers).filter(|s| caches.len() == s.len());
+        let is_looped = active_schedule.is_some();
+
         let trim_row: Option<i32> = keep_row
-            .filter(|_| !kv_shared_tail_trim_disabled() && !crate::special::layer_embed::is_active())
+            .filter(|_| {
+                !is_looped
+                    && !kv_shared_tail_trim_disabled()
+                    && !crate::special::layer_embed::is_active()
+            })
             .filter(|&p| {
                 self.config.num_kv_shared_layers > 0
                     && self.config.first_kv_shared_layer_idx() > 0
@@ -4800,7 +4809,6 @@ impl Gemma4TextModel {
 
         let mut shared_kv_store: HashMap<usize, (UniquePtr<MlxArray>, UniquePtr<MlxArray>, i32)> =
             HashMap::new();
-        let n_layers = self.layers.len();
 
         // Per-layer profiling: set `MLXCEL_PROFILE_PER_LAYER=1` to dump a
         // `[LAYER xx] type=... ms=...` line to stderr for every layer on
@@ -4830,9 +4838,6 @@ impl Gemma4TextModel {
         // computed it in its fused post-feed-forward kernel.
         let mut normed_h: Option<UniquePtr<MlxArray>> = None;
 
-        let active_schedule =
-            crate::special::active_layer_schedule(n_layers).filter(|s| caches.len() == s.len());
-        let is_looped = active_schedule.is_some();
         let visits: Vec<usize> = match active_schedule {
             Some(s) => s,
             None => (0..n_layers).collect(),
