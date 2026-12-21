@@ -242,11 +242,15 @@ impl MuseGlimmerAttention {
             ),
             (None, _) => (q, k, v),
         };
+        let eng_active = crate::special::external_engram::current_layer_has_active_kv();
         let q4 = cache.stores_q4();
-        let attn_out = match cache.in_place_kv(l).filter(|_| mask.is_none()) {
+        let attn_out = match cache
+            .in_place_kv(l)
+            .filter(|_| mask.is_none() && !eng_active)
+        {
             Some(kv) => kv.update_and_q4_attention(&q, k, v, self.scale),
             None => {
-                let out = self.fetch_and_attend(&q, k, v, cache, mask, verify);
+                let out = self.fetch_and_attend(x, &q, k, v, cache, mask, verify);
                 if q4 && l > mlxcel_core::cache::Q4_ATTENTION_MAX_QUERY {
                     // A Q4 prefill chunk attends over a dequantized copy of
                     // the window. Lazily, the copies of every global layer
@@ -278,6 +282,7 @@ impl MuseGlimmerAttention {
     /// block's logits equal the decode chain's byte for byte (issue #4172).
     fn fetch_and_attend<C: MuseLayerCache>(
         &self,
+        x: &MlxArray,
         q: &MlxArray,
         k: UniquePtr<MlxArray>,
         v: UniquePtr<MlxArray>,
@@ -287,12 +292,26 @@ impl MuseGlimmerAttention {
     ) -> UniquePtr<MlxArray> {
         let ring_cursor = cache.speculative_ring_cursor();
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
-        let query_len = mlxcel_core::array_shape(q)[2];
+        let q_shape = mlxcel_core::array_shape(q);
+        let b = q_shape[0];
+        let query_len = q_shape[2];
+        let eng_active = crate::special::external_engram::current_layer_has_active_kv();
+        let (cache_k, cache_v) = if eng_active {
+            crate::special::external_engram::maybe_prepend_layer_kv_current(
+                x,
+                cache_k,
+                cache_v,
+                &|k_raw, neg_off| self.rotate_keys_at_offset(k_raw, neg_off),
+            )
+        } else {
+            (cache_k, cache_v)
+        };
         // One row counts too: a classic step on armed caches (the B = 1
         // loop's budget fallback) must reduce over the decode ring's order
         // once the window has wrapped; `attend_verify_rows` keeps the fused
         // dispatch for a single row everywhere else.
-        if verify
+        if !eng_active
+            && verify
             && mask.is_none()
             && (1..=MAX_ROW_WISE_VERIFY).contains(&query_len)
             && let Some(rows) = attend_verify_rows(
@@ -306,7 +325,7 @@ impl MuseGlimmerAttention {
         {
             return rows;
         }
-        if mask.is_none() {
+        if mask.is_none() || (eng_active && b == 1) {
             mlxcel_core::causal_attention(
                 q,
                 &cache_k,
@@ -331,6 +350,52 @@ impl MuseGlimmerAttention {
                     self.sliding_window,
                 )
             }
+        }
+    }
+
+    pub(crate) fn project_unrotated_kv(
+        &self,
+        x: &MlxArray,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let shape = mlxcel_core::array_shape(x);
+        let b = shape[0];
+        let l = shape[1];
+        let k = self.k_proj.forward(x);
+        let v = self.v_proj.forward(x);
+        let k = mlxcel_core::reshape(&k, &[b, l, self.num_kv_heads, self.head_dim]);
+        let v = mlxcel_core::reshape(&v, &[b, l, self.num_kv_heads, self.head_dim]);
+        let k = self.k_norm.forward(&k);
+        let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
+        let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
+        let k = if self.rope_theta.is_some() && self.rope_freqs.is_some() && self.rope_mscale != 1.0
+        {
+            mlxcel_core::multiply_scalar(&k, self.rope_mscale)
+        } else {
+            k
+        };
+        (k, v)
+    }
+
+    pub(crate) fn rotate_keys_at_offset(&self, k_unrot: &MlxArray, offset: i32) -> UniquePtr<MlxArray> {
+        match (self.rope_theta, self.rope_freqs.as_ref()) {
+            (None, _) => mlxcel_core::copy(k_unrot),
+            (Some(_), Some(freqs)) => {
+                crate::special::external_engram::pure_rope_half_rotate_with_freqs(
+                    k_unrot,
+                    self.head_dim,
+                    self.rope_scale,
+                    offset,
+                    freqs,
+                )
+            }
+            (Some(theta), None) => crate::special::external_engram::pure_rope_half_rotate(
+                k_unrot,
+                self.head_dim,
+                theta,
+                self.rope_scale,
+                false,
+                offset,
+            ),
         }
     }
 
@@ -471,9 +536,9 @@ impl MuseGlimmerMlp {
 }
 
 pub struct MuseGlimmerDecoderLayer {
-    self_attn: MuseGlimmerAttention,
+    pub(crate) self_attn: MuseGlimmerAttention,
     mlp: MuseGlimmerMlp,
-    input_layernorm: MuseRmsNorm,
+    pub(crate) input_layernorm: MuseRmsNorm,
     post_attention_layernorm: MuseRmsNorm,
     pre_feedforward_layernorm: MuseRmsNorm,
     post_feedforward_layernorm: MuseRmsNorm,

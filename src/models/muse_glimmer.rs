@@ -102,6 +102,10 @@ impl MuseGlimmerTextModel {
         mask: Option<&MlxArray>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        if input_embeddings.is_none() && crate::special::external_engram::is_external_engram_active()
+        {
+            crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
+        }
         let mut h = match input_embeddings {
             Some(embeds) => self.numerics.residual_input(mlxcel_core::copy(embeds)),
             None => self
@@ -125,6 +129,11 @@ impl MuseGlimmerTextModel {
         for (visit_idx, &phys_idx) in visits.iter().enumerate() {
             let _layer_guard =
                 crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n_layers);
+            if let Some(ext_h) =
+                crate::special::external_engram::maybe_apply_residual_hook(phys_idx, &h)
+            {
+                h = ext_h;
+            }
             h = self.layers[phys_idx].forward(&h, &mut caches[visit_idx], mask);
             if let Some(ref mut mhc) = mhc_state {
                 h = mhc.after_visit(visit_idx, h);
@@ -190,6 +199,98 @@ impl MuseGlimmerTextModel {
     pub(crate) fn layer_kv_mode(&self, layer_idx: usize) -> KVCacheMode {
         self.kv_modes
             .layer_mode(layer_idx, self.layers[layer_idx].use_sliding)
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    /// 1-pass forward capture (`0` backprop) of selected active zone layers `(K_raw, R(-M) K, V_raw)`
+    /// plus unit context key at `gate_layer` (`L_embed`) for `ExternalEngramSidecar::SharedKvHub`.
+    pub fn capture_selected_kv_layers_unrotated(
+        &self,
+        input_ids: &MlxArray,
+        active_layers: &[usize],
+        gate_layer: usize,
+        drop_first_token: bool,
+    ) -> crate::special::external_engram::CapturedZoneKv {
+        let n_layers = self.layers.len();
+        let max_needed = active_layers
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(gate_layer)
+            .min(n_layers.saturating_sub(1));
+        let mut h = self.embed_input_ids(input_ids);
+        let shape = mlxcel_core::array_shape(&h);
+        let total_len = shape[1];
+        let start_tok = if drop_first_token && total_len > 1 { 1 } else { 0 };
+        let m_len = (total_len - start_tok).max(1);
+        let h_dim = shape[2];
+        let mut caches = self.make_muse_caches();
+        let mut per_layer_kv: Vec<
+            Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        > = (0..n_layers).map(|_| None).collect();
+        let mut ctx_unit = Vec::new();
+
+        for i in 0..=max_needed {
+            let layer = &self.layers[i];
+            let want_kv = active_layers.contains(&i);
+            let want_gate = i == gate_layer;
+            if want_kv || want_gate {
+                let h_norm = layer.input_layernorm.forward(&h);
+                if want_gate {
+                    let span =
+                        mlxcel_core::slice(&h_norm, &[0, start_tok, 0], &[1, total_len, h_dim]);
+                    let hf = mlxcel_core::astype(&span, mlxcel_core::dtype::FLOAT32);
+                    let hm = mlxcel_core::mean_axis(&hf, 1, false);
+                    mlxcel_core::eval(&hm);
+                    let mut v = mlxcel_core::utils::array_to_vec_f32(&hm);
+                    let norm = v
+                        .iter()
+                        .map(|&x| (x as f64) * (x as f64))
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-12);
+                    for x in &mut v {
+                        *x = ((*x as f64) / norm) as f32;
+                    }
+                    ctx_unit = v;
+                }
+                if want_kv {
+                    let (ku_full, vu_full) = layer.self_attn.project_unrotated_kv(&h_norm);
+                    let ks = mlxcel_core::array_shape(&ku_full);
+                    let ku = mlxcel_core::slice(
+                        &ku_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let vu = mlxcel_core::slice(
+                        &vu_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let kp = layer.self_attn.rotate_keys_at_offset(&ku, -m_len);
+                    mlxcel_core::eval(&ku);
+                    mlxcel_core::eval(&kp);
+                    mlxcel_core::eval(&vu);
+                    per_layer_kv[i] = Some((ku, kp, vu));
+                }
+            }
+            if i < max_needed {
+                h = layer.forward(&h, &mut caches[i], None);
+            }
+        }
+        crate::special::external_engram::CapturedZoneKv {
+            mem_tokens: m_len,
+            context_key_unit: ctx_unit,
+            per_layer_kv,
+        }
     }
 
     pub fn from_weights(
@@ -386,6 +487,10 @@ impl MuseGlimmerTextWrapper {
         self.image_token_id = image_token_id;
         self.video_token_id = video_token_id;
         self
+    }
+
+    pub fn inner_text_model(&self) -> &MuseGlimmerTextModel {
+        &self.model
     }
 
     pub fn image_token_id(&self) -> i32 {

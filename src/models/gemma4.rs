@@ -5609,14 +5609,20 @@ impl Gemma4TextModel {
         let shape = mlxcel_core::array_shape(&h);
         let (b, l) = (shape[0], shape[1]);
         let ple_dim = self.config.hidden_size_per_layer_input as i32;
-
-        let raw_1gram = self.get_per_layer_inputs(input_ids);
-        let full_proj_ple = self.project_per_layer_inputs(&h, Some(&raw_1gram));
-        let base_proj_ple_tail = mlxcel_core::slice(
-            &full_proj_ple,
-            &[0, 0, split as i32, 0],
-            &[b, l, n_layers as i32, ple_dim],
-        );
+        let full_proj_ple = if ple_dim > 0 {
+            let raw_1gram = self.get_per_layer_inputs(input_ids);
+            Some(self.project_per_layer_inputs(&h, Some(&raw_1gram)))
+        } else {
+            None
+        };
+        let base_proj_ple_tail = match &full_proj_ple {
+            Some(fp) => mlxcel_core::slice(
+                fp,
+                &[0, 0, split as i32, 0],
+                &[b, l, n_layers as i32, ple_dim],
+            ),
+            None => mlxcel_core::zeros(&[b, l, (n_layers - split) as i32, 0], mlxcel_core::array_dtype(&h)),
+        };
 
         let mut caches = self.make_caches();
         let (global_mask, sliding_mask) = if l > 1 {
@@ -5651,12 +5657,14 @@ impl Gemma4TextModel {
                 "full_attention" => global_mask.as_ref().map(|m| m.as_ref().unwrap()),
                 _ => sliding_mask.as_ref().map(|m| m.as_ref().unwrap()),
             };
-            let layer_input = slice_layer_input(&full_proj_ple, i as i32, b, l, ple_dim);
+            let layer_input = full_proj_ple
+                .as_ref()
+                .map(|fp| slice_layer_input(fp, i as i32, b, l, ple_dim));
             let (next_h, stored_kv) = layer.forward(
                 &h,
                 local_mask,
                 cache,
-                Some(&layer_input),
+                layer_input.as_deref(),
                 shared_kv,
             );
             h = next_h;
@@ -5709,9 +5717,10 @@ impl Gemma4TextModel {
                 }
             }
             let rel_idx = (i - trunk.split_layer) as i32;
-            let layer_input = slice_layer_input(tail_per_layer_inputs, rel_idx, b, l, ple_dim);
+            let layer_input = (ple_dim > 0)
+                .then(|| slice_layer_input(tail_per_layer_inputs, rel_idx, b, l, ple_dim));
             let (next_h, stored_kv) =
-                layer.forward(&h, None, &mut dummy_cache, Some(&layer_input), shared_kv);
+                layer.forward(&h, None, &mut dummy_cache, layer_input.as_deref(), shared_kv);
             h = next_h;
             if let Some((keys, values)) = stored_kv {
                 local_shared_kv.insert(i, (keys, values));
@@ -5805,8 +5814,12 @@ impl Gemma4TextModel {
         let (b, total_len) = (shape[0], shape[1]);
         let m_len = (total_len - 1).max(1);
         let ple_dim = self.config.hidden_size_per_layer_input as i32;
-        let raw_1gram = self.get_per_layer_inputs(input_ids_with_bos);
-        let full_proj_ple = self.project_per_layer_inputs(&h, Some(&raw_1gram));
+        let full_proj_ple = if ple_dim > 0 {
+            let raw_1gram = self.get_per_layer_inputs(input_ids_with_bos);
+            Some(self.project_per_layer_inputs(&h, Some(&raw_1gram)))
+        } else {
+            None
+        };
         let mut caches = self.make_caches();
 
         let mut per_layer_kv: Vec<
@@ -5867,9 +5880,10 @@ impl Gemma4TextModel {
                 let cache = caches[i]
                     .as_interface_opt()
                     .expect("non-shared layer must own a cache");
-                let layer_input =
-                    slice_layer_input(&full_proj_ple, i as i32, b, total_len, ple_dim);
-                let (next_h, _) = layer.forward(&h, None, cache, Some(&layer_input), None);
+                let layer_input = full_proj_ple
+                    .as_ref()
+                    .map(|fp| slice_layer_input(fp, i as i32, b, total_len, ple_dim));
+                let (next_h, _) = layer.forward(&h, None, cache, layer_input.as_deref(), None);
                 h = next_h;
             }
         }
@@ -5892,8 +5906,12 @@ impl Gemma4TextModel {
         let mut h =
             mlxcel_core::multiply_scalar(&embeds, (self.config.hidden_size as f32).sqrt());
         let ple_dim = self.config.hidden_size_per_layer_input as i32;
-        let raw_1gram = self.get_per_layer_inputs(&input_ids);
-        let full_proj_ple = self.project_per_layer_inputs(&h, Some(&raw_1gram));
+        let full_proj_ple = if ple_dim > 0 {
+            let raw_1gram = self.get_per_layer_inputs(&input_ids);
+            Some(self.project_per_layer_inputs(&h, Some(&raw_1gram)))
+        } else {
+            None
+        };
         let mut caches = self.make_caches();
         let mut shared_kv_store: HashMap<usize, (UniquePtr<MlxArray>, UniquePtr<MlxArray>)> =
             HashMap::new();
@@ -5910,8 +5928,10 @@ impl Gemma4TextModel {
                 .kv_shared_layer_index
                 .and_then(|r| shared_kv_store.get(&r))
                 .map(|(k, v)| (k.as_ref().unwrap(), v.as_ref().unwrap()));
-            let layer_input = slice_layer_input(&full_proj_ple, i as i32, 1, l, ple_dim);
-            let (next_h, stored) = layer.forward(&h, None, cache, Some(&layer_input), shared_kv);
+            let layer_input = full_proj_ple
+                .as_ref()
+                .map(|fp| slice_layer_input(fp, i as i32, 1, l, ple_dim));
+            let (next_h, stored) = layer.forward(&h, None, cache, layer_input.as_deref(), shared_kv);
             h = next_h;
             if let Some(kv) = stored {
                 shared_kv_store.insert(i, kv);

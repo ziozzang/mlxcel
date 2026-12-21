@@ -1613,8 +1613,82 @@ pub fn compile_universal_zone_kv_engram_compressed(
                 },
             )
         }
+        LoadedModel::MuseGlimmer(mg) => {
+            let inner = mg.inner_text_model();
+            let total_layers = inner.num_layers();
+            let (active_layers, gate_layer) =
+                zone_policy.resolve_layers(total_layers, total_layers);
+            let act_clone = active_layers.clone();
+            let bos_id = tokenizer
+                .encode("<|begin_of_text|>", false)
+                .ok()
+                .filter(|v| v.len() == 1)
+                .map(|v| v[0] as i32)
+                .unwrap_or(200_000);
+            compile_zone_kv_engram_with_capturer(
+                tokenizer,
+                facts,
+                zone_policy,
+                compression,
+                min_gate_prob,
+                total_layers,
+                active_layers,
+                gate_layer,
+                false,
+                t0,
+                |note_body| {
+                    let mut ids: Vec<i32> = tokenizer
+                        .encode(note_body, false)?
+                        .into_iter()
+                        .map(|t| t as i32)
+                        .collect();
+                    if ids.first() != Some(&bos_id) {
+                        ids.insert(0, bos_id);
+                    }
+                    let arr = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+                    Ok(inner.capture_selected_kv_layers_unrotated(&arr, &act_clone, gate_layer, true))
+                },
+            )
+        }
+        LoadedModel::MuseGlimmerVLM(vlm) => {
+            let inner = vlm.text.inner_text_model();
+            let total_layers = inner.num_layers();
+            let (active_layers, gate_layer) =
+                zone_policy.resolve_layers(total_layers, total_layers);
+            let act_clone = active_layers.clone();
+            let bos_id = tokenizer
+                .encode("<|begin_of_text|>", false)
+                .ok()
+                .filter(|v| v.len() == 1)
+                .map(|v| v[0] as i32)
+                .unwrap_or(200_000);
+            compile_zone_kv_engram_with_capturer(
+                tokenizer,
+                facts,
+                zone_policy,
+                compression,
+                min_gate_prob,
+                total_layers,
+                active_layers,
+                gate_layer,
+                false,
+                t0,
+                |note_body| {
+                    let mut ids: Vec<i32> = tokenizer
+                        .encode(note_body, false)?
+                        .into_iter()
+                        .map(|t| t as i32)
+                        .collect();
+                    if ids.first() != Some(&bos_id) {
+                        ids.insert(0, bos_id);
+                    }
+                    let arr = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+                    Ok(inner.capture_selected_kv_layers_unrotated(&arr, &act_clone, gate_layer, true))
+                },
+            )
+        }
         _ => bail!(
-            "Universal zone-KV ExternalEngram currently supports Gemma4, Qwen3, Llama3, Qwen2, and Kanana2O"
+            "Universal zone-KV ExternalEngram currently supports Gemma4, MuseGlimmer, Qwen3, Llama3, Qwen2, and Kanana2O"
         ),
     }
 }

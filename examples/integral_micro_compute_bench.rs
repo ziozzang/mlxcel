@@ -138,6 +138,11 @@ fn render_model_prompt(model: &LoadedModel, user_prompt: &str) -> String {
                 "<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
             )
         }
+        LoadedModel::MuseGlimmer(_) | LoadedModel::MuseGlimmerVLM(_) => {
+            format!(
+                "<|begin_of_text|><|start|>system<|message|>Reasoning strength: 8.\n\nValid recipients: user, self.<|eot|><|start|>user<|message|>{user_prompt}<|eot|><|start|>assistant to=user<|message|>"
+            )
+        }
         _ => format!(
             "<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
         ),
@@ -293,7 +298,14 @@ fn main() -> Result<()> {
     mount_external_engram(None);
 
     let mut eos_ids = loaded.eos_token_ids();
-    for special in ["<turn|>", "<|im_end|>", "<|endoftext|>", "<eos>"] {
+    for special in [
+        "<turn|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<eos>",
+        "<|end_of_text|>",
+        "<|eot|>",
+    ] {
         if let Ok(ids) = tokenizer.encode(special, false)
             && ids.len() == 1
             && !eos_ids.contains(&(ids[0] as i32))

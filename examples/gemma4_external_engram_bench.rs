@@ -257,6 +257,11 @@ fn render_model_prompt(model: &LoadedModel, user_prompt: &str) -> String {
                 "<|begin_of_text|><|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
             )
         }
+        LoadedModel::MuseGlimmer(_) | LoadedModel::MuseGlimmerVLM(_) => {
+            format!(
+                "<|begin_of_text|><|start|>system<|message|>Reasoning strength: 8.\n\nValid recipients: user, self.<|eot|><|start|>user<|message|>{user_prompt}<|eot|><|start|>assistant to=user<|message|>"
+            )
+        }
         _ => format!(
             "<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
         ),
@@ -505,7 +510,14 @@ fn main() -> Result<()> {
         mlxcel::load_model(&model_dir).map_err(|e| anyhow::anyhow!("load_model failed: {e}"))?;
 
     let mut eos_ids = loaded.eos_token_ids();
-    for special in ["<turn|>", "<|im_end|>", "<|endoftext|>", "<eos>", "<|end_of_text|>"] {
+    for special in [
+        "<turn|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<eos>",
+        "<|end_of_text|>",
+        "<|eot|>",
+    ] {
         if let Ok(ids) = tokenizer.encode(special, false)
             && ids.len() == 1
             && !eos_ids.contains(&(ids[0] as i32))
@@ -518,6 +530,12 @@ fn main() -> Result<()> {
     let geom_info = if let Some(g4) = extract_gemma4_wrapper(&loaded) {
         let (nl, hs, pd, fks) = gemma4_geometry(g4);
         format!("Gemma4(layers={nl}, hidden={hs}, ple={pd}, first_kv_shared=L{fks})")
+    } else if let LoadedModel::MuseGlimmer(mg) = &loaded {
+        let inner = mg.inner_text_model();
+        format!("MuseGlimmer(layers={}, hidden={})", inner.num_layers(), inner.hidden_size())
+    } else if let LoadedModel::MuseGlimmerVLM(vlm) = &loaded {
+        let inner = vlm.text.inner_text_model();
+        format!("MuseGlimmerVLM(layers={}, hidden={})", inner.num_layers(), inner.hidden_size())
     } else {
         format!("UniversalModel(layers={num_layers})")
     };
