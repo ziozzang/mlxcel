@@ -131,8 +131,51 @@ pub struct Attention {
 }
 
 impl Attention {
+    pub fn project_unrotated_kv(
+        &self,
+        x: &MlxArray,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let shape = mlxcel_core::array_shape(x);
+        let b = shape[0];
+        let l = shape[1];
+        let k = self.k_proj.forward(x);
+        let v = self.v_proj.forward(x);
+        let k = mlxcel_core::reshape(&k, &[b, l, self.num_kv_heads, self.head_dim]);
+        let v = mlxcel_core::reshape(&v, &[b, l, self.num_kv_heads, self.head_dim]);
+        (
+            mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]),
+            mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]),
+        )
+    }
+
+    pub fn rotate_keys_at_offset(&self, ku: &MlxArray, offset: i32) -> UniquePtr<MlxArray> {
+        let kr = crate::special::external_engram::pure_rope_half_rotate(
+            ku,
+            self.head_dim,
+            self.rope_base,
+            1.0,
+            false,
+            offset,
+        );
+        if let Some(ref k_norm) = self.key_layernorm {
+            k_norm.forward(&kr)
+        } else {
+            kr
+        }
+    }
+
     pub fn forward(
         &self,
+        x: &MlxArray,
+        cache: &mut KVCache,
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_at_layer(None, x, cache, mask)
+    }
+
+    pub fn forward_at_layer(
+        &self,
+        layer_idx: Option<usize>,
         x: &MlxArray,
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
@@ -176,6 +219,20 @@ impl Attention {
 
         // Update KV cache and get sliced views
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
+        let (cache_k, cache_v) = if let Some(li) = layer_idx
+            && crate::special::external_engram::is_external_engram_kv_active_at_layer(li)
+        {
+            crate::special::external_engram::maybe_prepend_layer_kv_at_layer(
+                li,
+                x,
+                cache_k,
+                cache_v,
+                false,
+                &|k_raw, neg_off| self.rotate_keys_at_offset(k_raw, neg_off),
+            )
+        } else {
+            (cache_k, cache_v)
+        };
 
         // Scaled dot-product attention (handles GQA expansion internally).
         //
@@ -368,9 +425,19 @@ impl TransformerBlock {
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        self.forward_at_layer(None, x, cache, mask)
+    }
+
+    pub fn forward_at_layer(
+        &self,
+        layer_idx: Option<usize>,
+        x: &MlxArray,
+        cache: &mut KVCache,
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
         // Pre-norm attention
         let normed = self.input_layernorm.forward(x);
-        let attn_out = self.self_attn.forward(&normed, cache, mask);
+        let attn_out = self.self_attn.forward_at_layer(layer_idx, &normed, cache, mask);
         let h = mlxcel_core::add(x, &attn_out);
 
         // Pre-norm FFN
@@ -471,6 +538,9 @@ impl HunyuanV1DenseModel {
         mask: Option<&MlxArray>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        if crate::special::external_engram::is_external_engram_active() {
+            crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
+        }
         // Embed tokens
         let mut h = self.embed_tokens.forward(input_ids);
 
@@ -478,7 +548,7 @@ impl HunyuanV1DenseModel {
 
         // Pass through transformer layers
         for (i, layer) in self.layers.iter().enumerate() {
-            h = layer.forward(&h, &mut caches[i], mask.as_deref());
+            h = layer.forward_at_layer(Some(i), &h, &mut caches[i], mask.as_deref());
         }
         let h = mlxcel_core::generate::select_row(h, row);
 
@@ -519,6 +589,94 @@ impl HunyuanV1DenseModel {
     /// Create KV caches for all layers
     pub fn make_caches(&self) -> Vec<KVCache> {
         (0..self.layers.len()).map(|_| KVCache::new()).collect()
+    }
+
+    /// 1-pass forward capture (`0` backprop) of selected active zone layers `(K_raw, R(-M) K, V_raw)`
+    /// plus unit context key at `gate_layer` (`L_embed`) for `ExternalEngramSidecar::SharedKvHub`.
+    pub fn capture_selected_kv_layers_unrotated(
+        &self,
+        input_ids: &MlxArray,
+        active_layers: &[usize],
+        gate_layer: usize,
+        drop_first_token: bool,
+    ) -> crate::special::external_engram::CapturedZoneKv {
+        let n_layers = self.layers.len();
+        let max_needed = active_layers
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(gate_layer)
+            .min(n_layers.saturating_sub(1));
+        let mut h = self.embed_tokens.forward(input_ids);
+        let shape = mlxcel_core::array_shape(&h);
+        let total_len = shape[1];
+        let start_tok = if drop_first_token && total_len > 1 {
+            1
+        } else {
+            0
+        };
+        let m_len = (total_len - start_tok).max(1);
+        let h_dim = shape[2];
+        let mut caches = self.make_caches();
+        let mut per_layer_kv: Vec<
+            Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        > = (0..n_layers).map(|_| None).collect();
+        let mut ctx_unit = Vec::new();
+
+        for i in 0..=max_needed {
+            let layer = &self.layers[i];
+            let want_kv = active_layers.contains(&i);
+            let want_gate = i == gate_layer;
+            if want_kv || want_gate {
+                let h_norm = layer.input_layernorm.forward(&h);
+                if want_gate {
+                    let span =
+                        mlxcel_core::slice(&h_norm, &[0, start_tok, 0], &[1, total_len, h_dim]);
+                    let hf = mlxcel_core::astype(&span, mlxcel_core::dtype::FLOAT32);
+                    let hm = mlxcel_core::mean_axis(&hf, 1, false);
+                    mlxcel_core::eval(&hm);
+                    let mut v = mlxcel_core::utils::array_to_vec_f32(&hm);
+                    let norm = v
+                        .iter()
+                        .map(|&x| (x as f64) * (x as f64))
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-12);
+                    for x in &mut v {
+                        *x = ((*x as f64) / norm) as f32;
+                    }
+                    ctx_unit = v;
+                }
+                if want_kv {
+                    let (ku_full, vu_full) = layer.self_attn.project_unrotated_kv(&h_norm);
+                    let ks = mlxcel_core::array_shape(&ku_full);
+                    let ku = mlxcel_core::slice(
+                        &ku_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let vu = mlxcel_core::slice(
+                        &vu_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let kp = layer.self_attn.rotate_keys_at_offset(&ku, -m_len);
+                    mlxcel_core::eval(&ku);
+                    mlxcel_core::eval(&kp);
+                    mlxcel_core::eval(&vu);
+                    per_layer_kv[i] = Some((ku, kp, vu));
+                }
+            }
+            if i < max_needed {
+                h = layer.forward_at_layer(Some(i), &h, &mut caches[i], None);
+            }
+        }
+        crate::special::external_engram::CapturedZoneKv {
+            mem_tokens: m_len,
+            context_key_unit: ctx_unit,
+            per_layer_kv,
+        }
     }
 
     /// Load model from directory
@@ -627,7 +785,7 @@ impl LanguageModel for HunyuanV1DenseModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![120020] // Hunyuan v1 dense EOS token (from config.json)
+        vec![120020, 127960] // Hunyuan v1 dense (120020) and Hy-MT3-7B `<|eos|>` (127960)
     }
 
     fn forward_batched(

@@ -84,6 +84,37 @@ pub struct ModelArgs {
 
     #[serde(default)]
     pub quantization: Option<Quantization>,
+
+    // Tencent HY-V3 (`hy_v3` / `HYV3ForCausalLM`) extensions
+    #[serde(default)]
+    pub first_k_dense_replace: usize,
+
+    #[serde(default)]
+    pub qk_norm: Option<bool>,
+
+    #[serde(default)]
+    pub num_experts_per_tok: Option<usize>,
+
+    #[serde(default)]
+    pub num_shared_experts: Option<usize>,
+
+    #[serde(default)]
+    pub moe_router_use_sigmoid: bool,
+
+    #[serde(default)]
+    pub moe_router_enable_expert_bias: bool,
+
+    #[serde(default)]
+    pub route_norm: bool,
+
+    #[serde(default = "default_router_scaling_factor")]
+    pub router_scaling_factor: f32,
+
+    #[serde(default)]
+    pub eos_token_id: Option<serde_json::Value>,
+
+    #[serde(default)]
+    pub eod_token_id: Option<i32>,
 }
 
 mlxcel_core::impl_rope_lifting_deserialize!(ModelArgs);
@@ -191,6 +222,10 @@ fn default_cla_share_factor() -> usize {
     2
 }
 
+fn default_router_scaling_factor() -> f32 {
+    1.0
+}
+
 impl ModelArgs {
     pub fn head_dim(&self) -> usize {
         self.head_dim
@@ -215,6 +250,53 @@ impl ModelArgs {
     /// Check if this layer has its own KV projections (for CLA support)
     pub fn has_kv_proj(&self, layer_idx: usize) -> bool {
         !self.use_cla || layer_idx.is_multiple_of(self.cla_share_factor)
+    }
+
+    pub fn effective_use_qk_norm(&self) -> bool {
+        self.qk_norm.unwrap_or(self.use_qk_norm)
+    }
+
+    pub fn effective_top_k(&self, layer_idx: usize) -> usize {
+        self.num_experts_per_tok
+            .unwrap_or_else(|| self.moe_topk.get(layer_idx))
+    }
+
+    pub fn effective_has_shared_mlp(&self, layer_idx: usize) -> bool {
+        if let Some(n) = self.num_shared_experts {
+            n > 0
+        } else {
+            self.use_mixed_mlp_moe && self.num_shared_expert.get(layer_idx) > 0
+        }
+    }
+
+    pub fn effective_eos_token_ids(&self) -> Vec<i32> {
+        let mut ids = Vec::new();
+        if let Some(ref val) = self.eos_token_id {
+            match val {
+                serde_json::Value::Number(n) => {
+                    if let Some(v) = n.as_i64() {
+                        ids.push(v as i32);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for elem in arr {
+                        if let Some(v) = elem.as_i64() {
+                            ids.push(v as i32);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(eod) = self.eod_token_id
+            && !ids.contains(&eod)
+        {
+            ids.push(eod);
+        }
+        if ids.is_empty() {
+            ids.push(127960);
+        }
+        ids
     }
 }
 
@@ -491,7 +573,15 @@ impl Gate {
         group_size: i32,
         bits: i32,
     ) -> Result<Self, String> {
-        let wg = UnifiedLinear::from_weights(weights, &format!("{}.wg", prefix), group_size, bits)?;
+        let router_gate_prefix = format!("{prefix}.router.gate");
+        let legacy_wg_prefix = format!("{prefix}.gate.wg");
+        let wg = if weights.contains_key(&format!("{router_gate_prefix}.weight"))
+            || weights.contains_key(&format!("{router_gate_prefix}.scales"))
+        {
+            UnifiedLinear::from_weights(weights, &router_gate_prefix, group_size, bits)?
+        } else {
+            UnifiedLinear::from_weights(weights, &legacy_wg_prefix, group_size, bits)?
+        };
         Ok(Self { wg })
     }
 }
@@ -500,8 +590,12 @@ impl Gate {
 pub struct MoeBlock {
     pub shared_mlp: Option<MLP>,
     pub gate: Gate,
+    pub expert_bias: Option<UniquePtr<MlxArray>>,
     pub switch_mlp: SwitchGLU,
     pub top_k: usize,
+    pub use_sigmoid: bool,
+    pub route_norm: bool,
+    pub router_scaling_factor: f32,
 }
 
 impl MoeBlock {
@@ -517,22 +611,44 @@ impl MoeBlock {
             mlxcel_core::copy(x)
         };
 
-        // Get router logits and apply softmax
         let logits = self.gate.forward(&x_flat);
-        let gates = mlxcel_core::softmax(&logits, -1);
-
-        // Top-k selection
         let k = self.top_k as i32;
         let n_experts = mlxcel_core::array_shape(&logits)[1];
         let kth = n_experts - k;
 
-        let indices = mlxcel_core::argpartition(&logits, kth, -1);
-        let indices_shape = mlxcel_core::array_shape(&indices);
-        let topk_indices =
-            mlxcel_core::slice(&indices, &[0, kth], &[indices_shape[0], indices_shape[1]]);
-
-        // Get scores for top-k experts (already normalized from softmax, no re-normalization)
-        let scores = mlxcel_core::take_along_axis(&gates, &topk_indices, -1);
+        let (topk_indices, scores) = if self.use_sigmoid {
+            let f32_dt = mlxcel_core::dtype::FLOAT32;
+            let logits_f32 = mlxcel_core::astype(&logits, f32_dt);
+            let raw_scores = mlxcel_core::sigmoid(&logits_f32);
+            let choice_scores = match &self.expert_bias {
+                Some(bias) => mlxcel_core::add(&raw_scores, bias),
+                None => mlxcel_core::copy(&raw_scores),
+            };
+            let indices = mlxcel_core::argpartition(&choice_scores, kth, -1);
+            let indices_shape = mlxcel_core::array_shape(&indices);
+            let topk_indices =
+                mlxcel_core::slice(&indices, &[0, kth], &[indices_shape[0], indices_shape[1]]);
+            let mut selected = mlxcel_core::take_along_axis(&raw_scores, &topk_indices, -1);
+            if self.route_norm {
+                let sum = mlxcel_core::sum_axis(&selected, -1, true);
+                let eps = mlxcel_core::full_f32(&[1], 1e-20, f32_dt);
+                let denom = mlxcel_core::add(&sum, &eps);
+                selected = mlxcel_core::divide(&selected, &denom);
+            }
+            if (self.router_scaling_factor - 1.0).abs() > 1e-6 {
+                selected = mlxcel_core::multiply_scalar(&selected, self.router_scaling_factor);
+            }
+            let selected = mlxcel_core::astype(&selected, mlxcel_core::array_dtype(&x_flat));
+            (topk_indices, selected)
+        } else {
+            let gates = mlxcel_core::softmax(&logits, -1);
+            let indices = mlxcel_core::argpartition(&logits, kth, -1);
+            let indices_shape = mlxcel_core::array_shape(&indices);
+            let topk_indices =
+                mlxcel_core::slice(&indices, &[0, kth], &[indices_shape[0], indices_shape[1]]);
+            let scores = mlxcel_core::take_along_axis(&gates, &topk_indices, -1);
+            (topk_indices, scores)
+        };
 
         // Apply experts
         let expert_out = self.switch_mlp.forward(&x_flat, &topk_indices);
@@ -566,8 +682,7 @@ impl MoeBlock {
         let group_size = args.group_size();
         let bits = args.bits();
 
-        // Load shared MLP if use_mixed_mlp_moe
-        let shared_mlp = if args.use_mixed_mlp_moe {
+        let shared_mlp = if args.effective_has_shared_mlp(layer_idx) {
             Some(MLP::from_weights(
                 weights,
                 &format!("{}.shared_mlp", prefix),
@@ -578,21 +693,47 @@ impl MoeBlock {
             None
         };
 
-        // Load gate
-        let gate = Gate::from_weights(weights, &format!("{}.gate", prefix), group_size, bits)?;
+        // Load gate (`{prefix}.router.gate` for HY-V3, `{prefix}.gate.wg` for Hunyuan-v1)
+        let gate = Gate::from_weights(weights, prefix, group_size, bits)?;
+
+        let bias_key = format!("{prefix}.expert_bias");
+        let expert_bias = if args.moe_router_enable_expert_bias || weights.contains_key(&bias_key) {
+            let raw = get_weight_copy(weights, &bias_key)?;
+            Some(mlxcel_core::astype(&raw, mlxcel_core::dtype::FLOAT32))
+        } else {
+            None
+        };
 
         // Load switch_mlp (MoE experts)
         let switch_mlp =
             SwitchGLU::from_weights(weights, &format!("{}.switch_mlp", prefix), group_size, bits)?;
 
-        let top_k = args.moe_topk.get(layer_idx);
+        let top_k = args.effective_top_k(layer_idx);
 
         Ok(Self {
             shared_mlp,
             gate,
+            expert_bias,
             switch_mlp,
             top_k,
+            use_sigmoid: args.moe_router_use_sigmoid,
+            route_norm: args.route_norm,
+            router_scaling_factor: args.router_scaling_factor,
         })
+    }
+}
+
+pub enum FeedForward {
+    Dense(MLP),
+    Moe(MoeBlock),
+}
+
+impl FeedForward {
+    pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        match self {
+            Self::Dense(mlp) => mlp.forward(x),
+            Self::Moe(moe) => moe.forward(x),
+        }
     }
 }
 
@@ -608,13 +749,63 @@ pub struct Attention {
     pub scale: f32,
     pub rope_freqs: UniquePtr<MlxArray>,
     pub use_qk_norm: bool,
+    pub qk_norm_pre_rope: bool,
     pub query_layernorm: Option<RMSNorm>,
     pub key_layernorm: Option<RMSNorm>,
 }
 
 impl Attention {
+    pub fn project_unrotated_kv(
+        &self,
+        x: &MlxArray,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let shape = mlxcel_core::array_shape(x);
+        let b = shape[0];
+        let l = shape[1];
+        let k = self
+            .k_proj
+            .as_ref()
+            .expect("CLA owner layer requires k_proj")
+            .forward(x);
+        let v = self
+            .v_proj
+            .as_ref()
+            .expect("CLA owner layer requires v_proj")
+            .forward(x);
+        let k = mlxcel_core::reshape(&k, &[b, l, self.num_kv_heads, self.head_dim]);
+        let v = mlxcel_core::reshape(&v, &[b, l, self.num_kv_heads, self.head_dim]);
+        let k = if self.qk_norm_pre_rope {
+            match &self.key_layernorm {
+                Some(norm) => norm.forward(&k),
+                None => k,
+            }
+        } else {
+            k
+        };
+        let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
+        let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
+        (k, v)
+    }
+
+    pub fn rotate_keys_at_offset(&self, ku: &MlxArray, offset: i32) -> UniquePtr<MlxArray> {
+        let kr = crate::special::external_engram::pure_rope_half_rotate_with_freqs(
+            ku,
+            self.head_dim,
+            1.0,
+            offset,
+            &self.rope_freqs,
+        );
+        if !self.qk_norm_pre_rope {
+            if let Some(ref k_norm) = self.key_layernorm {
+                return k_norm.forward(&kr);
+            }
+        }
+        kr
+    }
+
     pub fn forward(
         &self,
+        layer_idx: usize,
         x: &MlxArray,
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
@@ -652,6 +843,15 @@ impl Attention {
         let mut k = mlxcel_core::reshape(&k, &[b, l, self.num_kv_heads, self.head_dim]);
         let v = mlxcel_core::reshape(&v, &[b, l, self.num_kv_heads, self.head_dim]);
 
+        if self.qk_norm_pre_rope {
+            if let Some(ref q_norm) = self.query_layernorm {
+                q = q_norm.forward(&q);
+            }
+            if let Some(ref k_norm) = self.key_layernorm {
+                k = k_norm.forward(&k);
+            }
+        }
+
         // Transpose to [batch, n_heads, seq_len, head_dim]
         q = mlxcel_core::transpose_axes(&q, &[0, 2, 1, 3]);
         k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
@@ -677,20 +877,37 @@ impl Attention {
             &self.rope_freqs,
         );
 
-        // Apply Q/K normalization if enabled
-        let q = if let Some(ref q_norm) = self.query_layernorm {
-            q_norm.forward(&q)
+        let (q, k) = if !self.qk_norm_pre_rope {
+            let q = if let Some(ref q_norm) = self.query_layernorm {
+                q_norm.forward(&q)
+            } else {
+                q
+            };
+            let k = if let Some(ref k_norm) = self.key_layernorm {
+                k_norm.forward(&k)
+            } else {
+                k
+            };
+            (q, k)
         } else {
-            q
-        };
-        let k = if let Some(ref k_norm) = self.key_layernorm {
-            k_norm.forward(&k)
-        } else {
-            k
+            (q, k)
         };
 
         // Update KV cache
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
+        let (cache_k, cache_v) =
+            if crate::special::external_engram::is_external_engram_kv_active_at_layer(layer_idx) {
+                crate::special::external_engram::maybe_prepend_layer_kv_at_layer(
+                    layer_idx,
+                    x,
+                    cache_k,
+                    cache_v,
+                    false,
+                    &|k_raw, neg_off| self.rotate_keys_at_offset(k_raw, neg_off),
+                )
+            } else {
+                (cache_k, cache_v)
+            };
 
         // Scaled dot-product attention (handles GQA expansion internally).
         //
@@ -779,19 +996,33 @@ impl Attention {
         }
         let rope_freqs = mlxcel_core::from_slice_f32(&freqs_data, &[half_dims]);
 
-        // Load Q/K normalization layers if enabled
-        let (query_layernorm, key_layernorm) = if args.use_qk_norm {
-            let q_norm_weight =
-                get_weight_copy(weights, &format!("{}.query_layernorm.weight", prefix))?;
-            let k_norm_weight =
-                get_weight_copy(weights, &format!("{}.key_layernorm.weight", prefix))?;
-
-            (
-                Some(RMSNorm::new(q_norm_weight, args.rms_norm_eps)),
-                Some(RMSNorm::new(k_norm_weight, args.rms_norm_eps)),
-            )
+        // Load Q/K normalization layers if enabled (`q_norm`/`k_norm` pre-RoPE for HY-V3,
+        // `query_layernorm`/`key_layernorm` post-RoPE for Hunyuan-v1)
+        let use_qk_norm = args.effective_use_qk_norm();
+        let (qk_norm_pre_rope, query_layernorm, key_layernorm) = if use_qk_norm {
+            let hy_v3_q = format!("{prefix}.q_norm.weight");
+            let hy_v3_k = format!("{prefix}.k_norm.weight");
+            if weights.contains_key(&hy_v3_q) {
+                let q_norm_weight = get_weight_copy(weights, &hy_v3_q)?;
+                let k_norm_weight = get_weight_copy(weights, &hy_v3_k)?;
+                (
+                    true,
+                    Some(RMSNorm::new(q_norm_weight, args.rms_norm_eps)),
+                    Some(RMSNorm::new(k_norm_weight, args.rms_norm_eps)),
+                )
+            } else {
+                let q_norm_weight =
+                    get_weight_copy(weights, &format!("{}.query_layernorm.weight", prefix))?;
+                let k_norm_weight =
+                    get_weight_copy(weights, &format!("{}.key_layernorm.weight", prefix))?;
+                (
+                    false,
+                    Some(RMSNorm::new(q_norm_weight, args.rms_norm_eps)),
+                    Some(RMSNorm::new(k_norm_weight, args.rms_norm_eps)),
+                )
+            }
         } else {
-            (None, None)
+            (false, None, None)
         };
 
         Ok(Self {
@@ -804,7 +1035,8 @@ impl Attention {
             head_dim,
             scale,
             rope_freqs,
-            use_qk_norm: args.use_qk_norm,
+            use_qk_norm,
+            qk_norm_pre_rope,
             query_layernorm,
             key_layernorm,
         })
@@ -814,7 +1046,7 @@ impl Attention {
 // Transformer Block.
 pub struct TransformerBlock {
     pub self_attn: Attention,
-    pub mlp: MoeBlock,
+    pub mlp: FeedForward,
     pub input_layernorm: RMSNorm,
     pub post_attention_layernorm: RMSNorm,
     pub has_kv_proj: bool,
@@ -823,6 +1055,7 @@ pub struct TransformerBlock {
 impl TransformerBlock {
     pub fn forward(
         &self,
+        layer_idx: usize,
         x: &MlxArray,
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
@@ -833,10 +1066,12 @@ impl TransformerBlock {
     ) {
         // Pre-norm attention
         let normed = self.input_layernorm.forward(x);
-        let (attn_out, kv_out) = self.self_attn.forward(&normed, cache, mask, shared_kv);
+        let (attn_out, kv_out) =
+            self.self_attn
+                .forward(layer_idx, &normed, cache, mask, shared_kv);
         let h = mlxcel_core::add(x, &attn_out);
 
-        // Pre-norm FFN (MoE)
+        // Pre-norm FFN (Dense on `layer_idx < first_k_dense_replace`, else MoE)
         let normed = self.post_attention_layernorm.forward(&h);
         let ff_out = self.mlp.forward(&normed);
         (mlxcel_core::add(&h, &ff_out), kv_out)
@@ -910,7 +1145,19 @@ impl TransformerBlock {
 
         let self_attn =
             Attention::from_weights(weights, args, layer_idx, &format!("{}.self_attn", prefix))?;
-        let mlp = MoeBlock::from_weights(weights, args, layer_idx, &format!("{}.mlp", prefix))?;
+        let mlp_prefix = format!("{prefix}.mlp");
+        let mlp = if layer_idx < args.first_k_dense_replace {
+            FeedForward::Dense(MLP::from_weights(
+                weights,
+                &mlp_prefix,
+                args.group_size(),
+                args.bits(),
+            )?)
+        } else {
+            FeedForward::Moe(MoeBlock::from_weights(
+                weights, args, layer_idx, &mlp_prefix,
+            )?)
+        };
 
         let input_norm_weight =
             get_weight_copy(weights, &format!("{}.input_layernorm.weight", prefix))?;
@@ -940,6 +1187,7 @@ pub struct HunyuanMoeModel {
     pub lm_head: Option<UnifiedLinear>,
     pub use_cla: bool,
     pub cla_share_factor: usize,
+    pub eos_token_ids: Vec<i32>,
 }
 
 impl HunyuanMoeModel {
@@ -961,6 +1209,9 @@ impl HunyuanMoeModel {
         mask: Option<&MlxArray>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        if crate::special::external_engram::is_external_engram_active() {
+            crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
+        }
         let mut h = self.embed_tokens.forward(input_ids);
 
         let mask = mask.map(mlxcel_core::copy);
@@ -982,7 +1233,7 @@ impl HunyuanMoeModel {
                 None
             };
 
-            let (new_h, kv_out) = layer.forward(&h, &mut caches[i], mask.as_deref(), kv_ref);
+            let (new_h, kv_out) = layer.forward(i, &h, &mut caches[i], mask.as_deref(), kv_ref);
             h = new_h;
 
             // Update shared KV if this layer produced new KV states
@@ -1066,13 +1317,64 @@ impl HunyuanMoeModel {
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-        let model = Self::from_weights(&weights, &args)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        let model = Self::from_checkpoint_weights(&mut weights, &args)?;
 
         Ok((model, args))
     }
 
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
+        let mut handles = weights
+            .iter()
+            .map(|(key, value)| (key.clone(), mlxcel_core::array_handle_clone(value)))
+            .collect();
+        Self::from_checkpoint_weights(&mut handles, args)
+    }
+
+    /// Streamingly stack numbered HuggingFace experts (`experts.{0..E}.{gate,up,down}_proj`)
+    /// into `switch_mlp.{gate,up,down}_proj`, evaluating each plane immediately so 60 GB BF16
+    /// checkpoints (`tencent/Hy-MT3-30B-A3B`) never hold a second copy in RAM (#4161/#4204).
+    fn prepare_checkpoint_weights(weights: &mut WeightMap, args: &ModelArgs) -> Result<(), String> {
+        let mut stacked_any = false;
+        for layer in args.first_k_dense_replace..args.num_hidden_layers {
+            let experts = format!("model.layers.{layer}.mlp.experts");
+            let mut layer_stacked = false;
+            for proj in ["gate_proj", "up_proj", "down_proj"] {
+                if !weights.contains_key(&format!("{experts}.0.{proj}.weight")) {
+                    continue;
+                }
+                let stacked_prefix = format!("model.layers.{layer}.mlp.switch_mlp.{proj}");
+                crate::models::switch_layers::drain_numbered_expert_planes(
+                    weights,
+                    &experts,
+                    proj,
+                    &stacked_prefix,
+                )?;
+                let leaf_prefix = format!("{stacked_prefix}.");
+                for (key, plane) in weights.iter() {
+                    if key.starts_with(&leaf_prefix) {
+                        mlxcel_core::try_eval(plane)
+                            .map_err(|e| format!("stacking {key}: {e}"))?;
+                    }
+                }
+                stacked_any = true;
+                layer_stacked = true;
+            }
+            if layer_stacked && (layer + 1) % 4 == 0 {
+                mlxcel_core::clear_memory_cache();
+            }
+        }
+        if stacked_any {
+            mlxcel_core::clear_memory_cache();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn from_checkpoint_weights(
+        weights: &mut WeightMap,
+        args: &ModelArgs,
+    ) -> Result<Self, String> {
+        Self::prepare_checkpoint_weights(weights, args)?;
         let group_size = args.group_size();
         let bits = args.bits();
 
@@ -1103,7 +1405,119 @@ impl HunyuanMoeModel {
             lm_head,
             use_cla: args.use_cla,
             cla_share_factor: args.cla_share_factor,
+            eos_token_ids: args.effective_eos_token_ids(),
         })
+    }
+
+    pub fn kv_owner_layers(&self) -> Vec<usize> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| l.has_kv_proj.then_some(i))
+            .collect()
+    }
+
+    /// 1-pass forward capture (`0` backprop) of selected active zone layers `(K_raw, R(-M) K, V_raw)`
+    /// plus unit context key at `gate_layer` (`L_embed`) for `ExternalEngramSidecar::SharedKvHub`.
+    pub fn capture_selected_kv_layers_unrotated(
+        &self,
+        input_ids: &MlxArray,
+        active_layers: &[usize],
+        gate_layer: usize,
+        drop_first_token: bool,
+    ) -> crate::special::external_engram::CapturedZoneKv {
+        let n_layers = self.layers.len();
+        let max_needed = active_layers
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(gate_layer)
+            .min(n_layers.saturating_sub(1));
+        let mut h = self.embed_tokens.forward(input_ids);
+        let shape = mlxcel_core::array_shape(&h);
+        let total_len = shape[1];
+        let start_tok = if drop_first_token && total_len > 1 {
+            1
+        } else {
+            0
+        };
+        let m_len = (total_len - start_tok).max(1);
+        let h_dim = shape[2];
+        let mut caches = self.make_caches();
+        let mut shared_kv: Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> = None;
+        let mut per_layer_kv: Vec<
+            Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        > = (0..n_layers).map(|_| None).collect();
+        let mut ctx_unit = Vec::new();
+
+        for i in 0..=max_needed {
+            let layer = &self.layers[i];
+            let want_kv = active_layers.contains(&i) && layer.has_kv_proj;
+            let want_gate = i == gate_layer;
+            if want_kv || want_gate {
+                let h_norm = layer.input_layernorm.forward(&h);
+                if want_gate {
+                    let span =
+                        mlxcel_core::slice(&h_norm, &[0, start_tok, 0], &[1, total_len, h_dim]);
+                    let hf = mlxcel_core::astype(&span, mlxcel_core::dtype::FLOAT32);
+                    let hm = mlxcel_core::mean_axis(&hf, 1, false);
+                    mlxcel_core::eval(&hm);
+                    let mut v = mlxcel_core::utils::array_to_vec_f32(&hm);
+                    let norm = v
+                        .iter()
+                        .map(|&x| (x as f64) * (x as f64))
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-12);
+                    for x in &mut v {
+                        *x = ((*x as f64) / norm) as f32;
+                    }
+                    ctx_unit = v;
+                }
+                if want_kv {
+                    let (ku_full, vu_full) = layer.self_attn.project_unrotated_kv(&h_norm);
+                    let ks = mlxcel_core::array_shape(&ku_full);
+                    let ku = mlxcel_core::slice(
+                        &ku_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let vu = mlxcel_core::slice(
+                        &vu_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let kp = layer.self_attn.rotate_keys_at_offset(&ku, -m_len);
+                    mlxcel_core::eval(&ku);
+                    mlxcel_core::eval(&kp);
+                    mlxcel_core::eval(&vu);
+                    per_layer_kv[i] = Some((ku, kp, vu));
+                }
+            }
+            if i < max_needed {
+                let use_shared = self.use_cla && (i % self.cla_share_factor) != 0;
+                let kv_ref = if use_shared {
+                    shared_kv.as_ref().and_then(|(k, v)| {
+                        let k_ref = k.as_ref()?;
+                        let v_ref = v.as_ref()?;
+                        Some((k_ref, v_ref))
+                    })
+                } else {
+                    None
+                };
+                let (next_h, kv_out) = layer.forward(i, &h, &mut caches[i], None, kv_ref);
+                h = next_h;
+                if let Some(kv) = kv_out {
+                    shared_kv = Some(kv);
+                }
+            }
+        }
+        crate::special::external_engram::CapturedZoneKv {
+            mem_tokens: m_len,
+            context_key_unit: ctx_unit,
+            per_layer_kv,
+        }
     }
 }
 
@@ -1132,31 +1546,59 @@ impl mlxcel_core::batched_decode::SplitAttention for Attention {
         k: &MlxArray,
         offsets: &[i32],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        let q = mlxcel_core::fast_rope_batched_with_freqs(
-            q,
-            self.head_dim,
-            false,
-            1.0,
-            offsets,
-            &self.rope_freqs,
-        );
-        let k = mlxcel_core::fast_rope_batched_with_freqs(
-            k,
-            self.head_dim,
-            false,
-            1.0,
-            offsets,
-            &self.rope_freqs,
-        );
-        let q = match &self.query_layernorm {
-            Some(norm) => norm.forward(&q),
-            None => q,
-        };
-        let k = match &self.key_layernorm {
-            Some(norm) => norm.forward(&k),
-            None => k,
-        };
-        (q, k)
+        if self.qk_norm_pre_rope {
+            let q = match &self.query_layernorm {
+                Some(norm) => norm.forward(q),
+                None => mlxcel_core::copy(q),
+            };
+            let k = match &self.key_layernorm {
+                Some(norm) => norm.forward(k),
+                None => mlxcel_core::copy(k),
+            };
+            let q = mlxcel_core::fast_rope_batched_with_freqs(
+                &q,
+                self.head_dim,
+                false,
+                1.0,
+                offsets,
+                &self.rope_freqs,
+            );
+            let k = mlxcel_core::fast_rope_batched_with_freqs(
+                &k,
+                self.head_dim,
+                false,
+                1.0,
+                offsets,
+                &self.rope_freqs,
+            );
+            (q, k)
+        } else {
+            let q = mlxcel_core::fast_rope_batched_with_freqs(
+                q,
+                self.head_dim,
+                false,
+                1.0,
+                offsets,
+                &self.rope_freqs,
+            );
+            let k = mlxcel_core::fast_rope_batched_with_freqs(
+                k,
+                self.head_dim,
+                false,
+                1.0,
+                offsets,
+                &self.rope_freqs,
+            );
+            let q = match &self.query_layernorm {
+                Some(norm) => norm.forward(&q),
+                None => q,
+            };
+            let k = match &self.key_layernorm {
+                Some(norm) => norm.forward(&k),
+                None => k,
+            };
+            (q, k)
+        }
     }
 }
 
@@ -1199,7 +1641,7 @@ impl LanguageModel for HunyuanMoeModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![127960] // Hunyuan EOS token from config
+        self.eos_token_ids.clone()
     }
 
     fn forward_batched(

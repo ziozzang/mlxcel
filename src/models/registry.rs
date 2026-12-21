@@ -1371,7 +1371,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Ernie45MoeVLM => &["ernie4_5_moe_vl", "ernie4.5_moe_vl"],
         ModelType::HunyuanV1Dense => &["hunyuan_v1_dense", "hunyuan_dense"],
         ModelType::HunyuanVLM => &["hunyuan_vl"],
-        ModelType::HunyuanMoe => &["hunyuan"],
+        ModelType::HunyuanMoe => &["hunyuan", "hy_v3"],
         ModelType::MiMo => &["mimo"],
         ModelType::MiMoV2Flash => &["mimo_v2_flash"],
         ModelType::MiMoV2VLM => &["mimo_v2"],

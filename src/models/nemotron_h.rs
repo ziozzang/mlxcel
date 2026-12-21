@@ -1086,6 +1086,26 @@ impl SplitAttention for NemotronHAttention {
     }
 }
 impl NemotronHAttention {
+    fn project_unrotated_kv(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let shape = mlxcel_core::array_shape(x);
+        let batch = shape[0];
+        let seq_len = shape[1];
+        let keys = self.k_proj.forward(x);
+        let values = self.v_proj.forward(x);
+        let keys = mlxcel_core::reshape(
+            &keys,
+            &[batch, seq_len, self.n_kv_heads as i32, self.head_dim as i32],
+        );
+        let values = mlxcel_core::reshape(
+            &values,
+            &[batch, seq_len, self.n_kv_heads as i32, self.head_dim as i32],
+        );
+        (
+            mlxcel_core::transpose_axes(&keys, &[0, 2, 1, 3]),
+            mlxcel_core::transpose_axes(&values, &[0, 2, 1, 3]),
+        )
+    }
+
     fn forward_batched_decode(
         &self,
         x: &MlxArray,
@@ -1107,6 +1127,7 @@ impl NemotronHAttention {
 
     fn forward(
         &self,
+        layer_idx: Option<usize>,
         x: &MlxArray,
         mask: Option<&MlxArray>,
         cache: Option<&mut KVCache>,
@@ -1138,6 +1159,20 @@ impl NemotronHAttention {
 
         let (keys, values) = if let Some(c) = cache {
             c.update_and_fetch(keys, values)
+        } else {
+            (keys, values)
+        };
+        let (keys, values) = if let Some(li) = layer_idx
+            && crate::special::external_engram::is_external_engram_kv_active_at_layer(li)
+        {
+            crate::special::external_engram::maybe_prepend_layer_kv_at_layer(
+                li,
+                x,
+                keys,
+                values,
+                false,
+                &|k_raw, _neg_off| mlxcel_core::copy(k_raw),
+            )
         } else {
             (keys, values)
         };
@@ -1590,11 +1625,22 @@ impl NemotronHBlock {
         mamba_cache: Option<&mut NemotronMambaCache>,
         kv_cache: Option<&mut KVCache>,
     ) -> UniquePtr<MlxArray> {
+        self.forward_at_layer(None, x, attn_mask, mamba_cache, kv_cache)
+    }
+
+    pub(crate) fn forward_at_layer(
+        &self,
+        layer_idx: Option<usize>,
+        x: &MlxArray,
+        attn_mask: Option<&MlxArray>,
+        mamba_cache: Option<&mut NemotronMambaCache>,
+        kv_cache: Option<&mut KVCache>,
+    ) -> UniquePtr<MlxArray> {
         let h = self.norm.forward(x);
 
         let out = match &self.mixer {
             NemotronHMixer::Mamba(m) => m.forward(&h, mamba_cache),
-            NemotronHMixer::Attention(a) => a.forward(&h, attn_mask, kv_cache),
+            NemotronHMixer::Attention(a) => a.forward(layer_idx, &h, attn_mask, kv_cache),
             NemotronHMixer::MLP(m) => m.forward(&h),
             NemotronHMixer::MoE(m) => m.forward(&h),
         };
@@ -2333,16 +2379,22 @@ impl NemotronHModel {
                 let cache_entry = &mut caches[cache_idx];
                 match (block_type, cache_entry) {
                     (BlockType::Mamba, NemotronLayerCache::Mamba(mc)) => {
-                        h = layer.forward(&h, None, Some(mc), None);
+                        h = layer.forward_at_layer(Some(abs), &h, None, Some(mc), None);
                     }
                     (BlockType::Attention, NemotronLayerCache::Attention(kv)) => {
-                        h = layer.forward(&h, attn_mask.as_deref(), None, Some(kv));
+                        h = layer.forward_at_layer(
+                            Some(abs),
+                            &h,
+                            attn_mask.as_deref(),
+                            None,
+                            Some(kv),
+                        );
                     }
                     _ => {}
                 }
                 cache_idx += 1;
             } else {
-                h = layer.forward(&h, None, None, None);
+                h = layer.forward_at_layer(Some(abs), &h, None, None, None);
             }
         }
 
@@ -2664,6 +2716,9 @@ impl NemotronHModel {
         inputs: &MlxArray,
         caches: &mut [NemotronLayerCache],
     ) -> UniquePtr<MlxArray> {
+        if crate::special::external_engram::is_external_engram_active() {
+            crate::special::external_engram::observe_gemma4_forward_tokens(inputs);
+        }
         let h = self.embeddings.forward(inputs);
         self.forward_layer_stack(h, caches)
     }
@@ -2732,10 +2787,136 @@ impl NemotronHModel {
         caches: &mut [NemotronLayerCache],
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
+        if crate::special::external_engram::is_external_engram_active() {
+            crate::special::external_engram::observe_gemma4_forward_tokens(inputs);
+        }
         let h = self.embeddings.forward(inputs);
         let h = self.hidden_layer_stack(h, caches);
         let row = mlxcel_core::generate::logits_at_position(&h, last_pos);
         self.lm_head.forward(&row)
+    }
+
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn attention_layer_indices(&self) -> Vec<usize> {
+        self.block_types
+            .iter()
+            .enumerate()
+            .filter_map(|(i, bt)| (*bt == BlockType::Attention).then_some(i))
+            .collect()
+    }
+
+    /// 1-pass forward capture (`0` backprop) across Mamba2/MoE/Attention layers, extracting
+    /// positionless NoPE `(K_raw, K_raw, V_raw)` only at the `*` Attention layers (`~28 KB/fact`
+    /// in `Turbo4` on `Nemotron-Labs-Cascade-3-30B-A3B`!).
+    pub fn capture_selected_kv_layers_unrotated(
+        &self,
+        input_ids: &MlxArray,
+        active_layers: &[usize],
+        gate_layer: usize,
+        drop_first_token: bool,
+    ) -> crate::special::external_engram::CapturedZoneKv {
+        let n_layers = self.layers.len();
+        let max_needed = active_layers
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(gate_layer)
+            .min(n_layers.saturating_sub(1));
+        let mut h = self.embeddings.forward(input_ids);
+        let shape = mlxcel_core::array_shape(&h);
+        let total_len = shape[1];
+        let start_tok = if drop_first_token && total_len > 1 {
+            1
+        } else {
+            0
+        };
+        let m_len = (total_len - start_tok).max(1);
+        let h_dim = shape[2];
+        let mut caches = self.make_caches();
+        let mut per_layer_kv: Vec<
+            Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        > = (0..n_layers).map(|_| None).collect();
+        let mut ctx_unit = Vec::new();
+        let mut cache_idx = 0usize;
+
+        for i in 0..=max_needed {
+            let layer = &self.layers[i];
+            let bt = self.block_types[i];
+            let want_kv = active_layers.contains(&i) && bt == BlockType::Attention;
+            let want_gate = i == gate_layer;
+            if want_kv || want_gate {
+                let h_norm = layer.norm.forward(&h);
+                if want_gate {
+                    let span =
+                        mlxcel_core::slice(&h_norm, &[0, start_tok, 0], &[1, total_len, h_dim]);
+                    let hf = mlxcel_core::astype(&span, mlxcel_core::dtype::FLOAT32);
+                    let hm = mlxcel_core::mean_axis(&hf, 1, false);
+                    mlxcel_core::eval(&hm);
+                    let mut v = mlxcel_core::utils::array_to_vec_f32(&hm);
+                    let norm = v
+                        .iter()
+                        .map(|&x| (x as f64) * (x as f64))
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-12);
+                    for x in &mut v {
+                        *x = ((*x as f64) / norm) as f32;
+                    }
+                    ctx_unit = v;
+                }
+                if want_kv
+                    && let NemotronHMixer::Attention(ref attn) = layer.mixer
+                {
+                    let (ku_full, vu_full) = attn.project_unrotated_kv(&h_norm);
+                    let ks = mlxcel_core::array_shape(&ku_full);
+                    let ku = mlxcel_core::slice(
+                        &ku_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let vu = mlxcel_core::slice(
+                        &vu_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    // Nemotron-H Attention is 100% NoPE (`R(-M) K == K`)!
+                    let kp = mlxcel_core::copy(&ku);
+                    mlxcel_core::eval(&ku);
+                    mlxcel_core::eval(&kp);
+                    mlxcel_core::eval(&vu);
+                    per_layer_kv[i] = Some((ku, kp, vu));
+                }
+            }
+            if i < max_needed {
+                if bt.needs_cache() {
+                    let cache_entry = &mut caches[cache_idx];
+                    match (bt, cache_entry) {
+                        (BlockType::Mamba, NemotronLayerCache::Mamba(mc)) => {
+                            h = layer.forward_at_layer(None, &h, None, Some(mc), None);
+                        }
+                        (BlockType::Attention, NemotronLayerCache::Attention(kv)) => {
+                            h = layer.forward_at_layer(None, &h, None, None, Some(kv));
+                        }
+                        _ => {}
+                    }
+                    cache_idx += 1;
+                } else {
+                    h = layer.forward_at_layer(None, &h, None, None, None);
+                }
+                if (i + 1) % 8 == 0 {
+                    mlxcel_core::eval(&h);
+                }
+            }
+        }
+        crate::special::external_engram::CapturedZoneKv {
+            mem_tokens: m_len,
+            context_key_unit: ctx_unit,
+            per_layer_kv,
+        }
     }
 
     /// Every layer from a pre-computed hidden state, then the final norm.
@@ -2782,16 +2963,22 @@ impl NemotronHModel {
                 let cache_entry = &mut caches[cache_idx];
                 match (block_type, cache_entry) {
                     (BlockType::Mamba, NemotronLayerCache::Mamba(mc)) => {
-                        h = layer.forward(&h, None, Some(mc), None);
+                        h = layer.forward_at_layer(Some(layer_num), &h, None, Some(mc), None);
                     }
                     (BlockType::Attention, NemotronLayerCache::Attention(kv)) => {
-                        h = layer.forward(&h, attn_mask.as_deref(), None, Some(kv));
+                        h = layer.forward_at_layer(
+                            Some(layer_num),
+                            &h,
+                            attn_mask.as_deref(),
+                            None,
+                            Some(kv),
+                        );
                     }
                     _ => {}
                 }
                 cache_idx += 1;
             } else {
-                h = layer.forward(&h, None, None, None);
+                h = layer.forward_at_layer(Some(layer_num), &h, None, None, None);
             }
 
             if let Some(t0) = t0 {

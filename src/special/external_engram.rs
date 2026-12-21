@@ -2700,8 +2700,221 @@ pub fn compile_universal_zone_kv_engram_with_recall_config(
                 },
             )
         }
+        LoadedModel::HunyuanMoe(hm) => {
+            let total_layers = hm.layers.len();
+            let owners = hm.kv_owner_layers();
+            let (raw_active, raw_gate) =
+                zone_policy.resolve_layers(total_layers, total_layers);
+            let mut active_layers: Vec<usize> = raw_active
+                .into_iter()
+                .filter(|l| owners.contains(l))
+                .collect();
+            if active_layers.is_empty() {
+                active_layers = owners.clone();
+            }
+            let gate_layer = if active_layers.contains(&raw_gate) {
+                raw_gate
+            } else {
+                active_layers
+                    .iter()
+                    .copied()
+                    .min_by_key(|l| l.abs_diff(raw_gate))
+                    .unwrap_or(0)
+            };
+            let act_clone = active_layers.clone();
+            let bos_opt = ["<｜hy_begin▁of▁sentence｜>", "<|startoftext|>"]
+                .into_iter()
+                .find_map(|tok| {
+                    tokenizer
+                        .encode(tok, false)
+                        .ok()
+                        .filter(|v| v.len() == 1)
+                        .map(|v| v[0] as i32)
+                });
+            compile_zone_kv_engram_with_capturer(
+                tokenizer,
+                facts,
+                zone_policy,
+                compression,
+                min_gate_prob,
+                recall_config,
+                total_layers,
+                active_layers,
+                gate_layer,
+                false,
+                t0,
+                |note_body| {
+                    let mut ids: Vec<i32> = tokenizer
+                        .encode(note_body, false)?
+                        .into_iter()
+                        .map(|t| t as i32)
+                        .collect();
+                    let drop_first = if let Some(bos) = bos_opt {
+                        if ids.first() != Some(&bos) {
+                            ids.insert(0, bos);
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    let arr = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+                    Ok(hm.capture_selected_kv_layers_unrotated(
+                        &arr, &act_clone, gate_layer, drop_first,
+                    ))
+                },
+            )
+        }
+        LoadedModel::HunyuanV1Dense(hd) => {
+            let total_layers = hd.layers.len();
+            let (active_layers, gate_layer) =
+                zone_policy.resolve_layers(total_layers, total_layers);
+            let act_clone = active_layers.clone();
+            let bos_opt = ["<|startoftext|>", "<｜hy_begin▁of▁sentence｜>"]
+                .into_iter()
+                .find_map(|tok| {
+                    tokenizer
+                        .encode(tok, false)
+                        .ok()
+                        .filter(|v| v.len() == 1)
+                        .map(|v| v[0] as i32)
+                });
+            compile_zone_kv_engram_with_capturer(
+                tokenizer,
+                facts,
+                zone_policy,
+                compression,
+                min_gate_prob,
+                recall_config,
+                total_layers,
+                active_layers,
+                gate_layer,
+                false,
+                t0,
+                |note_body| {
+                    let mut ids: Vec<i32> = tokenizer
+                        .encode(note_body, false)?
+                        .into_iter()
+                        .map(|t| t as i32)
+                        .collect();
+                    let drop_first = if let Some(bos) = bos_opt {
+                        if ids.first() != Some(&bos) {
+                            ids.insert(0, bos);
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    let arr = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+                    Ok(hd.capture_selected_kv_layers_unrotated(
+                        &arr, &act_clone, gate_layer, drop_first,
+                    ))
+                },
+            )
+        }
+        LoadedModel::NemotronH(nh) => {
+            let total_layers = nh.layer_count();
+            let attn_layers = nh.attention_layer_indices();
+            if attn_layers.is_empty() {
+                bail!("NemotronH checkpoint has zero attention layers for KV-Engram");
+            }
+            let (raw_active, raw_gate) = zone_policy.resolve_layers(total_layers, total_layers);
+            let active_layers = match zone_policy {
+                // Hybrid SSM-Attention (`Nemotron-Labs-Cascade-3-30B-A3B`) has only 6 `*` NoPE
+                // attention layers across 52 total blocks (~28 KB/fact total across all 6!).
+                EngramZonePolicy::AllKvLayers => attn_layers.clone(),
+                _ => {
+                    let filtered: Vec<usize> = raw_active
+                        .into_iter()
+                        .filter(|l| attn_layers.contains(l))
+                        .collect();
+                    if filtered.is_empty() {
+                        attn_layers.clone()
+                    } else {
+                        filtered
+                    }
+                }
+            };
+            let gate_layer = active_layers
+                .iter()
+                .copied()
+                .min_by_key(|l| l.abs_diff(raw_gate))
+                .unwrap_or(active_layers[0]);
+            let act_clone = active_layers.clone();
+            compile_zone_kv_engram_with_capturer(
+                tokenizer,
+                facts,
+                zone_policy,
+                compression,
+                min_gate_prob,
+                recall_config,
+                total_layers,
+                active_layers,
+                gate_layer,
+                false,
+                t0,
+                |note_body| {
+                    let ids: Vec<i32> = tokenizer
+                        .encode(note_body, false)?
+                        .into_iter()
+                        .map(|t| t as i32)
+                        .collect();
+                    let arr = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+                    Ok(nh.capture_selected_kv_layers_unrotated(&arr, &act_clone, gate_layer, false))
+                },
+            )
+        }
+        LoadedModel::GptOss(go) => {
+            let inner = go.inner_model();
+            let total_layers = inner.num_layers();
+            let full_layers = inner.full_attention_layer_indices();
+            let (raw_active, raw_gate) =
+                zone_policy.resolve_layers(total_layers, total_layers);
+            let mut active_layers: Vec<usize> = match zone_policy {
+                EngramZonePolicy::AllKvLayers => full_layers.clone(),
+                _ => raw_active
+                    .into_iter()
+                    .filter(|l| full_layers.contains(l))
+                    .collect(),
+            };
+            if active_layers.is_empty() {
+                active_layers = full_layers;
+            }
+            let gate_layer = active_layers
+                .iter()
+                .copied()
+                .min_by_key(|l| l.abs_diff(raw_gate))
+                .unwrap_or(0);
+            let act_clone = active_layers.clone();
+            compile_zone_kv_engram_with_capturer(
+                tokenizer,
+                facts,
+                zone_policy,
+                compression,
+                min_gate_prob,
+                recall_config,
+                total_layers,
+                active_layers,
+                gate_layer,
+                false,
+                t0,
+                |note_body| {
+                    let ids: Vec<i32> = tokenizer
+                        .encode(note_body, false)?
+                        .into_iter()
+                        .map(|t| t as i32)
+                        .collect();
+                    let arr = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+                    Ok(inner.capture_selected_kv_layers_unrotated(
+                        &arr,
+                        &act_clone,
+                        gate_layer,
+                        false,
+                    ))
+                },
+            )
+        }
         _ => bail!(
-            "Universal zone-KV ExternalEngram currently supports Gemma4, MuseGlimmer, Qwen3, Llama3, Qwen2, and Kanana2O"
+            "Universal zone-KV ExternalEngram currently supports Gemma4, MuseGlimmer, Qwen3, Llama3, Qwen2, Kanana2O, HunyuanMoe (HY-V3), HunyuanV1Dense, NemotronH, and GptOss"
         ),
     }
 }

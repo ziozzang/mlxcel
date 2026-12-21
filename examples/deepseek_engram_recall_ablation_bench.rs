@@ -445,6 +445,21 @@ fn render_model_prompt(model: &LoadedModel, user_prompt: &str) -> String {
         LoadedModel::Qwen3(_) => format!(
             "<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         ),
+        LoadedModel::NemotronH(_) => format!(
+            "<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        ),
+        LoadedModel::HunyuanMoe(_) => format!(
+            "<｜hy_begin▁of▁sentence｜><｜reasoning_mode｜>reasoning_effort:no_think<｜hy_User｜>{user_prompt}<｜hy_Assistant｜><think></think>"
+        ),
+        LoadedModel::HunyuanV1Dense(_) => format!(
+            "<|startoftext|>{user_prompt}<|extra_0|>"
+        ),
+        LoadedModel::GptOss(_) => format!(
+            "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nReasoning: low\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>{user_prompt}<|end|><|start|>assistant<|channel|>final<|message|>"
+        ),
+        LoadedModel::Inkling(_) | LoadedModel::InklingVLM(_) | LoadedModel::Inkling2VLM(_) => format!(
+            "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>{user_prompt}<|end_message|><|message_model|><|content_text|>"
+        ),
         LoadedModel::Kanana2O(_) => format!(
             "<|begin_of_text|><|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
         ),
@@ -689,8 +704,14 @@ fn main() -> Result<()> {
         "<|im_end|>",
         "<|endoftext|>",
         "<eos>",
+        "<|eos|>",
+        "<eos:6124c78e>",
         "<|end_of_text|>",
         "<|eot|>",
+        "<|end|>",
+        "<|return|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
     ] {
         if let Ok(ids) = tokenizer.encode(special, false)
             && ids.len() == 1

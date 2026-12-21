@@ -1839,6 +1839,7 @@ impl PromptCacheStore {
                     lora_id: key.lora_id,
                     template_sig: key.template_sig,
                     session_key: key.session_key,
+                    cache_salt_seed: key.cache_salt_seed,
                     mm_digest: key.mm_digest,
                     rope_regime: key.rope_regime,
                     tokens: &entry_arc.tokens,

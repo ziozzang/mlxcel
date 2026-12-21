@@ -1163,7 +1163,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "ernie4_5_moe_vl" | "ernie4.5_moe_vl" => Ok(ModelType::Ernie45MoeVLM),
         "hunyuan_v1_dense" | "hunyuan_dense" => Ok(ModelType::HunyuanV1Dense),
         "hunyuan_vl" => Ok(ModelType::HunyuanVLM),
-        "hunyuan" => Ok(detect_hunyuan_model_type(v)),
+        "hunyuan" | "hy_v3" => Ok(detect_hunyuan_model_type(v)),
         "mimo" => Ok(ModelType::MiMo),
         // MiMo v2 Flash is a different family from MiMo v1: hybrid
         // sliding/full attention, a sparse MoE decoder, and its own

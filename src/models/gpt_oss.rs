@@ -84,6 +84,9 @@ pub struct ModelArgs {
 
     #[serde(default)]
     pub quantization: Option<Quantization>,
+
+    #[serde(default)]
+    pub quantization_config: Option<HashMap<String, serde_json::Value>>,
 }
 
 mlxcel_core::impl_rope_lifting_deserialize!(ModelArgs);
@@ -459,12 +462,29 @@ impl MLPBlock {
         let router =
             UnifiedLinear::from_weights_with_mode(weights, &router_prefix, r_gs, r_bits, &r_mode)?;
 
-        // Experts use the default quantization mode (typically MXFP4 for this model)
-        let (exp_gs, exp_bits, exp_mode) = args
-            .quantization
+        // Experts use the default quantization mode (typically MXFP4 for this model).
+        // Raw HuggingFace `openai/gpt-oss-120b` ships `quantization_config.quant_method = "mxfp4"`
+        // without an MLX `quantization` block, and its repacked expert planes carry `UINT8` E8M0
+        // `.scales` with no `.biases`.
+        let down_scales_key = format!("{prefix}.experts.down_proj.scales");
+        let down_biases_key = format!("{prefix}.experts.down_proj.biases");
+        let inferred_mxfp4 = args
+            .quantization_config
             .as_ref()
-            .map(|q| q.defaults())
-            .unwrap_or((64, 4, "affine".to_string()));
+            .and_then(|qc| qc.get("quant_method"))
+            .and_then(|v| v.as_str())
+            == Some("mxfp4")
+            || weights.get(&down_scales_key).is_some_and(|s| {
+                mlxcel_core::array_dtype(s) == mlxcel_core::dtype::UINT8
+                    && !weights.contains_key(&down_biases_key)
+            });
+        let (exp_gs, exp_bits, exp_mode) = if let Some(q) = args.quantization.as_ref() {
+            q.defaults()
+        } else if inferred_mxfp4 {
+            (32, 4, "mxfp4".to_string())
+        } else {
+            (64, 4, "affine".to_string())
+        };
         let experts = GptOssSwitchGLU::from_weights(
             weights,
             &format!("{}.experts", prefix),
@@ -512,8 +532,51 @@ impl Attention {
         .with_sinks()
     }
 
+    pub(crate) fn project_unrotated_kv(
+        &self,
+        x: &MlxArray,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let shape = mlxcel_core::array_shape(x);
+        let b = shape[0];
+        let l = shape[1];
+        let k = self.k_proj.forward(x);
+        let v = self.v_proj.forward(x);
+        let k = mlxcel_core::reshape(&k, &[b, l, self.num_kv_heads, self.head_dim]);
+        let v = mlxcel_core::reshape(&v, &[b, l, self.num_kv_heads, self.head_dim]);
+        let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
+        let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
+        let k = if self.rope_freqs.is_some() && (self.rope_mscale - 1.0).abs() > 1e-6 {
+            mlxcel_core::multiply_scalar(&k, self.rope_mscale)
+        } else {
+            k
+        };
+        (k, v)
+    }
+
+    pub(crate) fn rotate_keys_at_offset(&self, ku: &MlxArray, offset: i32) -> UniquePtr<MlxArray> {
+        if let Some(ref freqs) = self.rope_freqs {
+            crate::special::external_engram::pure_rope_half_rotate_with_freqs(
+                ku,
+                self.rope_dims,
+                1.0,
+                offset,
+                freqs,
+            )
+        } else {
+            crate::special::external_engram::pure_rope_half_rotate(
+                ku,
+                self.rope_dims,
+                self.rope_base,
+                1.0,
+                false,
+                offset,
+            )
+        }
+    }
+
     fn forward(
         &self,
+        layer_idx: Option<usize>,
         x: &MlxArray,
         cache: &mut dyn CacheInterface,
         mask: Option<&MlxArray>,
@@ -564,12 +627,28 @@ impl Attention {
 
         // Update KV cache
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
+        let eng_active = self.window == 0
+            && layer_idx.is_some_and(|li| {
+                crate::special::external_engram::is_external_engram_kv_active_at_layer(li)
+            });
+        let (cache_k, cache_v) = if eng_active {
+            crate::special::external_engram::maybe_prepend_layer_kv_at_layer(
+                layer_idx.unwrap(),
+                x,
+                cache_k,
+                cache_v,
+                false,
+                &|k_raw, neg_off| self.rotate_keys_at_offset(k_raw, neg_off),
+            )
+        } else {
+            (cache_k, cache_v)
+        };
 
         // Fast SDPA with sinks support (MLX kernel-fused path). A multi-token
         // forward without a mask is a prefill whose model left the mask to
         // MLX's causal mode and `window_size` (#3098).
         // Used by: GptOss
-        let attn_out = if mask.is_none() && l > 1 {
+        let attn_out = if (mask.is_none() || eng_active) && l > 1 {
             mlxcel_core::causal_prefill_attention(
                 &q,
                 &cache_k,
@@ -579,7 +658,11 @@ impl Attention {
                 self.sinks.as_ref(),
             )
         } else {
-            let mask_ptr = mask.map(|m| m as *const _).unwrap_or(std::ptr::null());
+            let mask_ptr = if eng_active {
+                std::ptr::null()
+            } else {
+                mask.map(|m| m as *const _).unwrap_or(std::ptr::null())
+            };
             let sinks_ptr = self.sinks.as_ref().unwrap() as *const _;
             // SAFETY: the mask is null or borrowed for the call, and `sinks`
             // is a live per-head array owned by `self`.
@@ -773,9 +856,19 @@ impl TransformerBlock {
         cache: &mut dyn CacheInterface,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        self.forward_at_layer(None, x, cache, mask)
+    }
+
+    pub(crate) fn forward_at_layer(
+        &self,
+        layer_idx: Option<usize>,
+        x: &MlxArray,
+        cache: &mut dyn CacheInterface,
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
         let residual = mlxcel_core::copy(x);
         let normed = self.input_layernorm.forward(x);
-        let attn_out = self.self_attn.forward(&normed, cache, mask);
+        let attn_out = self.self_attn.forward(layer_idx, &normed, cache, mask);
         let h = mlxcel_core::add(&residual, &attn_out);
 
         let residual = mlxcel_core::copy(&h);
@@ -950,6 +1043,9 @@ impl GptOssModel {
         caches: &mut [LayerState],
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        if crate::special::external_engram::is_external_engram_active() {
+            crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
+        }
         let shape = mlxcel_core::array_shape(input_ids);
         let seq_len = shape[1];
 
@@ -1004,12 +1100,12 @@ impl GptOssModel {
                 } else {
                     sliding_mask.as_deref()
                 };
-                h = layer.forward(&h, layer_state_as_interface(&mut caches[i]), mask);
+                h = layer.forward_at_layer(Some(i), &h, layer_state_as_interface(&mut caches[i]), mask);
             }
         } else {
             // Single token: no mask needed (Python returns None for N=1)
             for (i, layer) in self.layers.iter().enumerate() {
-                h = layer.forward(&h, layer_state_as_interface(&mut caches[i]), None);
+                h = layer.forward_at_layer(Some(i), &h, layer_state_as_interface(&mut caches[i]), None);
             }
         }
 
@@ -1052,14 +1148,176 @@ impl GptOssModel {
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-        let model = Self::from_weights(&weights, &args)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        let model = Self::from_checkpoint_weights(&mut weights, &args)?;
 
         Ok((model, args))
     }
 
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
+        let mut handles = weights
+            .iter()
+            .map(|(key, value)| (key.clone(), mlxcel_core::array_handle_clone(value)))
+            .collect();
+        Self::from_checkpoint_weights(&mut handles, args)
+    }
+
+    /// Split an interleaved `[E, 2 * N, ...]` tensor along axis 1 into even (`0::2`, `gate_proj`)
+    /// and odd (`1::2`, `up_proj`) contiguous `[E, N, ...]` planes.
+    fn split_interleaved_axis1(
+        arr: &MlxArray,
+        name: &str,
+    ) -> Result<(UniquePtr<MlxArray>, UniquePtr<MlxArray>), String> {
+        let shape = mlxcel_core::array_shape(arr);
+        if shape.len() < 2 || shape[1] % 2 != 0 {
+            return Err(format!(
+                "{name}: expected rank >= 2 with even axis-1 width, got shape {shape:?}"
+            ));
+        }
+        let half = shape[1] / 2;
+        let mut reshaped_dims = Vec::with_capacity(shape.len() + 1);
+        reshaped_dims.push(shape[0]);
+        reshaped_dims.push(half);
+        reshaped_dims.push(2);
+        reshaped_dims.extend_from_slice(&shape[2..]);
+        let reshaped = mlxcel_core::reshape(arr, &reshaped_dims);
+
+        let starts_even = vec![0i32; reshaped_dims.len()];
+        let mut stops_even = reshaped_dims.clone();
+        stops_even[2] = 1;
+
+        let mut starts_odd = vec![0i32; reshaped_dims.len()];
+        starts_odd[2] = 1;
+        let stops_odd = reshaped_dims;
+
+        let even = mlxcel_core::squeeze_axis(
+            &mlxcel_core::slice(&reshaped, &starts_even, &stops_even),
+            2,
+        );
+        let odd = mlxcel_core::squeeze_axis(
+            &mlxcel_core::slice(&reshaped, &starts_odd, &stops_odd),
+            2,
+        );
+        Ok((
+            mlxcel_core::contiguous(&even, false),
+            mlxcel_core::contiguous(&odd, false),
+        ))
+    }
+
+    /// Convert raw HuggingFace `openai/gpt-oss-*` MXFP4 (`*_proj_blocks` `U8 [E, out, G, 16]`,
+    /// `*_proj_scales` `U8 [E, out, G]`, `*_proj_bias` `BF16 [E, out]`) into MLX's split
+    /// `{gate,up,down}_proj.{weight,scales,bias}` (`U32 [E, out, G * 4]`), draining each layer
+    /// in place and clearing MLX's buffer cache so 65 GB `gpt-oss-120b` loads without doubling RAM.
+    fn prepare_checkpoint_weights(weights: &mut WeightMap, args: &ModelArgs) -> Result<(), String> {
+        let mut repacked_any = false;
+        for layer in 0..args.num_hidden_layers {
+            let ep = format!("model.layers.{layer}.mlp.experts");
+            let mut layer_repacked = false;
+
+            let gub_key = format!("{ep}.gate_up_proj_blocks");
+            if let Some(gub) = weights.remove(&gub_key) {
+                let s = mlxcel_core::array_shape(&gub);
+                if s.len() != 4 || (s[2] * s[3]) % 4 != 0 {
+                    return Err(format!(
+                        "{gub_key}: expected U8 [E, 2*inter, G, 16] divisible by 4 bytes, got {s:?}"
+                    ));
+                }
+                let flat = mlxcel_core::reshape(&gub, &[s[0], s[1], s[2] * s[3]]);
+                drop(gub);
+                let (gate_u8, up_u8) = Self::split_interleaved_axis1(&flat, &gub_key)?;
+                drop(flat);
+                let gate_u32 = mlxcel_core::view(&gate_u8, mlxcel_core::dtype::UINT32);
+                drop(gate_u8);
+                mlxcel_core::try_eval(&gate_u32)
+                    .map_err(|e| format!("repacking {ep}.gate_proj.weight: {e}"))?;
+                weights.insert(format!("{ep}.gate_proj.weight"), gate_u32);
+
+                let up_u32 = mlxcel_core::view(&up_u8, mlxcel_core::dtype::UINT32);
+                drop(up_u8);
+                mlxcel_core::try_eval(&up_u32)
+                    .map_err(|e| format!("repacking {ep}.up_proj.weight: {e}"))?;
+                weights.insert(format!("{ep}.up_proj.weight"), up_u32);
+                layer_repacked = true;
+            }
+
+            let gus_key = format!("{ep}.gate_up_proj_scales");
+            if let Some(gus) = weights.remove(&gus_key) {
+                let (gate_s, up_s) = Self::split_interleaved_axis1(&gus, &gus_key)?;
+                drop(gus);
+                mlxcel_core::try_eval(&gate_s)
+                    .map_err(|e| format!("repacking {ep}.gate_proj.scales: {e}"))?;
+                mlxcel_core::try_eval(&up_s)
+                    .map_err(|e| format!("repacking {ep}.up_proj.scales: {e}"))?;
+                weights.insert(format!("{ep}.gate_proj.scales"), gate_s);
+                weights.insert(format!("{ep}.up_proj.scales"), up_s);
+                layer_repacked = true;
+            }
+
+            let gubias_key = format!("{ep}.gate_up_proj_bias");
+            if let Some(gubias) = weights.remove(&gubias_key) {
+                let (gate_b, up_b) = Self::split_interleaved_axis1(&gubias, &gubias_key)?;
+                drop(gubias);
+                mlxcel_core::try_eval(&gate_b)
+                    .map_err(|e| format!("repacking {ep}.gate_proj.bias: {e}"))?;
+                mlxcel_core::try_eval(&up_b)
+                    .map_err(|e| format!("repacking {ep}.up_proj.bias: {e}"))?;
+                weights.insert(format!("{ep}.gate_proj.bias"), gate_b);
+                weights.insert(format!("{ep}.up_proj.bias"), up_b);
+                layer_repacked = true;
+            }
+
+            let dpb_key = format!("{ep}.down_proj_blocks");
+            if let Some(dpb) = weights.remove(&dpb_key) {
+                let s = mlxcel_core::array_shape(&dpb);
+                if s.len() != 4 || (s[2] * s[3]) % 4 != 0 {
+                    return Err(format!(
+                        "{dpb_key}: expected U8 [E, hidden, G, 16] divisible by 4 bytes, got {s:?}"
+                    ));
+                }
+                let flat = mlxcel_core::contiguous(
+                    &mlxcel_core::reshape(&dpb, &[s[0], s[1], s[2] * s[3]]),
+                    false,
+                );
+                drop(dpb);
+                let down_u32 = mlxcel_core::view(&flat, mlxcel_core::dtype::UINT32);
+                drop(flat);
+                mlxcel_core::try_eval(&down_u32)
+                    .map_err(|e| format!("repacking {ep}.down_proj.weight: {e}"))?;
+                weights.insert(format!("{ep}.down_proj.weight"), down_u32);
+                layer_repacked = true;
+            }
+
+            let dps_key = format!("{ep}.down_proj_scales");
+            if let Some(dps) = weights.remove(&dps_key) {
+                weights.insert(format!("{ep}.down_proj.scales"), dps);
+                layer_repacked = true;
+            }
+
+            let dpbias_key = format!("{ep}.down_proj_bias");
+            if let Some(dpbias) = weights.remove(&dpbias_key) {
+                weights.insert(format!("{ep}.down_proj.bias"), dpbias);
+                layer_repacked = true;
+            }
+
+            if layer_repacked {
+                repacked_any = true;
+                if (layer + 1) % 4 == 0 {
+                    mlxcel_core::clear_memory_cache();
+                }
+            }
+        }
+        if repacked_any {
+            mlxcel_core::clear_memory_cache();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn from_checkpoint_weights(
+        weights: &mut WeightMap,
+        args: &ModelArgs,
+    ) -> Result<Self, String> {
         args.validate_quantization()?;
+        Self::prepare_checkpoint_weights(weights, args)?;
 
         // Embedding may have different quantization than the top-level default
         let (embed_gs, embed_bits, _embed_mode) = args.quant_for("model.embed_tokens");
@@ -1104,6 +1362,107 @@ impl GptOssModel {
             sliding_window,
         })
     }
+
+    pub fn full_attention_layer_indices(&self) -> Vec<usize> {
+        self.layer_types
+            .iter()
+            .enumerate()
+            .filter_map(|(i, lt)| (lt == "full_attention").then_some(i))
+            .collect()
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// 1-pass forward capture (`0` backprop) of selected `full_attention` layers `(K_raw, R(-M) K, V_raw)`
+    /// plus unit context key at `gate_layer` (`L_embed`) for `ExternalEngramSidecar::SharedKvHub`.
+    pub fn capture_selected_kv_layers_unrotated(
+        &self,
+        input_ids: &MlxArray,
+        active_layers: &[usize],
+        gate_layer: usize,
+        drop_first_token: bool,
+    ) -> crate::special::external_engram::CapturedZoneKv {
+        let n_layers = self.layers.len();
+        let max_needed = active_layers
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(gate_layer)
+            .min(n_layers.saturating_sub(1));
+        let mut h = self.embed_tokens.forward(input_ids);
+        let shape = mlxcel_core::array_shape(&h);
+        let total_len = shape[1];
+        let start_tok = if drop_first_token && total_len > 1 {
+            1
+        } else {
+            0
+        };
+        let m_len = (total_len - start_tok).max(1);
+        let h_dim = shape[2];
+        let mut states = KvCacheLayerModes::new().build_layer_state(&self.layer_kinds());
+        let mut per_layer_kv: Vec<
+            Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        > = (0..n_layers).map(|_| None).collect();
+        let mut ctx_unit = Vec::new();
+
+        for i in 0..=max_needed {
+            let layer = &self.layers[i];
+            let is_full = self.layer_types[i] == "full_attention";
+            let want_kv = active_layers.contains(&i) && is_full;
+            let want_gate = i == gate_layer;
+            if want_kv || want_gate {
+                let h_norm = layer.input_layernorm.forward(&h);
+                if want_gate {
+                    let span =
+                        mlxcel_core::slice(&h_norm, &[0, start_tok, 0], &[1, total_len, h_dim]);
+                    let hf = mlxcel_core::astype(&span, mlxcel_core::dtype::FLOAT32);
+                    let hm = mlxcel_core::mean_axis(&hf, 1, false);
+                    mlxcel_core::eval(&hm);
+                    let mut v = mlxcel_core::utils::array_to_vec_f32(&hm);
+                    let norm = v
+                        .iter()
+                        .map(|&x| (x as f64) * (x as f64))
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-12);
+                    for x in &mut v {
+                        *x = ((*x as f64) / norm) as f32;
+                    }
+                    ctx_unit = v;
+                }
+                if want_kv {
+                    let (ku_full, vu_full) = layer.self_attn.project_unrotated_kv(&h_norm);
+                    let ks = mlxcel_core::array_shape(&ku_full);
+                    let ku = mlxcel_core::slice(
+                        &ku_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let vu = mlxcel_core::slice(
+                        &vu_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let kp = layer.self_attn.rotate_keys_at_offset(&ku, -m_len);
+                    mlxcel_core::eval(&ku);
+                    mlxcel_core::eval(&kp);
+                    mlxcel_core::eval(&vu);
+                    per_layer_kv[i] = Some((ku, kp, vu));
+                }
+            }
+            if i < max_needed {
+                h = layer.forward_at_layer(None, &h, layer_state_as_interface(&mut states[i]), None);
+            }
+        }
+        crate::special::external_engram::CapturedZoneKv {
+            mem_tokens: m_len,
+            context_key_unit: ctx_unit,
+            per_layer_kv,
+        }
+    }
 }
 
 // Wrapper for LanguageModel trait (scheduler-owned mixed caches, ADR 0010, #3325).
@@ -1123,6 +1482,10 @@ impl GptOssWrapper {
             fallback,
             kv_cache_layer_modes,
         }
+    }
+
+    pub fn inner_model(&self) -> &GptOssModel {
+        &self.model
     }
 
     fn build_layer_state(&self) -> Vec<LayerState> {
