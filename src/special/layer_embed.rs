@@ -1000,6 +1000,78 @@ pub fn execute_layer_embeddings(
     })
 }
 
+/// In-memory all-visit layer embedding snapshot `[num_prompts][num_pools][num_stages][hidden_size]`
+/// (`pool 0 = last_token`, `pool 1 = mean_non_bos`) with zero disk I/O.
+#[derive(Debug, Clone)]
+pub struct InMemoryAllLayerPools {
+    pub stage_names: Vec<String>,
+    pub hidden_size: usize,
+    /// `[prompt_idx][pool_idx (0=last, 1=mean_non_bos)][stage_idx]` -> `Vec<f32>` of len `hidden_size`.
+    pub vectors: Vec<[Vec<Vec<f32>>; 2]>,
+    pub elapsed_ms: f64,
+}
+
+pub fn capture_all_layers_in_memory(
+    model: &LoadedModel,
+    tokenizer: &MlxcelTokenizer,
+    prompts: &[String],
+    raw_mode: bool,
+) -> Result<InMemoryAllLayerPools> {
+    if prompts.is_empty() {
+        bail!("prompts must not be empty");
+    }
+    let t0 = Instant::now();
+    let mut stage_names_out: Option<Vec<String>> = None;
+    let mut hidden_size_out = 0usize;
+    let mut vectors = Vec::with_capacity(prompts.len());
+    let empty_ids: [usize; 0] = [];
+
+    for p in prompts {
+        let toks = encode_prompt(tokenizer, p, true, None, raw_mode)?;
+        let non_bos_start = if toks.len() > 1
+            && tokenizer
+                .decode(&[toks[0] as u32], true)
+                .map(|s| s.is_empty())
+                .unwrap_or(false)
+        {
+            1usize
+        } else {
+            0usize
+        };
+        let _g = enter_prompt_capture(true, true, None, Vec::new(), None, true, non_bos_start, None, false);
+        let _ = forward_for_layer_embed(model, &toks, false, false, false, 1, &empty_ids, &empty_ids)?;
+        let (names, n_pools, h, raw_bytes, _) = finish_prompt_capture()?;
+        if names.is_empty() || n_pools < 2 || h == 0 {
+            bail!("capture_all_layers_in_memory captured insufficient stages ({}, pools={}, h={})", names.len(), n_pools, h);
+        }
+        let k = names.len();
+        if stage_names_out.is_none() {
+            stage_names_out = Some(names);
+            hidden_size_out = h;
+        }
+        let floats: Vec<f32> = raw_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut pool0 = Vec::with_capacity(k);
+        let mut pool1 = Vec::with_capacity(k);
+        for s_idx in 0..k {
+            let off0 = s_idx * h;
+            pool0.push(floats[off0..off0 + h].to_vec());
+            let off1 = (k + s_idx) * h;
+            pool1.push(floats[off1..off1 + h].to_vec());
+        }
+        vectors.push([pool0, pool1]);
+    }
+
+    Ok(InMemoryAllLayerPools {
+        stage_names: stage_names_out.unwrap_or_default(),
+        hidden_size: hidden_size_out,
+        vectors,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

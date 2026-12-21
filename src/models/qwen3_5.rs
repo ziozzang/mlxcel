@@ -1928,11 +1928,121 @@ impl Qwen35Model {
         last_pos: Option<usize>,
         taps: Option<&mut VisitTaps<'_>>,
     ) -> UniquePtr<MlxArray> {
+        if input_embeddings.is_none()
+            && crate::special::external_engram::is_external_engram_active()
+        {
+            crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
+        }
         let h = match input_embeddings {
             Some(embeds) => mlxcel_core::copy(embeds),
             None => self.embed_tokens.forward(input_ids),
         };
         self.hidden_from_embeddings(h, caches, position_ids, last_pos, taps)
+    }
+
+    /// Physical layer indices of non-linear `FullAttention` blocks (`0..num_layers`).
+    pub fn full_attention_layer_indices(&self) -> Vec<usize> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, l)| (!l.is_linear).then_some(idx))
+            .collect()
+    }
+
+    pub fn num_physical_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// 1-pass forward capture (`0` backprop) of selected `FullAttention` layers `(K_raw, R(-M) K, V_raw)`
+    /// across `Qwen35Model` (`Qwen3.8-27B` / `Qwen3.5` hybrid GatedDeltaNet + FullAttention).
+    pub fn capture_selected_kv_layers_unrotated(
+        &self,
+        input_ids: &MlxArray,
+        active_layers: &[usize],
+        gate_layer: usize,
+        drop_first_token: bool,
+    ) -> crate::special::external_engram::CapturedZoneKv {
+        let n_layers = self.layers.len();
+        let max_needed = active_layers
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(gate_layer)
+            .min(n_layers.saturating_sub(1));
+        let mut h = self.embed_tokens.forward(input_ids);
+        let shape = mlxcel_core::array_shape(&h);
+        let total_len = shape[1];
+        let start_tok = if drop_first_token && total_len > 1 { 1 } else { 0 };
+        let m_len = (total_len - start_tok).max(1);
+        let h_dim = shape[2];
+        let mut caches: Vec<Qwen3NextCache> = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| {
+                if l.is_linear {
+                    Qwen3NextCache::Linear(GatedDeltaCache::new())
+                } else {
+                    Qwen3NextCache::Attention(KVCache::new_with_mode(
+                        self.kv_cache_layer_modes.mode_for_layer(idx),
+                    ))
+                }
+            })
+            .collect();
+        let mut per_layer_kv: Vec<
+            Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        > = (0..n_layers).map(|_| None).collect();
+        let mut ctx_unit = Vec::new();
+
+        for i in 0..=max_needed {
+            let layer = &self.layers[i];
+            let want_kv = active_layers.contains(&i) && !layer.is_linear;
+            let want_gate = i == gate_layer;
+            if want_kv || want_gate {
+                let h_norm = layer.input_layernorm.forward(&h);
+                if !layer.is_linear || want_gate {
+                    let v = crate::special::external_engram::extract_unit_gate_vector(
+                        &h_norm, start_tok, total_len, h_dim,
+                    );
+                    if !layer.is_linear {
+                        crate::special::external_engram::record_candidate_gate_key(i, v.clone());
+                    }
+                    if want_gate {
+                        ctx_unit = v;
+                    }
+                }
+                if want_kv
+                    && let Qwen35AttentionVariant::FullAttention(ref attn) = layer.attention
+                {
+                    let (ku_full, vu_full) = attn.project_unrotated_kv(&h_norm);
+                    let ks = mlxcel_core::array_shape(&ku_full);
+                    let ku = mlxcel_core::slice(
+                        &ku_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let vu = mlxcel_core::slice(
+                        &vu_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let kp = attn.rotate_keys_at_offset(&ku, -m_len);
+                    mlxcel_core::eval(&ku);
+                    mlxcel_core::eval(&kp);
+                    mlxcel_core::eval(&vu);
+                    per_layer_kv[i] = Some((ku, kp, vu));
+                }
+            }
+            if i < max_needed {
+                h = layer.forward(&h, None, &mut caches[i], None);
+            }
+        }
+        crate::special::external_engram::CapturedZoneKv {
+            mem_tokens: m_len,
+            context_key_unit: ctx_unit,
+            per_layer_kv,
+        }
     }
 
     /// What a layer keeps per sequence.

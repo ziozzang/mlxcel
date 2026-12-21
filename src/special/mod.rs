@@ -33,6 +33,7 @@ pub mod ple_overlay;
 pub mod ple_trainer;
 pub mod probe_suite;
 pub mod pseudo_mhc;
+pub mod quality_explorer;
 pub mod rank2_adapter;
 pub mod registry;
 pub mod routes;

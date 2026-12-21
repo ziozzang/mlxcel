@@ -734,6 +734,9 @@ impl Qwen4ExpModel {
     }
 
     fn make_layer_states(&self) -> Vec<LayerState> {
+        if let Some(schedule) = crate::special::active_layer_schedule(self.layers.len()) {
+            return self.make_layer_states_for_schedule(&schedule);
+        }
         let default_schedule: Vec<usize> = (0..self.layers.len()).collect();
         self.make_layer_states_for_schedule(&default_schedule)
     }
@@ -811,13 +814,135 @@ impl Qwen4ExpModel {
     }
 
     pub(crate) fn make_internal_caches(&self) -> Vec<Qwen4ExpCache> {
+        let n_layers = self.layers.len();
+        let visits = crate::special::active_layer_schedule(n_layers)
+            .unwrap_or_else(|| (0..n_layers).collect());
+        visits
+            .into_iter()
+            .map(|layer_idx| {
+                self.layers[layer_idx]
+                    .make_cache(self.kv_cache_layer_modes.mode_for_layer(layer_idx))
+            })
+            .collect()
+    }
+
+    pub fn num_physical_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn full_attention_layer_indices(&self) -> Vec<usize> {
         self.layers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, l)| (!l.is_linear()).then_some(idx))
+            .collect()
+    }
+
+    /// 1-pass forward capture (`0` backprop) of selected QSA `FullAttention` layers `(K_raw, R(-M) K, V_raw)`
+    /// across `Qwen4ExpModel` (`Qwen4-35B-A3B` hybrid GatedDeltaNet + PLE + QSA).
+    pub fn capture_selected_kv_layers_unrotated(
+        &self,
+        input_ids: &MlxArray,
+        active_layers: &[usize],
+        gate_layer: usize,
+        drop_first_token: bool,
+    ) -> crate::special::external_engram::CapturedZoneKv {
+        let n_layers = self.layers.len();
+        let max_needed = active_layers
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(gate_layer)
+            .min(n_layers.saturating_sub(1));
+        let embeddings = self.embed_tokens.forward(input_ids);
+        let shape = mlxcel_core::array_shape(&embeddings);
+        let (batch, total_len, h_dim) = (shape[0], shape[1], shape[2]);
+        let start_tok = if drop_first_token && total_len > 1 { 1 } else { 0 };
+        let m_len = (total_len - start_tok).max(1);
+        let mut hidden = mlxcel_core::tile(&embeddings, &[1, 1, self.config.raw.hc_count as i32]);
+        let positions = Self::text_positions(batch, total_len, 0);
+        let rope = RopeContext::new(&self.mrope, positions);
+        let tokens = self
+            .layers
+            .iter()
+            .any(|layer| layer.ple.is_some())
+            .then(|| Self::host_tokens(input_ids));
+        let mut caches: Vec<Qwen4ExpCache> = self
+            .layers
             .iter()
             .enumerate()
             .map(|(layer_idx, layer)| {
                 layer.make_cache(self.kv_cache_layer_modes.mode_for_layer(layer_idx))
             })
-            .collect()
+            .collect();
+        let mut per_layer_kv: Vec<
+            Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        > = (0..n_layers).map(|_| None).collect();
+        let mut ctx_unit = Vec::new();
+
+        for i in 0..=max_needed {
+            let layer = &self.layers[i];
+            let want_kv = active_layers.contains(&i) && !layer.is_linear();
+            let want_gate = i == gate_layer;
+            if want_kv || want_gate {
+                // Compute exact post-PLE attention-branch mixed tensor `mixed` (`[1, L, hidden]`)
+                // matching what `QsaAttention::forward` receives during inference!
+                let post_ple = if let Some(ref ple) = layer.ple {
+                    let mut tmp_ple = ple::PleCache::default();
+                    let toks = tokens.as_deref().expect("PLE tokens");
+                    let upd = ple.forward_captured(&hidden, toks, &mut tmp_ple, None, false);
+                    mlxcel_core::add(&hidden, &upd)
+                } else {
+                    mlxcel_core::copy(&hidden)
+                };
+                let (mixed, _) = layer.attn_hyper_connection.split(&post_ple, false);
+                let v = crate::special::external_engram::extract_unit_gate_vector(
+                    &mixed, start_tok, total_len, h_dim,
+                );
+                if !layer.is_linear() {
+                    crate::special::external_engram::record_candidate_gate_key(i, v.clone());
+                }
+                if want_gate {
+                    ctx_unit = v;
+                }
+                if want_kv
+                    && let Mixer::Attention(ref attention) = layer.mixer
+                {
+                    let (ku_full, vu_full) = attention.project_unrotated_kv(&mixed);
+                    let ks = mlxcel_core::array_shape(&ku_full);
+                    let ku = mlxcel_core::slice(
+                        &ku_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let vu = mlxcel_core::slice(
+                        &vu_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let kp = attention.rotate_keys_at_offset(&self.mrope, &ku, -m_len);
+                    mlxcel_core::eval(&ku);
+                    mlxcel_core::eval(&kp);
+                    mlxcel_core::eval(&vu);
+                    per_layer_kv[i] = Some((ku, kp, vu));
+                }
+            }
+            if i < max_needed {
+                hidden = layer.forward_captured(
+                    hidden,
+                    tokens.as_deref(),
+                    &mut caches[i],
+                    &rope,
+                    None,
+                );
+            }
+        }
+        crate::special::external_engram::CapturedZoneKv {
+            mem_tokens: m_len,
+            context_key_unit: ctx_unit,
+            per_layer_kv,
+        }
     }
 
     pub fn get_embed_tokens(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
@@ -887,6 +1012,11 @@ impl Qwen4ExpModel {
         mut capture: Option<&mut Vec<LayerCapture>>,
         mut taps: Option<&mut dflash::LayerTaps<'_>>,
     ) -> UniquePtr<MlxArray> {
+        if input_embeddings.is_none()
+            && crate::special::external_engram::is_external_engram_active()
+        {
+            crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
+        }
         let embeddings = match input_embeddings {
             Some(embeddings) => mlxcel_core::copy(embeddings),
             None => self.embed_tokens.forward(input_ids),
@@ -947,9 +1077,15 @@ impl Qwen4ExpModel {
                 }
             }
         } else {
+            let phys_total = self.layers.len();
             for (layer_idx, (layer, cache)) in
                 self.layers.iter().zip(caches.iter_mut()).enumerate()
             {
+                let _layer_guard = crate::special::rank2_adapter::enter_layer_visit(
+                    layer_idx,
+                    layer_idx,
+                    phys_total,
+                );
                 hidden = cache.with_qwen4_cache(|typed_cache| {
                     layer.forward_captured(
                         hidden,
@@ -1236,7 +1372,16 @@ impl Qwen4ExpModel {
     ) -> R {
         match state {
             Some(state) => f(state),
-            None => f(&mut self.fallback.borrow_mut()),
+            None => {
+                let n_layers = self.layers.len();
+                let expected = crate::special::active_layer_schedule(n_layers)
+                    .map_or(n_layers, |s| s.len());
+                let mut fb = self.fallback.borrow_mut();
+                if fb.len() != expected {
+                    *fb = self.make_layer_states();
+                }
+                f(&mut fb)
+            }
         }
     }
 

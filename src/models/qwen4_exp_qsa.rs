@@ -808,6 +808,43 @@ impl QsaAttention {
         }
     }
 
+    /// Rotate unrotated keys `k_unrot` (`[B, H_kv, M, D]`) at negative text offset `offset` (`-M`)
+    /// using float32 `InterleavedMRoPE` cos/sin tables (`ExternalEngramSidecar::SharedKvHub`).
+    pub(crate) fn rotate_keys_at_offset(
+        &self,
+        mrope: &InterleavedMRoPE,
+        k_unrot: &MlxArray,
+        offset: i32,
+    ) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(k_unrot);
+        let (b, l) = (shape[0], shape[2]);
+        let pos = mlxcel_core::arange_i32(offset, offset + l, 1);
+        let pos = mlxcel_core::reshape(&pos, &[1, 1, l]);
+        let positions = mlxcel_core::broadcast_to(&pos, &[3, b, l]);
+        let (cos, sin) = mrope.forward(&positions);
+        apply_partial_rope(k_unrot, &cos, &sin)
+    }
+
+    /// Project attention-branch input `x` (`[B, L, hidden]`) to unrotated `(K_normed, V)` in `[B, H_kv, L, D]`.
+    pub(crate) fn project_unrotated_kv(
+        &self,
+        x: &MlxArray,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let shape = mlxcel_core::array_shape(x);
+        let (b, l) = (shape[0], shape[1]);
+        let keys = mlxcel_core::reshape(
+            &self.k_proj.forward(x),
+            &[b, l, self.num_kv_heads, self.head_dim],
+        );
+        let values = mlxcel_core::reshape(
+            &self.v_proj.forward(x),
+            &[b, l, self.num_kv_heads, self.head_dim],
+        );
+        let keys = mlxcel_core::transpose_axes(&self.k_norm.forward(&keys), &[0, 2, 1, 3]);
+        let values = mlxcel_core::transpose_axes(&values, &[0, 2, 1, 3]);
+        (keys, values)
+    }
+
     pub(crate) fn forward(
         &self,
         x: &MlxArray,
@@ -851,13 +888,33 @@ impl QsaAttention {
         let queries = rope.apply(&queries);
         let keys = rope.apply(&keys);
 
-        let (keys, values) = if crate::special::ple_trainer::is_autograd_active() {
+        let (mut keys, mut values) = if crate::special::ple_trainer::is_autograd_active() {
             (keys, values)
         } else {
             kv.update_and_fetch(keys, values)
         };
+        let base_kv_len = mlxcel_core::array_shape(&keys)[2];
+        if b == 1
+            && !crate::special::ple_trainer::is_autograd_active()
+            && crate::special::external_engram::is_external_engram_active()
+            && let Some((_, phys_idx, _, _)) =
+                crate::special::rank2_adapter::current_layer_visit_info()
+        {
+            let mrope_ref = rope.mrope;
+            let rot_fn = |ku: &MlxArray, neg_off: i32| self.rotate_keys_at_offset(mrope_ref, ku, neg_off);
+            (keys, values) = crate::special::external_engram::maybe_prepend_layer_kv_at_layer(
+                phys_idx,
+                x,
+                keys,
+                values,
+                false,
+                &rot_fn,
+            );
+        }
+        let prepended = mlxcel_core::array_shape(&keys)[2] - base_kv_len;
 
-        let fused = !crate::special::ple_trainer::is_autograd_active()
+        let fused = prepended == 0
+            && !crate::special::ple_trainer::is_autograd_active()
             && self.sparse_attention
             && (l == 1 || self.sparse_prefill_fused)
             && (l > 1 || selection.is_some())
@@ -907,11 +964,14 @@ impl QsaAttention {
                 self.scale,
                 self.indexer.compress_ratio,
             )
-        } else if let Some(selection) = selection.as_ref().filter(|selection| {
-            self.sparse_attention
-                && (l == 1
-                    || (b == 1 && selection.key_len as usize >= self.sparse_prefill_min_context))
-        }) {
+        } else if prepended == 0
+            && let Some(selection) = selection.as_ref().filter(|selection| {
+                self.sparse_attention
+                    && (l == 1
+                        || (b == 1
+                            && selection.key_len as usize >= self.sparse_prefill_min_context))
+            })
+        {
             let (raw_keys, raw_values) = kv
                 .raw_kv_allocations()
                 .map(|(k, v, _)| (k, v))
@@ -928,7 +988,13 @@ impl QsaAttention {
             let mask = selection.as_ref().map(|selection| {
                 #[cfg(test)]
                 MASKED_CALLS.with(|calls| calls.set(calls.get() + 1));
-                self.indexer.build_mask(selection)
+                let m = self.indexer.build_mask(selection);
+                if prepended > 0 {
+                    let pad = mlxcel_core::ones(&[b, 1, l, prepended], dtype::BOOL);
+                    concatenate(&pad, &m, -1)
+                } else {
+                    m
+                }
             });
             match mask {
                 Some(mask) => mlxcel_core::layers::attention(

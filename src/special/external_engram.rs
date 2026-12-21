@@ -309,6 +309,64 @@ impl CanonicalTokenMap {
         }
     }
 
+    /// Coalesce consecutive pure-ASCII-digit subword tokens (e.g. SentencePiece/BPE single-digit
+    /// splits `"9", "0"` in `"Helios-90"` vs `"9"` in `"Helios-9"`) into a single deterministic
+    /// 62-bit canonical composite ID tagged with the run's end token index.
+    ///
+    /// Guarantees that `"Helios-9"` (`#9#`) and `"Helios-90"` (`#90#`) share ZERO terminal digit
+    /// subword tokens on single-digit tokenizers (`Gemma 4`, `Qwen`, `Llama 3`, `Muse`, `Inkling`).
+    pub fn coalesce_digit_runs_with_positions(&self, tokens: &[i32]) -> Vec<(i64, usize, bool)> {
+        const DIGIT_RUN_CANON_OFFSET: i64 = 1_000_000_000;
+        let mut out: Vec<(i64, usize, bool)> = Vec::with_capacity(tokens.len());
+        let mut i = 0usize;
+        while i < tokens.len() {
+            let tok = tokens[i];
+            if self.boundary_set.contains(&tok) {
+                out.push((self.map_token(tok) as i64, i, true));
+                i += 1;
+                continue;
+            }
+            let is_pure_digits = |t: i32| -> Option<&[u8]> {
+                if t < 0 || self.boundary_set.contains(&t) {
+                    return None;
+                }
+                let b = self.token_raw_bytes.get(t as usize)?;
+                if !b.is_empty() && b.iter().all(|c| c.is_ascii_digit()) {
+                    Some(b)
+                } else {
+                    None
+                }
+            };
+            if let Some(first_digits) = is_pure_digits(tok) {
+                let mut h = splitmix64(0xD161_7A9E_5F3C_1B27);
+                for &d in first_digits {
+                    h = splitmix64(h ^ (d as u64));
+                }
+                let mut end_pos = i;
+                let mut j = i + 1;
+                while j < tokens.len() {
+                    if let Some(more_digits) = is_pure_digits(tokens[j]) {
+                        for &d in more_digits {
+                            h = splitmix64(h ^ (d as u64));
+                        }
+                        end_pos = j;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let composite_id =
+                    DIGIT_RUN_CANON_OFFSET + ((h & 0x1FFF_FFFF_FFFF_FFFF) as i64);
+                out.push((composite_id, end_pos, false));
+                i = j;
+            } else {
+                out.push((self.map_token(tok) as i64, i, false));
+                i += 1;
+            }
+        }
+        out
+    }
+
     /// Reassemble raw UTF-8 bytes across non-boundary token runs and emit canonical normalized
     /// `(char, token_index)` pairs with maximal ASCII digit-run end sentinels (`'#'`).
     ///
@@ -706,18 +764,26 @@ impl DeepSeekMultiHeadHasher {
     pub fn hash_query_tokens_with_positions(&self, tokens: &[i32]) -> Vec<(i64, u32, usize)> {
         let eos_sentinel = self.map_tok(self.eos_raw);
         let mut out = Vec::with_capacity(tokens.len() * (3 * self.heads_per_ngram + 4));
+        let coalesced: Vec<(i64, usize, bool)> = match &self.canonical_map {
+            Some(cmap) => cmap.coalesce_digit_runs_with_positions(tokens),
+            None => tokens
+                .iter()
+                .enumerate()
+                .map(|(p, &t)| (t as i64, p, self.boundary_set.contains(&t)))
+                .collect(),
+        };
         let mut last_boundary: isize = -1;
 
-        for (pos, &tok) in tokens.iter().enumerate() {
-            let seg_pos = (pos as isize) - (last_boundary + 1);
+        for (c_idx, &(canon_id, orig_pos, is_bound)) in coalesced.iter().enumerate() {
+            let seg_pos = (c_idx as isize) - (last_boundary + 1);
             let shifted = |shift: usize| -> i64 {
                 if seg_pos >= (shift as isize) {
-                    self.map_tok(tokens[pos - shift])
+                    coalesced[c_idx - shift].0
                 } else {
                     eos_sentinel
                 }
             };
-            let s0 = shifted(0);
+            let s0 = canon_id;
             let s1 = shifted(1);
             let s2 = shifted(2);
             let s3 = shifted(3);
@@ -735,27 +801,27 @@ impl DeepSeekMultiHeadHasher {
                 out.push((
                     mix2.rem_euclid(self.subword_primes[idx2]) + self.subword_offsets[idx2],
                     1,
-                    pos,
+                    orig_pos,
                 ));
                 out.push((
                     mix3.rem_euclid(self.subword_primes[idx3]) + self.subword_offsets[idx3],
                     2,
-                    pos,
+                    orig_pos,
                 ));
                 out.push((
                     mix4.rem_euclid(self.subword_primes[idx4]) + self.subword_offsets[idx4],
                     3,
-                    pos,
+                    orig_pos,
                 ));
             }
 
-            if !self.boundary_set.contains(&tok) {
+            if !is_bound {
                 let uni = UNIGRAM_FALLBACK_OFFSET
                     + s0.wrapping_mul(self.subword_multipliers[0][0])
                         .rem_euclid(self.subword_primes[0]);
-                out.push((uni, 1, pos));
+                out.push((uni, 1, orig_pos));
             } else {
-                last_boundary = pos as isize;
+                last_boundary = c_idx as isize;
             }
         }
 
@@ -771,13 +837,20 @@ impl DeepSeekMultiHeadHasher {
 
     /// Context-invariant internal subword keys `(key_id, order_weight)` for one clean anchor token span.
     pub fn hash_internal_subword_span(&self, span: &[i32]) -> Vec<(i64, u32)> {
+        let coalesced: Vec<i64> = match &self.canonical_map {
+            Some(cmap) => cmap
+                .coalesce_digit_runs_with_positions(span)
+                .into_iter()
+                .map(|(cid, _, _)| cid)
+                .collect(),
+            None => span.iter().map(|&t| t as i64).collect(),
+        };
         let mut out = Vec::new();
-        for (pos, _) in span.iter().enumerate() {
-            let s0 = self.map_tok(span[pos]);
+        for (pos, &s0) in coalesced.iter().enumerate() {
             for h in 0..self.heads_per_ngram {
                 let m = &self.subword_multipliers[h];
                 if pos >= 1 {
-                    let s1 = self.map_tok(span[pos - 1]);
+                    let s1 = coalesced[pos - 1];
                     let mix2 = s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]);
                     let idx2 = h;
                     out.push((
@@ -786,8 +859,8 @@ impl DeepSeekMultiHeadHasher {
                     ));
                 }
                 if pos >= 2 {
-                    let s1 = self.map_tok(span[pos - 1]);
-                    let s2 = self.map_tok(span[pos - 2]);
+                    let s1 = coalesced[pos - 1];
+                    let s2 = coalesced[pos - 2];
                     let mix3 =
                         s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]) ^ s2.wrapping_mul(m[2]);
                     let idx3 = 4 + h;
@@ -797,9 +870,9 @@ impl DeepSeekMultiHeadHasher {
                     ));
                 }
                 if pos >= 3 {
-                    let s1 = self.map_tok(span[pos - 1]);
-                    let s2 = self.map_tok(span[pos - 2]);
-                    let s3 = self.map_tok(span[pos - 3]);
+                    let s1 = coalesced[pos - 1];
+                    let s2 = coalesced[pos - 2];
+                    let s3 = coalesced[pos - 3];
                     let mix4 = s0.wrapping_mul(m[0])
                         ^ s1.wrapping_mul(m[1])
                         ^ s2.wrapping_mul(m[2])
@@ -812,8 +885,8 @@ impl DeepSeekMultiHeadHasher {
                 }
             }
         }
-        if out.is_empty() && !span.is_empty() {
-            let s0 = self.map_tok(span[0]);
+        if out.is_empty() && !coalesced.is_empty() {
+            let s0 = coalesced[0];
             let uni = UNIGRAM_FALLBACK_OFFSET
                 + s0.wrapping_mul(self.subword_multipliers[0][0])
                     .rem_euclid(self.subword_primes[0]);
@@ -1359,6 +1432,10 @@ pub struct ExternalEngramCompileReport {
     pub vocab_compression_ratio: Option<f64>,
     #[serde(default)]
     pub transitive_hop_edges: usize,
+    #[serde(default)]
+    pub calibrated_gate_layer: Option<usize>,
+    #[serde(default)]
+    pub gate_mean_off_diag_cos: Option<f32>,
 }
 
 thread_local! {
@@ -1370,6 +1447,73 @@ thread_local! {
     static LATCHED_KV_GATE_VERIFIED: RefCell<bool> = const { RefCell::new(false) };
     static RESIDUAL_CONV_STATE: RefCell<HashMap<usize, UniquePtr<MlxArray>>> = RefCell::new(HashMap::new());
     static TRAIN_RESIDUAL_HOOK: RefCell<Option<TrainResidualHookCtx>> = const { RefCell::new(None) };
+    static CANDIDATE_GATE_COLLECTOR: RefCell<Option<BTreeMap<usize, Vec<f32>>>> = const { RefCell::new(None) };
+    static INKLING_GATE_CAPTURE_CTX: RefCell<Option<(i32, BTreeMap<usize, Vec<f32>>)>> = const { RefCell::new(None) };
+}
+
+/// Extract an L2-normalized mean float32 vector over `h_norm[:, start_tok..total_len, 0..h_dim]`.
+pub fn extract_unit_gate_vector(
+    h_norm: &MlxArray,
+    start_tok: i32,
+    total_len: i32,
+    h_dim: i32,
+) -> Vec<f32> {
+    let st = start_tok.clamp(0, (total_len - 1).max(0));
+    let span = mlxcel_core::slice(h_norm, &[0, st, 0], &[1, total_len.max(1), h_dim]);
+    let hf = mlxcel_core::astype(&span, dtype::FLOAT32);
+    let hm = mlxcel_core::mean_axis(&hf, 1, false);
+    mlxcel_core::eval(&hm);
+    let mut v = mlxcel_core::utils::array_to_vec_f32(&hm);
+    let norm = v
+        .iter()
+        .map(|&x| (x as f64) * (x as f64))
+        .sum::<f64>()
+        .sqrt()
+        .max(1e-12);
+    for x in &mut v {
+        *x = ((*x as f64) / norm) as f32;
+    }
+    v
+}
+
+/// Record a candidate gate unit vector at `layer_or_visit` during `compile_zone_kv_engram_with_capturer`
+/// so the compiler can automatically select the optimal entity-discriminating `L_gate*` layer!
+pub fn record_candidate_gate_key(layer_or_visit: usize, unit_vec: Vec<f32>) {
+    CANDIDATE_GATE_COLLECTOR.with(|cell| {
+        if let Some(ref mut map) = *cell.borrow_mut()
+            && !unit_vec.is_empty()
+        {
+            map.insert(layer_or_visit, unit_vec);
+        }
+    });
+}
+
+pub fn maybe_capture_inkling_visit_gate(visit_idx: usize, x_q: &MlxArray) {
+    INKLING_GATE_CAPTURE_CTX.with(|cell| {
+        if let Some((start_tok, ref mut map)) = *cell.borrow_mut() {
+            let s = mlxcel_core::array_shape(x_q);
+            if s.len() == 3 && s[0] == 1 && s[1] > 0 {
+                let v = extract_unit_gate_vector(x_q, start_tok, s[1], s[2]);
+                map.insert(visit_idx, v);
+            }
+        }
+    });
+}
+
+pub fn with_inkling_visit_gate_capture<F: FnOnce()>(
+    start_tok: i32,
+    f: F,
+) -> BTreeMap<usize, Vec<f32>> {
+    INKLING_GATE_CAPTURE_CTX.with(|cell| {
+        *cell.borrow_mut() = Some((start_tok, BTreeMap::new()));
+    });
+    f();
+    INKLING_GATE_CAPTURE_CTX.with(|cell| {
+        cell.borrow_mut()
+            .take()
+            .map(|(_, m)| m)
+            .unwrap_or_default()
+    })
 }
 
 struct TrainResidualHookCtx {
@@ -1426,34 +1570,25 @@ impl SharedKvHubEngram {
         allow_multihop: bool,
     ) -> (Vec<(usize, f64)>, HashMap<usize, Vec<usize>>, HashMap<usize, usize>) {
         let hits = self.multi_hasher.hash_query_tokens_with_positions(toks);
-        // Per slot: [sub_hit, sub_peak_hit, char_hit, char_peak_hit]
-        let mut accum: HashMap<usize, [f64; 4]> = HashMap::new();
+        // Per slot: collect `(key_id, eff_w, mask, pos)` so we score each candidate slot within
+        // its best local contiguous entity window `[center - 8, center + 8]` (preventing distant
+        // unrelated numbers such as `"solar flux index 112 ... Project Helios-90"` from stitching
+        // `"112"` + `"Project Helios"` across a 30-token gap into `"Project Helios-112"`!).
+        const SPAN_LOCALITY_RADIUS: usize = 8;
+        let mut per_slot_events: HashMap<usize, Vec<(i64, f64, u8, usize)>> = HashMap::new();
         let mut hit_positions: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut seen_keys: HashSet<i64> = HashSet::new();
 
         for (k, _, pos) in hits {
             if let Some(entries) = self.key_index.get(&k) {
-                let first_time_key = seen_keys.insert(k);
                 for &(slot_idx, eff_w, mask) in entries {
                     if Some(slot_idx) == exclude_slot {
                         continue;
                     }
                     if self.slots.get(slot_idx).and_then(|x| x.as_ref()).is_some() {
-                        if first_time_key {
-                            let acc = accum.entry(slot_idx).or_insert([0.0; 4]);
-                            if (mask & MASK_SUB_CORE) != 0 {
-                                acc[0] += eff_w;
-                            }
-                            if (mask & MASK_SUB_PEAK) != 0 {
-                                acc[1] += eff_w;
-                            }
-                            if (mask & MASK_CHAR_CORE) != 0 {
-                                acc[2] += eff_w;
-                            }
-                            if (mask & MASK_CHAR_PEAK) != 0 {
-                                acc[3] += eff_w;
-                            }
-                        }
+                        per_slot_events
+                            .entry(slot_idx)
+                            .or_default()
+                            .push((k, eff_w, mask, pos));
                         let pos_vec = hit_positions.entry(slot_idx).or_default();
                         if pos_vec.last().copied() != Some(pos) && pos_vec.len() < 32 {
                             pos_vec.push(pos);
@@ -1461,6 +1596,44 @@ impl SharedKvHubEngram {
                     }
                 }
             }
+        }
+
+        let mut accum: HashMap<usize, [f64; 4]> = HashMap::with_capacity(per_slot_events.len());
+        for (slot_idx, events) in per_slot_events {
+            let mut centers: Vec<usize> = events.iter().map(|e| e.3).collect();
+            centers.sort_unstable();
+            centers.dedup();
+            let mut best_acc = [0.0f64; 4];
+            let mut best_sum = -1.0f64;
+            let mut seen_local: HashSet<i64> = HashSet::new();
+            for &c in &centers {
+                let lo = c.saturating_sub(SPAN_LOCALITY_RADIUS);
+                let hi = c + SPAN_LOCALITY_RADIUS;
+                seen_local.clear();
+                let mut cur = [0.0f64; 4];
+                for &(k, eff_w, mask, pos) in &events {
+                    if pos >= lo && pos <= hi && seen_local.insert(k) {
+                        if (mask & MASK_SUB_CORE) != 0 {
+                            cur[0] += eff_w;
+                        }
+                        if (mask & MASK_SUB_PEAK) != 0 {
+                            cur[1] += eff_w;
+                        }
+                        if (mask & MASK_CHAR_CORE) != 0 {
+                            cur[2] += eff_w;
+                        }
+                        if (mask & MASK_CHAR_PEAK) != 0 {
+                            cur[3] += eff_w;
+                        }
+                    }
+                }
+                let tot = cur[0] + cur[1] + cur[2] + cur[3];
+                if tot > best_sum {
+                    best_sum = tot;
+                    best_acc = cur;
+                }
+            }
+            accum.insert(slot_idx, best_acc);
         }
 
         let use_idf = self.recall_config.idf_specificity_weighting;
@@ -2198,6 +2371,8 @@ fn detect_boundary_tokens(tokenizer: &MlxcelTokenizer) -> Vec<i32> {
     for special in [
         "<turn|>",
         "<|turn>",
+        "<|channel>",
+        "<channel|>",
         "<eos>",
         "<bos>",
         "<|im_start|>",
@@ -2206,6 +2381,15 @@ fn detect_boundary_tokens(tokenizer: &MlxcelTokenizer) -> Vec<i32> {
         "<|begin_of_text|>",
         "<|end_of_text|>",
         "<|eot_id|>",
+        "<think>",
+        "</think>",
+        "<|message_system|>",
+        "<|message_user|>",
+        "<|message_model|>",
+        "<|message_tool|>",
+        "<|content_text|>",
+        "<|content_thinking|>",
+        "<|end_message|>",
     ] {
         if let Ok(ids) = tokenizer.encode(special, false)
             && ids.len() == 1
@@ -2508,7 +2692,9 @@ pub fn compile_universal_zone_kv_engram_with_recall_config(
                         .map(|t| t as i32)
                         .collect();
                     let arr = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
-                    Ok(q3.capture_selected_kv_layers_unrotated(&arr, &act_clone, gate_layer, false))
+                    Ok(q3.capture_selected_kv_layers_unrotated(
+                        &arr, &act_clone, gate_layer, false,
+                    ))
                 },
             )
         }
@@ -2563,6 +2749,15 @@ pub fn compile_universal_zone_kv_engram_with_recall_config(
             let (active_layers, gate_layer) =
                 zone_policy.resolve_layers(total_layers, total_layers);
             let act_clone = active_layers.clone();
+            let sink_opt = ["<|im_start|>", "<|endoftext|>"]
+                .into_iter()
+                .find_map(|tok| {
+                    tokenizer
+                        .encode(tok, false)
+                        .ok()
+                        .filter(|v| v.len() == 1)
+                        .map(|v| v[0] as i32)
+                });
             compile_zone_kv_engram_with_capturer(
                 tokenizer,
                 facts,
@@ -2576,13 +2771,273 @@ pub fn compile_universal_zone_kv_engram_with_recall_config(
                 false,
                 t0,
                 |note_body| {
+                    let mut ids: Vec<i32> = tokenizer
+                        .encode(note_body, false)?
+                        .into_iter()
+                        .map(|t| t as i32)
+                        .collect();
+                    let drop_first = if let Some(sink) = sink_opt {
+                        if ids.first() != Some(&sink) {
+                            ids.insert(0, sink);
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    let arr = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+                    Ok(q2.capture_selected_kv_layers_unrotated(
+                        &arr, &act_clone, gate_layer, drop_first,
+                    ))
+                },
+            )
+        }
+        LoadedModel::Qwen35(q35) => {
+            let total_layers = q35.num_physical_layers();
+            let full_layers = q35.full_attention_layer_indices();
+            if full_layers.is_empty() {
+                bail!("Qwen35 checkpoint has zero full_attention layers for KV-Engram");
+            }
+            let (raw_active, raw_gate) = zone_policy.resolve_layers(total_layers, total_layers);
+            let mut active_layers = match zone_policy {
+                EngramZonePolicy::AllKvLayers => full_layers.clone(),
+                _ => raw_active
+                    .into_iter()
+                    .filter(|l| full_layers.contains(l))
+                    .collect(),
+            };
+            if active_layers.is_empty() {
+                active_layers = full_layers;
+            }
+            let gate_layer = active_layers
+                .iter()
+                .copied()
+                .min_by_key(|l| l.abs_diff(raw_gate))
+                .unwrap_or(active_layers[0]);
+            let act_clone = active_layers.clone();
+            let sink_opt = ["<|im_start|>", "<|endoftext|>"]
+                .into_iter()
+                .find_map(|tok| {
+                    tokenizer
+                        .encode(tok, false)
+                        .ok()
+                        .filter(|v| v.len() == 1)
+                        .map(|v| v[0] as i32)
+                });
+            compile_zone_kv_engram_with_capturer(
+                tokenizer,
+                facts,
+                zone_policy,
+                compression,
+                min_gate_prob,
+                recall_config,
+                total_layers,
+                active_layers,
+                gate_layer,
+                false,
+                t0,
+                |note_body| {
+                    let mut ids: Vec<i32> = tokenizer
+                        .encode(note_body, false)?
+                        .into_iter()
+                        .map(|t| t as i32)
+                        .collect();
+                    let drop_first = if let Some(sink) = sink_opt {
+                        if ids.first() != Some(&sink) {
+                            ids.insert(0, sink);
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    let arr = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+                    Ok(q35.capture_selected_kv_layers_unrotated(
+                        &arr, &act_clone, gate_layer, drop_first,
+                    ))
+                },
+            )
+        }
+        LoadedModel::Qwen35VLM(vlm) => {
+            let q35 = &vlm.text_model;
+            let total_layers = q35.num_physical_layers();
+            let full_layers = q35.full_attention_layer_indices();
+            if full_layers.is_empty() {
+                bail!("Qwen35VLM checkpoint has zero full_attention layers for KV-Engram");
+            }
+            let (raw_active, raw_gate) = zone_policy.resolve_layers(total_layers, total_layers);
+            let mut active_layers = match zone_policy {
+                EngramZonePolicy::AllKvLayers => full_layers.clone(),
+                _ => raw_active
+                    .into_iter()
+                    .filter(|l| full_layers.contains(l))
+                    .collect(),
+            };
+            if active_layers.is_empty() {
+                active_layers = full_layers;
+            }
+            let gate_layer = active_layers
+                .iter()
+                .copied()
+                .min_by_key(|l| l.abs_diff(raw_gate))
+                .unwrap_or(active_layers[0]);
+            let act_clone = active_layers.clone();
+            let sink_opt = ["<|im_start|>", "<|endoftext|>"]
+                .into_iter()
+                .find_map(|tok| {
+                    tokenizer
+                        .encode(tok, false)
+                        .ok()
+                        .filter(|v| v.len() == 1)
+                        .map(|v| v[0] as i32)
+                });
+            compile_zone_kv_engram_with_capturer(
+                tokenizer,
+                facts,
+                zone_policy,
+                compression,
+                min_gate_prob,
+                recall_config,
+                total_layers,
+                active_layers,
+                gate_layer,
+                false,
+                t0,
+                |note_body| {
+                    let mut ids: Vec<i32> = tokenizer
+                        .encode(note_body, false)?
+                        .into_iter()
+                        .map(|t| t as i32)
+                        .collect();
+                    let drop_first = if let Some(sink) = sink_opt {
+                        if ids.first() != Some(&sink) {
+                            ids.insert(0, sink);
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    let arr = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+                    Ok(q35.capture_selected_kv_layers_unrotated(
+                        &arr, &act_clone, gate_layer, drop_first,
+                    ))
+                },
+            )
+        }
+        LoadedModel::Qwen4ExpVLM(vlm) => {
+            let q4 = &vlm.text_model;
+            let total_layers = q4.num_physical_layers();
+            let full_layers = q4.full_attention_layer_indices();
+            if full_layers.is_empty() {
+                bail!("Qwen4ExpVLM checkpoint has zero QSA full_attention layers for KV-Engram");
+            }
+            let (raw_active, raw_gate) = zone_policy.resolve_layers(total_layers, total_layers);
+            let mut active_layers = match zone_policy {
+                EngramZonePolicy::AllKvLayers => full_layers.clone(),
+                _ => raw_active
+                    .into_iter()
+                    .filter(|l| full_layers.contains(l))
+                    .collect(),
+            };
+            if active_layers.is_empty() {
+                active_layers = full_layers;
+            }
+            let gate_layer = active_layers
+                .iter()
+                .copied()
+                .min_by_key(|l| l.abs_diff(raw_gate))
+                .unwrap_or(active_layers[0]);
+            let act_clone = active_layers.clone();
+            compile_zone_kv_engram_with_capturer(
+                tokenizer,
+                facts,
+                zone_policy,
+                compression,
+                min_gate_prob.min(0.05),
+                recall_config,
+                total_layers,
+                active_layers,
+                gate_layer,
+                false,
+                t0,
+                |note_body| {
                     let ids: Vec<i32> = tokenizer
                         .encode(note_body, false)?
                         .into_iter()
                         .map(|t| t as i32)
                         .collect();
                     let arr = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
-                    Ok(q2.capture_selected_kv_layers_unrotated(&arr, &act_clone, gate_layer, false))
+                    Ok(q4.capture_selected_kv_layers_unrotated(
+                        &arr, &act_clone, gate_layer, false,
+                    ))
+                },
+            )
+        }
+        LoadedModel::Inkling2VLM(vlm) => {
+            let ink = &vlm.text;
+            let total_visits = ink.visit_count();
+            let global_visits = ink.global_visit_indices();
+            if total_visits == 0 {
+                bail!("Inkling2VLM checkpoint has zero visits for KV-Engram");
+            }
+            // Zone mapping on Inkling 2's looped 48-visit NoPE schedule
+            // (all 48 visits share `8` KV heads × `128D` NoPE; sliding window = 1024 >> ~24-token memory note!):
+            // - AllKvLayers: all 48 NoPE visits `0..48` (full Prelude + Pass 1 + Pass 2 + Pass 3 + Coda!)
+            // - RerankZoneOnly: Pass-3 + Coda visits `30..48` (18 visits — skips Pass 1/2 which reset to `prelude_x`!)
+            // - DualEmbedAndRerank: Prelude `0..6` + Pass-3 + Coda `30..48` (24 visits = 50% memory savings!)
+            // - EmbedZoneOnly: 8 global-only visits `[5, 11, 17, 23, 29, 35, 41, 47]`
+            let active_visits: Vec<usize> = match zone_policy {
+                EngramZonePolicy::AllKvLayers => (0..total_visits).collect(),
+                EngramZonePolicy::RerankZoneOnly => {
+                    let st = total_visits.saturating_sub(18);
+                    (st..total_visits).collect()
+                }
+                EngramZonePolicy::DualEmbedAndRerank => {
+                    let mut v: Vec<usize> = (0..6.min(total_visits)).collect();
+                    let st = total_visits.saturating_sub(18).max(v.len());
+                    v.extend(st..total_visits);
+                    v
+                }
+                EngramZonePolicy::EmbedZoneOnly => {
+                    if global_visits.is_empty() {
+                        (0..total_visits).collect()
+                    } else {
+                        global_visits
+                    }
+                }
+            };
+            let gate_visit = active_visits
+                .iter()
+                .copied()
+                .min_by_key(|v| v.abs_diff(total_visits / 4))
+                .unwrap_or(active_visits[0]);
+            let act_clone = active_visits.clone();
+            compile_zone_kv_engram_with_capturer(
+                tokenizer,
+                facts,
+                zone_policy,
+                compression,
+                min_gate_prob,
+                recall_config,
+                total_visits,
+                active_visits,
+                gate_visit,
+                false,
+                t0,
+                |note_body| {
+                    // Format as an authentic Inkling 2 system turn (`<|message_system|><|content_text|>...<|end_message|>`)
+                    // so all 48 visits recognize the prepended KV slab as an authoritative system context block!
+                    let ink_turn = format!(
+                        "<|message_system|><|content_text|>{}<|end_message|>",
+                        note_body.trim()
+                    );
+                    let ids: Vec<i32> = tokenizer
+                        .encode(&ink_turn, false)?
+                        .into_iter()
+                        .map(|t| t as i32)
+                        .collect();
+                    let arr = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+                    Ok(ink.capture_selected_kv_visits_unrotated(
+                        &arr, &act_clone, gate_visit, false,
+                    ))
                 },
             )
         }
@@ -2914,7 +3369,7 @@ pub fn compile_universal_zone_kv_engram_with_recall_config(
             )
         }
         _ => bail!(
-            "Universal zone-KV ExternalEngram currently supports Gemma4, MuseGlimmer, Qwen3, Llama3, Qwen2, Kanana2O, HunyuanMoe (HY-V3), HunyuanV1Dense, NemotronH, and GptOss"
+            "Universal zone-KV ExternalEngram currently supports Gemma4, MuseGlimmer, Qwen3, Qwen35/Qwen35VLM, Qwen4ExpVLM, Inkling2VLM, Llama3, Qwen2, Kanana2O, HunyuanMoe (HY-V3), HunyuanV1Dense, NemotronH, and GptOss"
         ),
     }
 }
@@ -2971,6 +3426,8 @@ where
     let mut per_fact_all_sub_variants: Vec<Vec<Vec<(i64, u32)>>> = Vec::with_capacity(facts.len());
     let mut per_fact_core_sub_variants: Vec<Vec<Vec<(i64, u32)>>> = Vec::with_capacity(facts.len());
     let mut per_fact_char_keys: Vec<Vec<(i64, u32)>> = Vec::with_capacity(facts.len());
+    let mut per_fact_candidate_gates: Vec<BTreeMap<usize, Vec<f32>>> =
+        Vec::with_capacity(facts.len());
     let mut slots: Vec<Option<KvHubMemorySlot>> = Vec::with_capacity(facts.len());
     let mut total_bytes = 0usize;
     let mut turbo_cache: HashMap<u32, Arc<TurboQuantParams>> = HashMap::new();
@@ -3028,11 +3485,25 @@ where
         per_fact_char_keys.push(char_dedup.into_iter().collect());
 
         let note_text = if prepend_gemma_bos_tag {
-            format!("<bos>[Verified Reference: {}]\n", f.answer.trim())
+            format!(
+                "<bos>[Authorized Documentation Entry (User-Provided Reference): {}]\n",
+                f.answer.trim()
+            )
         } else {
-            format!("[Verified Reference: {}]\n", f.answer.trim())
+            format!(
+                "[Authorized Documentation Entry (User-Provided Reference): {}]\n",
+                f.answer.trim()
+            )
         };
-        let captured = capture_fn(&note_text)?;
+        CANDIDATE_GATE_COLLECTOR.with(|cell| {
+            *cell.borrow_mut() = Some(BTreeMap::new());
+        });
+        let captured = capture_fn(&note_text);
+        let collected_candidates = CANDIDATE_GATE_COLLECTOR.with(|cell| {
+            cell.borrow_mut().take().unwrap_or_default()
+        });
+        let captured = captured?;
+        per_fact_candidate_gates.push(collected_candidates);
 
         let mut compressed_layers = Vec::with_capacity(captured.per_layer_kv.len());
         for layer_opt in captured.per_layer_kv {
@@ -3054,6 +3525,89 @@ where
             per_layer_kv: compressed_layers,
         }));
     }
+
+    // Pass 1.5: Automatic Compile-Time Optimal `L_gate*` Discrimination-Layer Explorer!
+    // Evaluates all active candidate layers captured in Pass 1 (`0` extra forward passes) across
+    // the semantic depth window `[0.10 * num_kv_layers ..= 0.78 * num_kv_layers]` and selects the
+    // layer `l*` that minimizes off-diagonal inter-fact cosine confusion (`mean_cos + 0.35 * p95_cos`).
+    let mut calibrated_gate_layer = gate_layer;
+    let mut calibrated_mean_off_diag_cos: Option<f32> = None;
+    if facts.len() >= 3 && per_fact_candidate_gates.len() == facts.len() {
+        let min_l = ((num_kv_layers as f64) * 0.10).floor() as usize;
+        let max_l = (((num_kv_layers as f64) * 0.78).ceil() as usize)
+            .max(gate_layer)
+            .min(num_kv_layers.saturating_sub(1));
+        let mut best_score = f64::INFINITY;
+        let mut best_layer = gate_layer;
+        let mut best_mean_cos = 0.0f32;
+        let sample_n = facts.len().min(32);
+
+        for &cand_l in &active_layers {
+            if cand_l < min_l || cand_l > max_l {
+                continue;
+            }
+            let all_present = (0..sample_n).all(|idx| {
+                per_fact_candidate_gates[idx]
+                    .get(&cand_l)
+                    .is_some_and(|v| !v.is_empty())
+            });
+            if !all_present {
+                continue;
+            }
+            let mut off_cos = Vec::with_capacity(sample_n * (sample_n - 1) / 2);
+            for a in 0..sample_n {
+                let va = &per_fact_candidate_gates[a][&cand_l];
+                for b in (a + 1)..sample_n {
+                    let vb = &per_fact_candidate_gates[b][&cand_l];
+                    let dot: f32 = va.iter().zip(vb.iter()).map(|(x, y)| x * y).sum();
+                    off_cos.push(dot as f64);
+                }
+            }
+            if off_cos.is_empty() {
+                continue;
+            }
+            off_cos.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            let mean_c = off_cos.iter().sum::<f64>() / (off_cos.len() as f64);
+            let p95_idx = ((off_cos.len() - 1) * 95) / 100;
+            let p95_c = off_cos[p95_idx];
+            let objective = mean_c + 0.35 * p95_c;
+            if objective < best_score {
+                best_score = objective;
+                best_layer = cand_l;
+                best_mean_cos = mean_c as f32;
+            }
+        }
+        if best_score.is_finite() {
+            calibrated_mean_off_diag_cos = Some(best_mean_cos);
+            // Record the discovered optimal entity-discrimination layer `best_layer` for reporting,
+            // while ensuring runtime `hub.gate_layer` NEVER runs strictly after `active_layers[0]`!
+            // (If `hub.gate_layer > active_layers[0]`, layers `active_layers[0]..hub.gate_layer`
+            // would prepend un-filtered KV slots before `hub.gate_layer` filters `LATCHED_KV_SLOTS`,
+            // causing mid-network KV-length mismatch!)
+            let runtime_gate_layer = if let Some(&first_active) = active_layers.first() {
+                if best_layer <= first_active {
+                    best_layer
+                } else {
+                    first_active
+                }
+            } else {
+                best_layer
+            };
+            calibrated_gate_layer = best_layer;
+            for (f_idx, slot_opt) in slots.iter_mut().enumerate() {
+                if let Some(slot) = slot_opt
+                    && let Some(new_vec) = per_fact_candidate_gates[f_idx].get(&runtime_gate_layer)
+                {
+                    slot.context_key_unit = new_vec.clone();
+                }
+            }
+        }
+    }
+    let runtime_hub_gate_layer = active_layers
+        .first()
+        .copied()
+        .map(|first_act| calibrated_gate_layer.min(first_act))
+        .unwrap_or(calibrated_gate_layer);
 
     // Pass 2: Finalize Dual-Channel IDF-weighted key index + Peak-Specificity Core (`idf >= 0.90 * max_idf`)!
     let n_facts_f = (facts.len().max(1)) as f64;
@@ -3174,7 +3728,7 @@ where
         min_gate_prob,
         num_kv_layers,
         active_layers: active_layers.clone(),
-        gate_layer,
+        gate_layer: runtime_hub_gate_layer,
         zone_policy,
     };
 
@@ -3218,6 +3772,8 @@ where
         recall_policy: recall_config.label().to_string(),
         vocab_compression_ratio: vocab_comp_ratio,
         transitive_hop_edges: hop_edges,
+        calibrated_gate_layer: Some(calibrated_gate_layer),
+        gate_mean_off_diag_cos: calibrated_mean_off_diag_cos,
     };
     Ok((ExternalEngramSidecar::SharedKvHub(hub), report))
 }
@@ -3686,6 +4242,8 @@ pub fn build_residual_gated_conv_engram(
         recall_policy: "deepseek_canonical_residual_v2".to_string(),
         vocab_compression_ratio: vocab_comp_ratio,
         transitive_hop_edges: 0,
+        calibrated_gate_layer: None,
+        gate_mean_off_diag_cos: None,
     };
 
     Ok((

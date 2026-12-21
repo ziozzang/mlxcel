@@ -120,7 +120,24 @@ fn loop_passes_override() -> Result<Option<usize>, String> {
     }
 }
 
+thread_local! {
+    static RUNTIME_INTER_PASS_SHARPEN: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Dynamically configure (or clear with `None`) Inkling 2's inter-pass message bank
+/// RMS-preserving signed power sharpening `(eps, gain)` on the current thread.
+pub fn set_runtime_inter_pass_sharpen(cfg: Option<(f32, f32)>) {
+    RUNTIME_INTER_PASS_SHARPEN.with(|c| c.set(cfg));
+}
+
+pub fn runtime_inter_pass_sharpen() -> Option<(f32, f32)> {
+    RUNTIME_INTER_PASS_SHARPEN.with(|c| c.get())
+}
+
 fn inter_pass_sharpen_override() -> Option<(f32, f32)> {
+    if let Some(rt) = runtime_inter_pass_sharpen() {
+        return Some(rt);
+    }
     let eps = std::env::var(INTER_PASS_SHARPEN_EPS_ENV)
         .ok()
         .and_then(|s| s.trim().parse::<f32>().ok())
@@ -374,6 +391,11 @@ impl Inkling2Model {
         let mut prelude: Option<(UniquePtr<MlxArray>, Vec<UniquePtr<MlxArray>>)> = None;
         let mut bank: Option<UniquePtr<MlxArray>> = None;
         let hidden = self.config.text_config.hidden_size as i32;
+        let total_visits = self.layer_indices.len();
+        let mut visit_mhc = crate::special::active_layer_schedule(total_visits)
+            .filter(|s| s.len() == total_visits && s.iter().enumerate().all(|(i, &p)| i == p))
+            .and_then(|_| crate::special::pseudo_mhc::PseudoMhcState::from_active(total_visits));
+        let eff_inter_pass_sharpen = runtime_inter_pass_sharpen().or(self.inter_pass_sharpen);
         for (visit, &index) in self.layer_indices.iter().enumerate() {
             if let Some(lc) = self.loop_config
                 && index == lc.core_start
@@ -391,7 +413,7 @@ impl Inkling2Model {
                         states.push(mlxcel_core::astype(&x, dtype::FLOAT32));
                         let stacked = mlxcel_core::stack_owned(&states, -2);
                         let mut normed_bank = mlxcel_core::fast_rms_norm_no_weight(&stacked, 1e-6);
-                        if let Some((eps, gain)) = self.inter_pass_sharpen {
+                        if let Some((eps, gain)) = eff_inter_pass_sharpen {
                             normed_bank = crate::special::pseudo_mhc::sharpen_and_scale_delta(
                                 &normed_bank,
                                 eps,
@@ -426,6 +448,9 @@ impl Inkling2Model {
             let mut visit_rows: Vec<&mut InklingLayerCache> =
                 rows.iter_mut().map(|caches| &mut caches[visit]).collect();
             x = self.layers[index].forward(&x, &mut blocks, &mut visit_rows, messages.as_deref());
+            if let Some(ref mut mhc) = visit_mhc {
+                x = mhc.after_visit(visit, x);
+            }
             if crate::special::layer_embed::after_layer_visit(visit, &x) {
                 break;
             }
@@ -510,8 +535,85 @@ impl Inkling2Model {
         caches: &mut [InklingLayerCache],
         last_pos: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        if crate::special::external_engram::is_external_engram_active() {
+            crate::special::external_engram::observe_gemma4_forward_tokens(input);
+        }
         let embeddings = self.normalized_input_embeddings(input);
         self.logits(&embeddings, caches, last_pos)
+    }
+
+    /// Virtual visit indices (`0..visit_count`) that run global (non-sliding) NoPE attention.
+    /// For `Inkling-2-Mini` (`24` physical layers, `48` loop visits), these are
+    /// `[5, 11, 17, 23, 29, 35, 41, 47]` across Prelude, Pass 1, Pass 2, Pass 3, and Coda.
+    pub fn global_visit_indices(&self) -> Vec<usize> {
+        self.layer_indices
+            .iter()
+            .enumerate()
+            .filter_map(|(visit, &phys)| {
+                (!self.config.text_config.layer_is_sliding(phys)).then_some(visit)
+            })
+            .collect()
+    }
+
+    /// 1-pass forward capture (`0` backprop) of selected NoPE global visits `(K_raw, K_raw, V_raw)`
+    /// across Inkling 2's looped execution schedule (`0..visit_count`).
+    pub fn capture_selected_kv_visits_unrotated(
+        &self,
+        input_ids: &MlxArray,
+        active_visits: &[usize],
+        gate_visit: usize,
+        drop_first_token: bool,
+    ) -> crate::special::external_engram::CapturedZoneKv {
+        let n_visits = self.layer_indices.len();
+        let embeddings = self.normalized_input_embeddings(input_ids);
+        let shape = mlxcel_core::array_shape(&embeddings);
+        let total_len = shape[1];
+        let start_tok = if drop_first_token && total_len > 1 { 1 } else { 0 };
+        let m_len = (total_len - start_tok).max(1);
+        let mut caches = self.make_internal_caches();
+        let gate_map = crate::special::external_engram::with_inkling_visit_gate_capture(
+            start_tok,
+            || {
+                let _ = self.hidden(&embeddings, &mut caches);
+            },
+        );
+        let mut per_layer_kv: Vec<
+            Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        > = (0..n_visits).map(|_| None).collect();
+        for &v in active_visits {
+            if v < n_visits
+                && let Some((k_alloc, v_alloc, valid_len)) = caches[v].kv.raw_kv_allocations()
+                && valid_len >= total_len
+            {
+                let ks = mlxcel_core::array_shape(k_alloc);
+                let ku = mlxcel_core::slice(
+                    k_alloc,
+                    &[0, 0, start_tok, 0],
+                    &[ks[0], ks[1], total_len, ks[3]],
+                );
+                let kp = mlxcel_core::copy(&ku);
+                let vu = mlxcel_core::slice(
+                    v_alloc,
+                    &[0, 0, start_tok, 0],
+                    &[ks[0], ks[1], total_len, ks[3]],
+                );
+                mlxcel_core::eval(&ku);
+                mlxcel_core::eval(&kp);
+                mlxcel_core::eval(&vu);
+                per_layer_kv[v] = Some((ku, kp, vu));
+            }
+        }
+        for (&v, vec) in &gate_map {
+            if active_visits.contains(&v) || v == gate_visit {
+                crate::special::external_engram::record_candidate_gate_key(v, vec.clone());
+            }
+        }
+        let ctx_unit = gate_map.get(&gate_visit).cloned().unwrap_or_default();
+        crate::special::external_engram::CapturedZoneKv {
+            mem_tokens: m_len,
+            context_key_unit: ctx_unit,
+            per_layer_kv,
+        }
     }
 
     /// Logits for already-normalized (and image-merged) embeddings.

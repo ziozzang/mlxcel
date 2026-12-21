@@ -182,10 +182,13 @@ impl MuseGlimmerTextModel {
     }
 
     pub fn make_muse_caches(&self) -> Vec<MuseCache> {
-        self.layers
-            .iter()
-            .enumerate()
-            .map(|(idx, layer)| {
+        let n_layers = self.layers.len();
+        let visits = crate::special::active_layer_schedule(n_layers)
+            .unwrap_or_else(|| (0..n_layers).collect());
+        visits
+            .into_iter()
+            .map(|idx| {
+                let layer = &self.layers[idx];
                 if layer.use_sliding {
                     MuseCache::Rotating(RotatingKVCache::new(self.sliding_cache_window))
                 } else {
@@ -232,7 +235,18 @@ impl MuseGlimmerTextModel {
         let start_tok = if drop_first_token && total_len > 1 { 1 } else { 0 };
         let m_len = (total_len - start_tok).max(1);
         let h_dim = shape[2];
-        let mut caches = self.make_muse_caches();
+        let mut caches: Vec<MuseCache> = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(idx, layer)| {
+                if layer.use_sliding {
+                    MuseCache::Rotating(RotatingKVCache::new(self.sliding_cache_window))
+                } else {
+                    MuseCache::Standard(KVCache::new_with_mode(self.layer_kv_mode(idx)))
+                }
+            })
+            .collect();
         let mut per_layer_kv: Vec<
             Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
         > = (0..n_layers).map(|_| None).collect();
@@ -244,22 +258,11 @@ impl MuseGlimmerTextModel {
             let want_gate = i == gate_layer;
             if want_kv || want_gate {
                 let h_norm = layer.input_layernorm.forward(&h);
+                let v = crate::special::external_engram::extract_unit_gate_vector(
+                    &h_norm, start_tok, total_len, h_dim,
+                );
+                crate::special::external_engram::record_candidate_gate_key(i, v.clone());
                 if want_gate {
-                    let span =
-                        mlxcel_core::slice(&h_norm, &[0, start_tok, 0], &[1, total_len, h_dim]);
-                    let hf = mlxcel_core::astype(&span, mlxcel_core::dtype::FLOAT32);
-                    let hm = mlxcel_core::mean_axis(&hf, 1, false);
-                    mlxcel_core::eval(&hm);
-                    let mut v = mlxcel_core::utils::array_to_vec_f32(&hm);
-                    let norm = v
-                        .iter()
-                        .map(|&x| (x as f64) * (x as f64))
-                        .sum::<f64>()
-                        .sqrt()
-                        .max(1e-12);
-                    for x in &mut v {
-                        *x = ((*x as f64) / norm) as f32;
-                    }
                     ctx_unit = v;
                 }
                 if want_kv {
@@ -469,10 +472,13 @@ impl MuseGlimmerTextWrapper {
     }
 
     fn build_layer_state(model: &MuseGlimmerTextModel) -> Vec<LayerState> {
-        Self::layer_kinds_for(model)
+        let kinds = Self::layer_kinds_for(model);
+        let n_layers = kinds.len();
+        let visits = crate::special::active_layer_schedule(n_layers)
+            .unwrap_or_else(|| (0..n_layers).collect());
+        visits
             .into_iter()
-            .enumerate()
-            .map(|(idx, kind)| LayerState::new(&kind, model.layer_kv_mode(idx)))
+            .map(|idx| LayerState::new(&kinds[idx], model.layer_kv_mode(idx)))
             .collect()
     }
 
@@ -508,7 +514,13 @@ impl MuseGlimmerTextWrapper {
         mask: Option<&MlxArray>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        let n_layers = self.model.num_layers();
+        let expected = crate::special::active_layer_schedule(n_layers)
+            .map_or(n_layers, |s| s.len());
         let mut state = self.fallback.borrow_mut();
+        if state.len() != expected {
+            *state = Self::build_layer_state(&self.model);
+        }
         self.model
             .forward_rows_with_caches(input_ids, input_embeddings, &mut state, mask, row)
     }

@@ -40,6 +40,22 @@ pub enum MhcMode {
     Anchor,
 }
 
+#[inline]
+fn cast_from_f32_clamped(x_f32: &MlxArray, target_dtype: i32) -> UniquePtr<MlxArray> {
+    if target_dtype == dtype::FLOAT32 {
+        mlxcel_core::copy(x_f32)
+    } else if target_dtype == dtype::FLOAT16 {
+        // Guard against FP16 overflow (`±65504 -> ±Inf -> NaN`) on high-norm backbones
+        // such as Gemma-4-26B-A4B / 27B where late-layer residual coordinates approach 6e4.
+        let lo = mlxcel_core::full_f32(&[1], -65500.0, dtype::FLOAT32);
+        let hi = mlxcel_core::full_f32(&[1], 65500.0, dtype::FLOAT32);
+        let clamped = mlxcel_core::clip(x_f32, &lo, &hi);
+        mlxcel_core::astype(&clamped, target_dtype)
+    } else {
+        mlxcel_core::astype(x_f32, target_dtype)
+    }
+}
+
 /// Apply RMS-preserving signed power sharpening (`eps`) and directional gain (`gain`) along
 /// the last hidden axis (`axis = -1`) in `FLOAT32`, casting back to `delta`'s native dtype.
 pub fn sharpen_and_scale_delta(delta: &MlxArray, eps: f32, gain: f32) -> UniquePtr<MlxArray> {
@@ -72,11 +88,7 @@ pub fn sharpen_and_scale_delta(delta: &MlxArray, eps: f32, gain: f32) -> UniqueP
         let scale = mlxcel_core::multiply_scalar(&mlxcel_core::divide(&rms_orig, &rms_u), gain);
         mlxcel_core::multiply(&u, &scale)
     };
-    if act_dtype == dtype::FLOAT32 {
-        out32
-    } else {
-        mlxcel_core::astype(&out32, act_dtype)
-    }
+    cast_from_f32_clamped(&out32, act_dtype)
 }
 
 struct BlockMhcPlan {
@@ -249,10 +261,28 @@ impl PseudoMhcState {
                 } => {
                     let plan = &mut self.blocks[block_idx];
                     if let Some((eps, gain)) = plan.sharpen {
-                        if let Some(entry) = plan.entry.take() {
-                            let delta = mlxcel_core::subtract(&h, &entry);
-                            let sharp_delta = sharpen_and_scale_delta(&delta, eps, gain);
-                            h = mlxcel_core::add(&entry, &sharp_delta);
+                        let act_dtype = mlxcel_core::array_dtype(&h);
+                        if let Some(raw_entry) = plan.entry.take() {
+                            let hs = mlxcel_core::array_shape(&h);
+                            let es = mlxcel_core::array_shape(&raw_entry);
+                            // Align sequence axis if a KV-sharing backbone (e.g. Gemma 4 `#2410`)
+                            // trimmed `h` to its last sampled row `[B, 1, D]` inside `[start, end)`.
+                            let entry_aligned =
+                                if hs.len() == 3 && es.len() == 3 && hs[1] == 1 && es[1] > 1 {
+                                    mlxcel_core::slice(
+                                        &raw_entry,
+                                        &[0, es[1] - 1, 0],
+                                        &[es[0], es[1], es[2]],
+                                    )
+                                } else {
+                                    raw_entry
+                                };
+                            let h_f32 = mlxcel_core::astype(&h, dtype::FLOAT32);
+                            let e_f32 = mlxcel_core::astype(&entry_aligned, dtype::FLOAT32);
+                            let delta_f32 = mlxcel_core::subtract(&h_f32, &e_f32);
+                            let sharp_delta_f32 = sharpen_and_scale_delta(&delta_f32, eps, gain);
+                            let sum_f32 = mlxcel_core::add(&e_f32, &sharp_delta_f32);
+                            h = cast_from_f32_clamped(&sum_f32, act_dtype);
                         } else {
                             h = sharpen_and_scale_delta(&h, eps, gain);
                         }
@@ -266,27 +296,41 @@ impl PseudoMhcState {
                     is_last_pass,
                 } => {
                     let plan = &mut self.blocks[block_idx];
-                    let (Some(beta), Some(anchor)) = (plan.beta, plan.anchor.as_ref()) else {
+                    let (Some(beta), Some(raw_anchor)) = (plan.beta, plan.anchor.as_ref()) else {
                         continue;
                     };
                     let act_dtype = mlxcel_core::array_dtype(&h);
+                    let hs = mlxcel_core::array_shape(&h);
+                    let as_ = mlxcel_core::array_shape(raw_anchor);
+                    let anchor_aligned =
+                        if hs.len() == 3 && as_.len() == 3 && hs[1] == 1 && as_[1] > 1 {
+                            Some(mlxcel_core::slice(
+                                raw_anchor,
+                                &[0, as_[1] - 1, 0],
+                                &[as_[0], as_[1], as_[2]],
+                            ))
+                        } else {
+                            None
+                        };
+                    let anchor_ref = anchor_aligned.as_deref().unwrap_or(raw_anchor);
                     let one_minus_beta = 1.0 - beta;
 
-                    let w_anchor = mlxcel_core::full_f32(&[1], one_minus_beta, act_dtype);
-                    let w_refine = mlxcel_core::full_f32(&[1], beta, act_dtype);
-                    let h_out = mlxcel_core::add(
-                        &mlxcel_core::multiply(anchor, &w_anchor),
-                        &mlxcel_core::multiply(&h, &w_refine),
+                    let a_f32 = mlxcel_core::astype(anchor_ref, dtype::FLOAT32);
+                    let h_f32 = mlxcel_core::astype(&h, dtype::FLOAT32);
+                    let h_out_f32 = mlxcel_core::add(
+                        &mlxcel_core::multiply_scalar(&a_f32, one_minus_beta),
+                        &mlxcel_core::multiply_scalar(&h_f32, beta),
                     );
+                    let h_out = cast_from_f32_clamped(&h_out_f32, act_dtype);
 
                     if is_last_pass {
                         plan.anchor = None;
                     } else if plan.mode == MhcMode::Birkhoff {
-                        let new_anchor = mlxcel_core::add(
-                            &mlxcel_core::multiply(anchor, &w_refine),
-                            &mlxcel_core::multiply(&h, &w_anchor),
+                        let new_anchor_f32 = mlxcel_core::add(
+                            &mlxcel_core::multiply_scalar(&a_f32, beta),
+                            &mlxcel_core::multiply_scalar(&h_f32, one_minus_beta),
                         );
-                        plan.anchor = Some(new_anchor);
+                        plan.anchor = Some(cast_from_f32_clamped(&new_anchor_f32, act_dtype));
                     }
                     h = h_out;
                 }

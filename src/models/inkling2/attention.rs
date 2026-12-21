@@ -330,7 +330,7 @@ impl Inkling2Attention {
         let out = match rows {
             [cache] => {
                 let [q, k, v, r] = heads;
-                self.attend(q, k, v, r, &sinks, cache, x_dtype)
+                self.attend(x, q, k, v, r, &sinks, cache, x_dtype)
             }
             rows => {
                 // Offsets, sliding windows and relative masks are per row.
@@ -342,7 +342,7 @@ impl Inkling2Attention {
                         let row =
                             |value: &MlxArray| mlxcel_core::utils::slice_axis(value, 0, i, i + 1);
                         let [q, k, v, r] = std::array::from_fn(|part| row(&heads[part]));
-                        self.attend(q, k, v, r, &row(&sinks), cache, x_dtype)
+                        self.attend(&row(x), q, k, v, r, &row(&sinks), cache, x_dtype)
                     })
                     .collect();
                 let refs: Vec<&MlxArray> = outputs.iter().map(|output| &**output).collect();
@@ -364,6 +364,7 @@ impl Inkling2Attention {
     #[allow(clippy::too_many_arguments)]
     fn attend(
         &self,
+        x_q: &MlxArray,
         mut q: UniquePtr<MlxArray>,
         k: UniquePtr<MlxArray>,
         v: UniquePtr<MlxArray>,
@@ -383,16 +384,52 @@ impl Inkling2Attention {
         let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
         let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
         let (mut keys, mut values) = cache.kv.update_and_fetch(k, v);
-        let held = mlxcel_core::array_shape(&keys)[2];
+        let cache_held = mlxcel_core::array_shape(&keys)[2];
         if self.is_sliding {
             let keep = length + self.window - 1 + SLIDING_KV_MARGIN;
-            if held > keep {
-                cache.kv.trim_front(held - keep);
+            if cache_held > keep {
+                cache.kv.trim_front(cache_held - keep);
             }
             let visible = length + self.window - 1;
-            if held > visible {
-                keys = mlxcel_core::utils::slice_axis(&keys, 2, held - visible, held);
-                values = mlxcel_core::utils::slice_axis(&values, 2, held - visible, held);
+            if cache_held > visible {
+                keys = mlxcel_core::utils::slice_axis(&keys, 2, cache_held - visible, cache_held);
+                values =
+                    mlxcel_core::utils::slice_axis(&values, 2, cache_held - visible, cache_held);
+            }
+        }
+        if let Some((visit_idx, _, _, _)) =
+            crate::special::rank2_adapter::current_layer_visit_info()
+        {
+            crate::special::external_engram::maybe_capture_inkling_visit_gate(visit_idx, x_q);
+            if crate::special::external_engram::is_external_engram_active() {
+                let nope_fn = |ku: &MlxArray, _neg_off: i32| mlxcel_core::copy(ku);
+                (keys, values) =
+                    crate::special::external_engram::maybe_prepend_layer_kv_at_layer(
+                        visit_idx,
+                        x_q,
+                        keys,
+                        values,
+                        false,
+                        &nope_fn,
+                    );
+                if self.is_sliding {
+                    let total_held = mlxcel_core::array_shape(&keys)[2];
+                    let visible = length + self.window - 1;
+                    if total_held > visible {
+                        keys = mlxcel_core::utils::slice_axis(
+                            &keys,
+                            2,
+                            total_held - visible,
+                            total_held,
+                        );
+                        values = mlxcel_core::utils::slice_axis(
+                            &values,
+                            2,
+                            total_held - visible,
+                            total_held,
+                        );
+                    }
+                }
             }
         }
         let source = mlxcel_core::array_shape(&keys)[2];

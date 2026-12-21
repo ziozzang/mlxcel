@@ -865,6 +865,7 @@ impl Qwen3Model {
         } else {
             self.embed_tokens.forward(input_ids)
         };
+        crate::special::layer_embed::record_embed_input(&h);
 
         // Pass through transformer layers (supports dynamic per-profile `layer_loops`)
         let n = self.layers.len();
@@ -883,6 +884,9 @@ impl Qwen3Model {
                 if let Some(ref mut mhc) = mhc_state {
                     h = mhc.after_visit(visit_idx, h);
                 }
+                if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                    break;
+                }
                 pipeline_hint(&h, visit_idx, total);
             }
         } else {
@@ -893,12 +897,17 @@ impl Qwen3Model {
                 }
                 h = layer.forward_traced(i, &h, &mut caches[i], mask);
                 crate::models::dense_speculative::capture_layer(i, &h, capture_layer_ids, captured);
+                if crate::special::layer_embed::after_layer_visit(i, &h) {
+                    break;
+                }
                 pipeline_hint(&h, i, n);
             }
         }
 
         // Final norm
-        self.norm.forward(&h)
+        let out = self.norm.forward(&h);
+        crate::special::layer_embed::record_final_norm(&out);
+        out
     }
 
     /// Token embeddings followed by the output of every decoder layer, before
@@ -940,6 +949,9 @@ impl Qwen3Model {
 
     /// LM head (or the tied embedding) over normalized hidden states.
     pub(crate) fn logits_from_hidden(&self, h: &MlxArray) -> UniquePtr<MlxArray> {
+        if crate::special::layer_embed::should_skip_lm_head() {
+            return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
         if let Some(ref lm_head) = self.lm_head {
             lm_head.forward(h)
         } else {
@@ -1035,7 +1047,10 @@ impl Qwen3Model {
     }
 
     pub fn make_caches(&self) -> Vec<KVCache> {
-        (0..self.layers.len()).map(|_| KVCache::new()).collect()
+        let n_layers = self.layers.len();
+        let visit_len = crate::special::active_layer_schedule(n_layers)
+            .map_or(n_layers, |s| s.len());
+        (0..visit_len).map(|_| KVCache::new()).collect()
     }
 
     /// 1-pass forward capture (`0` backprop) of selected active zone layers `(K_raw, R(-M) K, V_raw)`
@@ -1061,7 +1076,7 @@ impl Qwen3Model {
         let start_tok = if drop_first_token && total_len > 1 { 1 } else { 0 };
         let m_len = (total_len - start_tok).max(1);
         let h_dim = shape[2];
-        let mut caches = self.make_caches();
+        let mut caches: Vec<KVCache> = (0..n_layers).map(|_| KVCache::new()).collect();
         let mut per_layer_kv: Vec<
             Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
         > = (0..n_layers).map(|_| None).collect();
@@ -1073,21 +1088,11 @@ impl Qwen3Model {
             let want_gate = i == gate_layer;
             if want_kv || want_gate {
                 let h_norm = layer.input_layernorm.forward(&h);
+                let v = crate::special::external_engram::extract_unit_gate_vector(
+                    &h_norm, start_tok, total_len, h_dim,
+                );
+                crate::special::external_engram::record_candidate_gate_key(i, v.clone());
                 if want_gate {
-                    let span = mlxcel_core::slice(&h_norm, &[0, start_tok, 0], &[1, total_len, h_dim]);
-                    let hf = mlxcel_core::astype(&span, mlxcel_core::dtype::FLOAT32);
-                    let hm = mlxcel_core::mean_axis(&hf, 1, false);
-                    mlxcel_core::eval(&hm);
-                    let mut v = mlxcel_core::utils::array_to_vec_f32(&hm);
-                    let norm = v
-                        .iter()
-                        .map(|&x| (x as f64) * (x as f64))
-                        .sum::<f64>()
-                        .sqrt()
-                        .max(1e-12);
-                    for x in &mut v {
-                        *x = ((*x as f64) / norm) as f32;
-                    }
                     ctx_unit = v;
                 }
                 if want_kv {

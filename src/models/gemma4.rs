@@ -5834,25 +5834,15 @@ impl Gemma4TextModel {
 
             if want_kv || want_gate {
                 let h_norm = layer.input_layernorm.forward(&h);
-                if want_gate {
-                    // Capture semantic non-`<bos>` context key right at `gate_layer` (`L_embed`)!
+                if want_kv || want_gate {
                     let h_dim = self.config.hidden_size as i32;
-                    let non_bos =
-                        mlxcel_core::slice(&h_norm, &[0, 1, 0], &[1, total_len, h_dim]);
-                    let hf = mlxcel_core::astype(&non_bos, mlxcel_core::dtype::FLOAT32);
-                    let hm = mlxcel_core::mean_axis(&hf, 1, false);
-                    mlxcel_core::eval(&hm);
-                    let mut v = mlxcel_core::utils::array_to_vec_f32(&hm);
-                    let n = v
-                        .iter()
-                        .map(|&x| (x as f64) * (x as f64))
-                        .sum::<f64>()
-                        .sqrt()
-                        .max(1e-12);
-                    for x in &mut v {
-                        *x = ((*x as f64) / n) as f32;
+                    let v = crate::special::external_engram::extract_unit_gate_vector(
+                        &h_norm, 1, total_len, h_dim,
+                    );
+                    crate::special::external_engram::record_candidate_gate_key(i, v.clone());
+                    if want_gate {
+                        ctx_unit = v;
                     }
-                    ctx_unit = v;
                 }
                 if want_kv {
                     let (ku_full, vu_full) = layer.self_attn.project_unrotated_kv(&h_norm);
@@ -5964,11 +5954,13 @@ impl Gemma4TextModel {
     }
 
     pub(crate) fn make_caches_with_modes(&self, modes: Option<&KvCacheLayerModes>) -> Vec<Cache> {
-        self.config
-            .layer_types
-            .iter()
-            .enumerate()
-            .map(|(idx, layer_type)| {
+        let n_layers = self.config.layer_types.len();
+        let visits = crate::special::active_layer_schedule(n_layers)
+            .unwrap_or_else(|| (0..n_layers).collect());
+        visits
+            .into_iter()
+            .map(|idx| {
+                let layer_type = &self.config.layer_types[idx];
                 if layer_type == "full_attention" {
                     let mode = modes
                         .map(|modes| modes.mode_for_layer(idx))
@@ -7473,10 +7465,14 @@ impl Gemma4Wrapper {
             .collect()
     }
 
-    /// Fresh scheduler-owned state for every layer under `modes`.
+    /// Fresh scheduler-owned state for every layer (or active loop visit) under `modes`.
     fn build_layer_state(model: &Gemma4Model, modes: &KvCacheLayerModes) -> Vec<LayerState> {
         let config = &model.text_model.config;
-        (0..model.text_model.layers.len())
+        let n_layers = model.text_model.layers.len();
+        let visits = crate::special::active_layer_schedule(n_layers)
+            .unwrap_or_else(|| (0..n_layers).collect());
+        visits
+            .into_iter()
             .map(|layer_idx| {
                 let kind = Self::layer_kind(config, layer_idx);
                 let mode = match &kind {
@@ -7504,7 +7500,16 @@ impl Gemma4Wrapper {
     ) -> R {
         match state {
             Some(state) => f(state),
-            None => f(&mut self.fallback.borrow_mut()),
+            None => {
+                let n_layers = self.model.text_model.layers.len();
+                let expected = crate::special::active_layer_schedule(n_layers)
+                    .map_or(n_layers, |s| s.len());
+                let mut fb = self.fallback.borrow_mut();
+                if fb.len() != expected {
+                    *fb = Self::build_layer_state(&self.model, &self.kv_cache_layer_modes);
+                }
+                f(&mut fb)
+            }
         }
     }
 

@@ -924,6 +924,38 @@ impl Qwen3NextAttention {
         )
     }
 
+    /// Pure-MLX negative-offset-safe RoPE rotation for `ExternalEngramSidecar::SharedKvHub`.
+    pub(crate) fn rotate_keys_at_offset(&self, k_unrot: &MlxArray, offset: i32) -> UniquePtr<MlxArray> {
+        match &self.rope_freqs {
+            Some(freqs) => crate::special::external_engram::pure_rope_half_rotate_with_freqs(
+                &self.scale_rotary_lanes(k_unrot),
+                self.rope_dims,
+                1.0,
+                offset,
+                freqs,
+            ),
+            None => crate::special::external_engram::pure_rope_half_rotate(
+                k_unrot,
+                self.rope_dims,
+                self.rope_base,
+                1.0,
+                false,
+                offset,
+            ),
+        }
+    }
+
+    /// Project normalized `[B, L, D]` hidden states to unrotated `(K_normed, V)` in `[B, H_kv, L, D_h]`.
+    pub(crate) fn project_unrotated_kv(
+        &self,
+        x: &MlxArray,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let shape = mlxcel_core::array_shape(x);
+        let (b, l) = (shape[0], shape[1]);
+        let (_, keys, values, _) = self.project_heads(x, b, l);
+        (keys, values)
+    }
+
     /// Queries and keys (normalized, before RoPE) and values, each
     /// `[B, H, L, D]`, and the output gate `[B, L, H * D]` (before the
     /// sigmoid).
@@ -1054,7 +1086,45 @@ impl Qwen3NextAttention {
         }
 
         // Update KV cache
-        let (cache_k, cache_v) = cache.update_and_fetch(keys, values);
+        let (mut cache_k, mut cache_v) = cache.update_and_fetch(keys, values);
+        let base_kv_len = mlxcel_core::array_shape(&cache_k)[2];
+        if !target_verify
+            && b == 1
+            && crate::special::external_engram::is_external_engram_active()
+            && let Some((_, phys_idx, _, _)) =
+                crate::special::rank2_adapter::current_layer_visit_info()
+        {
+            let rot_fn = |ku: &MlxArray, neg_off: i32| self.rotate_keys_at_offset(ku, neg_off);
+            (cache_k, cache_v) = crate::special::external_engram::maybe_prepend_layer_kv_at_layer(
+                phys_idx,
+                x,
+                cache_k,
+                cache_v,
+                false,
+                &rot_fn,
+            );
+        }
+        let prepended = mlxcel_core::array_shape(&cache_k)[2] - base_kv_len;
+        let ext_mask = if prepended > 0 {
+            mask.map(|m| {
+                let m_shape = mlxcel_core::array_shape(m);
+                let m_dt = mlxcel_core::array_dtype(m);
+                let rank = m_shape.len();
+                let mut ext_shape = m_shape;
+                if let Some(last) = ext_shape.last_mut() {
+                    *last = prepended;
+                }
+                let pad = if m_dt == mlxcel_core::dtype::BOOL {
+                    mlxcel_core::ones(&ext_shape, m_dt)
+                } else {
+                    mlxcel_core::zeros(&ext_shape, m_dt)
+                };
+                mlxcel_core::concatenate(&pad, m, (rank as i32) - 1)
+            })
+        } else {
+            None
+        };
+        let eff_mask = ext_mask.as_deref().or(mask);
 
         // Scaled dot-product attention.
         //
@@ -1068,10 +1138,10 @@ impl Qwen3NextAttention {
             self.attend_per_position_rows(&queries, &cache_k, &cache_v, offset, ends)
         } else if target_verify && l > 1 {
             self.attend_per_position(&queries, &cache_k, &cache_v)
-        } else if l > 1 && mask.is_none() {
+        } else if l > 1 && eff_mask.is_none() {
             mlxcel_core::causal_attention(&queries, &cache_k, &cache_v, self.scale, 0.0, 0)
         } else {
-            let mask_ptr = mask.map(|m| m as *const _).unwrap_or(std::ptr::null());
+            let mask_ptr = eff_mask.map(|m| m as *const _).unwrap_or(std::ptr::null());
             unsafe {
                 mlxcel_core::layers::attention_from_ptr(
                     &queries, &cache_k, &cache_v, self.scale, mask_ptr, 0.0, 0,
