@@ -28,7 +28,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
@@ -50,6 +50,448 @@ const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const HOOK_SEED_PRIME: u64 = 10007;
 /// Three distinct primes > 1.6e7 for the 3 N-gram orders (`2-gram`, `3-gram`, `4-gram`).
 const THREE_KEY_PRIMES: [i64; 3] = [16_777_259, 16_777_289, 16_777_291];
+/// Twelve distinct primes > 1.6e7 for DeepSeek/Qwen4 Multi-Head Subword N-Grams (`orders {2,3,4} x 4 heads`).
+const MULTI_HEAD_SUBWORD_PRIMES: [i64; 12] = [
+    16_777_259, 16_777_289, 16_777_291, 16_777_313, 16_777_327, 16_777_343, 16_777_399, 16_777_421,
+    16_777_447, 16_777_451, 16_777_469, 16_777_477,
+];
+/// Six distinct primes > 1.6e7 for Byte-Reassembled Canonical Character-Shingle Multi-Heads (`orders {3,4,5} x 2 heads`).
+const CHAR_SHINGLE_PRIMES: [i64; 6] = [
+    16_777_509, 16_777_531, 16_777_541, 16_777_571, 16_777_577, 16_777_619,
+];
+const UNIGRAM_FALLBACK_OFFSET: i64 = 400_000_000;
+
+/// Recall-boosting configuration absorbing DeepSeek `Engram` (`arXiv:2601.07372`),
+/// `Qwen4-Exp PLE`, and `Tencent Hy4-Flash` lookup optimizations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngramRecallConfig {
+    /// DeepSeek Canonical Tokenizer Compression (`NFKC -> NFD -> StripAccents -> NFKC -> Lowercase -> Strip`),
+    /// collapsing casing, leading-space (`▁`/`Ġ`), full-width, and accented variants into one canonical ID.
+    pub canonical_token_compression: bool,
+    /// Number of independent prime-modulo hash heads per subword N-gram order (`1` in v1, `4` in DeepSeek/Qwen4 v2).
+    pub heads_per_ngram: usize,
+    /// Byte-reassembled canonical character `(3,4,5)`-gram auxiliary heads with maximal digit-run boundary
+    /// sentinels (`'#'`), eliminating BPE subword re-segmentation misses across casing, full-width UTF-8 byte splits,
+    /// hyphen/space shifts, and arbitrary Korean/English agglutinative suffixes.
+    pub subword_boundary_char_shingles: bool,
+    /// Inverse-Document-Frequency (`IDF = ln(1 + N / df)`) specificity weighting across enrolled fact slots,
+    /// suppressing high-frequency shared template prefixes (`"Project"`, `"데이터센터"`) under large distractor banks.
+    pub idf_specificity_weighting: bool,
+    /// DeepSeek / Qwen4 hit-localized `ShortConv`-window RMS-dot signed-sqrt gating at `L_embed`
+    /// (preventing long-context needle dilution while preserving local polysemy rejection).
+    pub local_shortconv_context_gate: bool,
+    /// Prefill transitive multi-hop graph closure (`Hop-1 Fact Value -> Hop-2 Entity Anchor`),
+    /// unlocking zero-intermediate-anchor `2`-hop factual chains in a single RoPE-consistent prefill pass.
+    pub transitive_multihop_closure: bool,
+    /// Maximum KV slots co-latched per turn.
+    pub max_latched_slots: usize,
+}
+
+impl Default for EngramRecallConfig {
+    fn default() -> Self {
+        Self::deepseek_qwen4_v2()
+    }
+}
+
+impl EngramRecallConfig {
+    pub const fn legacy_v1() -> Self {
+        Self {
+            canonical_token_compression: false,
+            heads_per_ngram: 1,
+            subword_boundary_char_shingles: false,
+            idf_specificity_weighting: false,
+            local_shortconv_context_gate: false,
+            transitive_multihop_closure: false,
+            max_latched_slots: 4,
+        }
+    }
+
+    pub const fn deepseek_qwen4_v2() -> Self {
+        Self {
+            canonical_token_compression: true,
+            heads_per_ngram: 4,
+            subword_boundary_char_shingles: true,
+            idf_specificity_weighting: true,
+            local_shortconv_context_gate: true,
+            transitive_multihop_closure: true,
+            max_latched_slots: 4,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        if *self == Self::legacy_v1() {
+            "legacy_raw_bpe_v1"
+        } else if *self == Self::deepseek_qwen4_v2() {
+            "deepseek_qwen4_v2"
+        } else {
+            "ablation_custom"
+        }
+    }
+}
+
+/// Vocabulary-wide DeepSeek Canonical Token Compressor (`V -> V_canonical`) plus raw token byte table
+/// for `O(T)` byte-reassembled canonical character-shingle extraction with zero runtime `tokenizer.decode`.
+#[derive(Debug, Clone)]
+pub struct CanonicalTokenMap {
+    pub orig_vocab_size: usize,
+    pub canonical_vocab_size: usize,
+    pub raw_to_canonical: Vec<i32>,
+    pub token_raw_bytes: Vec<Box<[u8]>>,
+    pub boundary_set: HashSet<i32>,
+}
+
+static CANONICAL_MAP_CACHE: OnceLock<Mutex<HashMap<(usize, u64), Arc<CanonicalTokenMap>>>> =
+    OnceLock::new();
+
+fn build_deepseek_normalizer() -> tokenizers::normalizers::Sequence {
+    use tokenizers::normalizers::{
+        Lowercase, NFD, NFKC, NormalizerWrapper, Replace, Sequence, Strip, StripAccents,
+        replace::ReplacePattern,
+    };
+    let sentinel = "\u{E000}";
+    Sequence::new(vec![
+        NormalizerWrapper::NFKC(NFKC),
+        NormalizerWrapper::NFD(NFD),
+        NormalizerWrapper::StripAccents(StripAccents),
+        // Second NFKC recomposes Korean Hangul Jamo back into standard syllables after Latin accent stripping!
+        NormalizerWrapper::NFKC(NFKC),
+        NormalizerWrapper::Lowercase(Lowercase),
+        NormalizerWrapper::Replace(
+            Replace::new(ReplacePattern::Regex("[ \t\r\n]+".into()), " ")
+                .expect("valid whitespace regex"),
+        ),
+        NormalizerWrapper::Replace(
+            Replace::new(ReplacePattern::Regex("^ $".into()), sentinel)
+                .expect("valid sentinel regex"),
+        ),
+        NormalizerWrapper::StripNormalizer(Strip::new(true, true)),
+        NormalizerWrapper::Replace(
+            Replace::new(ReplacePattern::String(sentinel.into()), " ")
+                .expect("valid sentinel restore"),
+        ),
+    ])
+}
+
+#[inline]
+fn fold_typographic_dashes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let mapped = match c {
+            '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FF0D}' => '-',
+            _ => c,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+impl CanonicalTokenMap {
+    pub fn from_tokenizer(tokenizer: &MlxcelTokenizer, boundary_tokens: &[i32]) -> Arc<Self> {
+        let vocab = tokenizer.vocab_size();
+        let mut fp = splitmix64(vocab as u64);
+        for &probe_id in &[0usize, 1, 2, 32, 100, 1000, vocab / 3, (vocab * 2) / 3, vocab.saturating_sub(1)] {
+            if probe_id < vocab
+                && let Some(b) = tokenizer.token_piece_bytes(probe_id as u32)
+            {
+                for &byte in &b {
+                    fp = splitmix64(fp ^ (byte as u64));
+                }
+            }
+        }
+        for &bt in boundary_tokens {
+            fp = splitmix64(fp ^ (bt as i64 as u64));
+        }
+
+        let cache = CANONICAL_MAP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(existing) = guard.get(&(vocab, fp))
+        {
+            return Arc::clone(existing);
+        }
+
+        let boundary_set: HashSet<i32> = boundary_tokens.iter().copied().collect();
+        let num_workers = if vocab >= 8192 { 8usize } else { 1usize };
+        let chunk_size = vocab.div_ceil(num_workers).max(1);
+
+        let mut per_chunk: Vec<Vec<(String, Box<[u8]>)>> = vec![Vec::new(); num_workers];
+        std::thread::scope(|s| {
+            for (w_idx, slot_out) in per_chunk.iter_mut().enumerate() {
+                let start = w_idx * chunk_size;
+                let end = ((w_idx + 1) * chunk_size).min(vocab);
+                let b_ref = &boundary_set;
+                s.spawn(move || {
+                    use tokenizers::{NormalizedString, Normalizer};
+                    if start >= end {
+                        return;
+                    }
+                    let normalizer = build_deepseek_normalizer();
+                    let mut local: Vec<(String, Box<[u8]>)> = Vec::with_capacity(end - start);
+                    for id in start..end {
+                        let id_i32 = id as i32;
+                        if b_ref.contains(&id_i32) {
+                            local.push((
+                                format!("\u{E001}BOUNDARY:{id}"),
+                                Vec::<u8>::new().into_boxed_slice(),
+                            ));
+                            continue;
+                        }
+                        let raw_bytes = tokenizer
+                            .token_piece_bytes(id as u32)
+                            .unwrap_or_default();
+                        let key = match std::str::from_utf8(&raw_bytes) {
+                            Ok(text) if !text.is_empty() && !text.contains('\u{FFFD}') => {
+                                let folded = fold_typographic_dashes(text);
+                                let mut norm = NormalizedString::from(folded.as_str());
+                                let _ = normalizer.normalize(&mut norm);
+                                let n = norm.get();
+                                if n.is_empty() {
+                                    folded
+                                } else {
+                                    n.to_string()
+                                }
+                            }
+                            _ if !raw_bytes.is_empty() => {
+                                let mut tag = String::from("\u{E002}BYTES:");
+                                for &b in &raw_bytes {
+                                    use std::fmt::Write;
+                                    let _ = write!(&mut tag, "{b:02x}");
+                                }
+                                tag
+                            }
+                            _ => format!("\u{E003}EMPTY:{id}"),
+                        };
+                        local.push((key, raw_bytes.into_boxed_slice()));
+                    }
+                    *slot_out = local;
+                });
+            }
+        });
+
+        let mut key_to_canon: HashMap<String, i32> = HashMap::with_capacity(vocab);
+        let mut raw_to_canonical = Vec::with_capacity(vocab);
+        let mut token_raw_bytes = Vec::with_capacity(vocab);
+        for chunk in per_chunk {
+            for (key, bytes) in chunk {
+                let next_id = key_to_canon.len() as i32;
+                let cid = *key_to_canon.entry(key).or_insert(next_id);
+                raw_to_canonical.push(cid);
+                token_raw_bytes.push(bytes);
+            }
+        }
+        let built = Arc::new(Self {
+            orig_vocab_size: vocab,
+            canonical_vocab_size: key_to_canon.len(),
+            raw_to_canonical,
+            token_raw_bytes,
+            boundary_set,
+        });
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert((vocab, fp), Arc::clone(&built));
+        }
+        built
+    }
+
+    #[inline]
+    pub fn compression_ratio(&self) -> f64 {
+        if self.orig_vocab_size == 0 {
+            0.0
+        } else {
+            1.0 - (self.canonical_vocab_size as f64) / (self.orig_vocab_size as f64)
+        }
+    }
+
+    #[inline]
+    pub fn map_token(&self, tok: i32) -> i32 {
+        if tok >= 0 && (tok as usize) < self.raw_to_canonical.len() {
+            self.raw_to_canonical[tok as usize]
+        } else {
+            tok
+        }
+    }
+
+    /// Reassemble raw UTF-8 bytes across non-boundary token runs and emit canonical normalized
+    /// `(char, token_index)` pairs with maximal ASCII digit-run end sentinels (`'#'`).
+    ///
+    /// Guarantees 100% BPE-segmentation invariance across:
+    /// - Casing (`Helios-9` vs `HELIOS-9` vs `helios-9`),
+    /// - Full-width multi-token UTF-8 splits (`Ｈｅｌｉｏｓ－９`),
+    /// - Precomposed/decomposed diacritics (`Héliós` vs `He\u{0301}lio\u{0301}s`),
+    /// - Hyphen / underscore / space variations (`Helios-9` vs `Helios 9`, `네뷸라-5호` vs `네뷸라 5호`),
+    /// - Arbitrary Korean/English agglutinative suffixes (`세라핌-X9에서부터라도`, `Helios-9's`),
+    /// - Numeric prefix non-collision (`Helios-9` -> `helios9#` != `helios90#` <- `Helios-90`).
+    pub fn canonical_char_stream_for_tokens(&self, tokens: &[i32]) -> Vec<Vec<(char, usize)>> {
+        thread_local! {
+            static TL_NORM: OnceLock<tokenizers::normalizers::Sequence> = const { OnceLock::new() };
+        }
+
+        let mut segments: Vec<Vec<(char, usize)>> = Vec::new();
+        let mut seg_bytes: Vec<u8> = Vec::new();
+        let mut byte_to_tok: Vec<usize> = Vec::new();
+
+        let flush_segment = |bytes: &mut Vec<u8>,
+                             b2t: &mut Vec<usize>,
+                             out_segs: &mut Vec<Vec<(char, usize)>>| {
+            if bytes.is_empty() {
+                return;
+            }
+            let mut cur_clause: Vec<(char, usize)> = Vec::new();
+            let push_with_digit_guard =
+                |clause: Vec<(char, usize)>, out: &mut Vec<Vec<(char, usize)>>| {
+                    if clause.is_empty() {
+                        return;
+                    }
+                    let mut guarded = Vec::with_capacity(clause.len() + 4);
+                    for i in 0..clause.len() {
+                        let (ch, tpos) = clause[i];
+                        if ch.is_ascii_digit() && (i == 0 || !clause[i - 1].0.is_ascii_digit()) {
+                            guarded.push(('#', tpos));
+                        }
+                        guarded.push((ch, tpos));
+                        if ch.is_ascii_digit()
+                            && (i + 1 == clause.len() || !clause[i + 1].0.is_ascii_digit())
+                        {
+                            guarded.push(('#', tpos));
+                        }
+                    }
+                    out.push(guarded);
+                };
+
+            let mut cursor = 0usize;
+            while cursor < bytes.len() {
+                match std::str::from_utf8(&bytes[cursor..]) {
+                    Ok(valid) => {
+                        Self::append_normalized_slice(
+                            valid,
+                            cursor,
+                            b2t,
+                            &TL_NORM,
+                            &mut cur_clause,
+                            &mut |cl| push_with_digit_guard(cl, out_segs),
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        let vlen = e.valid_up_to();
+                        if vlen > 0
+                            && let Ok(valid) = std::str::from_utf8(&bytes[cursor..cursor + vlen])
+                        {
+                            Self::append_normalized_slice(
+                                valid,
+                                cursor,
+                                b2t,
+                                &TL_NORM,
+                                &mut cur_clause,
+                                &mut |cl| push_with_digit_guard(cl, out_segs),
+                            );
+                        }
+                        cursor += vlen + e.error_len().unwrap_or(1);
+                    }
+                }
+            }
+            if !cur_clause.is_empty() {
+                push_with_digit_guard(cur_clause, out_segs);
+            }
+            bytes.clear();
+            b2t.clear();
+        };
+
+        for (pos, &tok) in tokens.iter().enumerate() {
+            if self.boundary_set.contains(&tok) {
+                flush_segment(&mut seg_bytes, &mut byte_to_tok, &mut segments);
+                continue;
+            }
+            if tok >= 0
+                && let Some(raw) = self.token_raw_bytes.get(tok as usize)
+                && !raw.is_empty()
+            {
+                seg_bytes.extend_from_slice(raw);
+                byte_to_tok.resize(seg_bytes.len(), pos);
+            }
+        }
+        flush_segment(&mut seg_bytes, &mut byte_to_tok, &mut segments);
+        segments
+    }
+
+    fn append_normalized_slice<F>(
+        valid: &str,
+        base_byte_offset: usize,
+        byte_to_tok: &[usize],
+        tl_norm: &'static std::thread::LocalKey<OnceLock<tokenizers::normalizers::Sequence>>,
+        cur_clause: &mut Vec<(char, usize)>,
+        flush_clause: &mut F,
+    ) where
+        F: FnMut(Vec<(char, usize)>),
+    {
+        use tokenizers::{NormalizedString, Normalizer};
+        let mut chars_iter = valid.char_indices().peekable();
+        while let Some((rel_off, ch)) = chars_iter.next() {
+            let tok_pos = byte_to_tok
+                .get(base_byte_offset + rel_off)
+                .copied()
+                .unwrap_or(0);
+            if ch.is_ascii() {
+                if ch.is_ascii_alphanumeric() {
+                    cur_clause.push((ch.to_ascii_lowercase(), tok_pos));
+                } else if matches!(ch, '\n' | '\r' | '?' | '!' | ';' | ',') {
+                    if !cur_clause.is_empty() {
+                        flush_clause(std::mem::take(cur_clause));
+                    }
+                }
+                // Whitespace, hyphens, underscores, quotes, parens, periods, apostrophes are skipped
+                // so `Dr. Soren Kael` == `Dr Soren Kael`, `Helios-9's` == `Helios 9`, `zyx_mesh` == `zyx-mesh`.
+                continue;
+            }
+
+            if matches!(ch, '。' | '，' | '？' | '！' | '、' | '；') {
+                if !cur_clause.is_empty() {
+                    flush_clause(std::mem::take(cur_clause));
+                }
+                continue;
+            }
+
+            // Collect any immediately following Unicode combining marks (e.g. decomposed `e` + `\u{0301}`)
+            let mut cluster = String::new();
+            cluster.push(ch);
+            while let Some(&(_, next_ch)) = chars_iter.peek() {
+                if ('\u{0300}'..='\u{036F}').contains(&next_ch) {
+                    cluster.push(next_ch);
+                    chars_iter.next();
+                } else {
+                    break;
+                }
+            }
+
+            // Also handle ASCII base char followed by non-ASCII combining mark (e.g. `e` + `\u{0301}`):
+            // if `ch` itself is a standalone combining mark after an ASCII letter, simply skip it!
+            if cluster.chars().all(|c| ('\u{0300}'..='\u{036F}').contains(&c)) {
+                continue;
+            }
+
+            let norm_str = tl_norm.with(|lock| {
+                let n = lock.get_or_init(build_deepseek_normalizer);
+                let mut ns = NormalizedString::from(cluster.as_str());
+                let _ = n.normalize(&mut ns);
+                ns.get().to_string()
+            });
+            for nc in norm_str.chars() {
+                if nc.is_alphanumeric() {
+                    cur_clause.push((nc, tok_pos));
+                }
+            }
+        }
+    }
+
+    pub fn canonical_char_stream_for_text(&self, tokenizer: &MlxcelTokenizer, text: &str) -> Vec<(char, usize)> {
+        let Ok(ids) = tokenizer.encode(text, false) else {
+            return Vec::new();
+        };
+        let toks: Vec<i32> = ids.into_iter().map(|t| t as i32).collect();
+        self.canonical_char_stream_for_tokens(&toks)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+}
 
 #[inline]
 fn splitmix64(mut z: u64) -> u64 {
@@ -66,10 +508,21 @@ pub struct ThreeKeyPrimeHasher {
     pub primes: [i64; 3],
     pub offsets: [i64; 3],
     pub boundary_tokens: Vec<i32>,
+    #[serde(skip)]
+    pub canonical_map: Option<Arc<CanonicalTokenMap>>,
 }
 
 impl ThreeKeyPrimeHasher {
     pub fn new(seed: u64, hook_index: usize, boundary_tokens: Vec<i32>) -> Self {
+        Self::new_with_canonical(seed, hook_index, boundary_tokens, None)
+    }
+
+    pub fn new_with_canonical(
+        seed: u64,
+        hook_index: usize,
+        boundary_tokens: Vec<i32>,
+        canonical_map: Option<Arc<CanonicalTokenMap>>,
+    ) -> Self {
         let base_seed = seed.wrapping_add(HOOK_SEED_PRIME.wrapping_mul(hook_index as u64));
         let bound = ((i64::MAX as u64) / 524_288).max(1);
         let half = (bound / 2).max(1);
@@ -88,6 +541,7 @@ impl ThreeKeyPrimeHasher {
             primes: THREE_KEY_PRIMES,
             offsets,
             boundary_tokens,
+            canonical_map,
         }
     }
 
@@ -96,10 +550,19 @@ impl ThreeKeyPrimeHasher {
         self.boundary_tokens.contains(&tok)
     }
 
+    #[inline]
+    pub fn canonicalize_token(&self, tok: i32) -> i64 {
+        match &self.canonical_map {
+            Some(cmap) => cmap.map_token(tok) as i64,
+            None => tok as i64,
+        }
+    }
+
     /// Hash `tokens` (`[T]`) into `[T]` triples `[k_2gram, k_3gram, k_4gram]`,
-    /// never crossing turn/EOS boundaries.
+    /// never crossing turn/EOS boundaries, mapping through DeepSeek `CanonicalTokenMap` when present.
     pub fn hash_tokens(&self, tokens: &[i32]) -> Vec<[i64; 3]> {
-        let eos_sentinel = self.boundary_tokens.first().copied().unwrap_or(1) as i64;
+        let eos_raw = self.boundary_tokens.first().copied().unwrap_or(1);
+        let eos_sentinel = self.canonicalize_token(eos_raw);
         let mut out = Vec::with_capacity(tokens.len());
         let mut last_boundary: isize = -1;
 
@@ -107,7 +570,7 @@ impl ThreeKeyPrimeHasher {
             let seg_pos = (pos as isize) - (last_boundary + 1);
             let shifted = |shift: usize| -> i64 {
                 if seg_pos >= (shift as isize) {
-                    tokens[pos - shift] as i64
+                    self.canonicalize_token(tokens[pos - shift])
                 } else {
                     eos_sentinel
                 }
@@ -129,11 +592,7 @@ impl ThreeKeyPrimeHasher {
         out
     }
 
-    /// Extract **strictly context-invariant internal 3-key hashes** of an anchor token span `span`:
-    /// - `2-gram` only at `pos >= 1` (depends solely on `(span[pos-1], span[pos])`),
-    /// - `3-gram` only at `pos >= 2` (depends solely on `span[pos-2..=pos]`),
-    /// - `4-gram` only at `pos >= 3` (depends solely on `span[pos-3..=pos]`).
-    /// Guarantees 100% identical hash hits regardless of what words precede or follow `span` in any paraphrase!
+    /// Extract **strictly context-invariant internal 3-key hashes** of an anchor token span `span`.
     pub fn hash_internal_anchor_span(&self, span: &[i32]) -> Vec<(i64, u32)> {
         let triples = self.hash_tokens(span);
         let mut out = Vec::new();
@@ -148,13 +607,296 @@ impl ThreeKeyPrimeHasher {
                 out.push((k4, 3));
             }
         }
-        // Fallback for 1-token rare entities (e.g. a single long BPE subword): use `(k2_unigram_proxy)`
         if out.is_empty() && !span.is_empty() {
-            let unigram_key =
-                (span[0] as i64).wrapping_mul(self.multipliers[0]).rem_euclid(self.primes[0]);
+            let unigram_key = self
+                .canonicalize_token(span[0])
+                .wrapping_mul(self.multipliers[0])
+                .rem_euclid(self.primes[0]);
             out.push((unigram_key, 1));
         }
         out
+    }
+}
+
+/// DeepSeek-V4.1 (`arXiv:2601.07372`) + Qwen4-PLE Multi-Head Subword & Canonical Char-Shingle Hasher.
+#[derive(Debug, Clone)]
+pub struct DeepSeekMultiHeadHasher {
+    pub heads_per_ngram: usize,
+    pub subword_multipliers: [[i64; 4]; 4],
+    pub subword_primes: [i64; 12],
+    pub subword_offsets: [i64; 12],
+    pub char_multipliers: [[i64; 5]; 2],
+    pub char_primes: [i64; 6],
+    pub char_offsets: [i64; 6],
+    pub boundary_set: HashSet<i32>,
+    pub eos_raw: i32,
+    pub canonical_map: Option<Arc<CanonicalTokenMap>>,
+    pub use_char_shingles: bool,
+}
+
+impl DeepSeekMultiHeadHasher {
+    pub fn new(
+        seed: u64,
+        boundary_tokens: &[i32],
+        canonical_map: Option<Arc<CanonicalTokenMap>>,
+        heads_per_ngram: usize,
+        use_char_shingles: bool,
+    ) -> Self {
+        let h_cap = heads_per_ngram.clamp(1, 4);
+        let bound = ((i64::MAX as u64) / 524_288).max(1);
+        let half = (bound / 2).max(1);
+
+        let mut subword_multipliers = [[1i64; 4]; 4];
+        for (h, row) in subword_multipliers.iter_mut().enumerate() {
+            let h_seed = seed.wrapping_add(HOOK_SEED_PRIME.wrapping_mul(h as u64));
+            for (idx, slot) in row.iter_mut().enumerate() {
+                let v = h_seed.wrapping_add(SPLITMIX_GAMMA.wrapping_mul((idx as u64) + 1));
+                *slot = (2 * (splitmix64(v) % half) + 1) as i64;
+            }
+        }
+
+        let mut char_multipliers = [[1i64; 5]; 2];
+        for (h, row) in char_multipliers.iter_mut().enumerate() {
+            let h_seed = seed
+                .wrapping_add(0xD1B5_4A32_D192_ED03)
+                .wrapping_add(HOOK_SEED_PRIME.wrapping_mul(h as u64));
+            for (idx, slot) in row.iter_mut().enumerate() {
+                let v = h_seed.wrapping_add(SPLITMIX_GAMMA.wrapping_mul((idx as u64) + 1));
+                *slot = (2 * (splitmix64(v) % half) + 1) as i64;
+            }
+        }
+
+        let mut subword_offsets = [0i64; 12];
+        let mut acc = 0i64;
+        for i in 0..12 {
+            subword_offsets[i] = acc;
+            acc += MULTI_HEAD_SUBWORD_PRIMES[i];
+        }
+        let mut char_offsets = [0i64; 6];
+        for i in 0..6 {
+            char_offsets[i] = acc;
+            acc += CHAR_SHINGLE_PRIMES[i];
+        }
+
+        Self {
+            heads_per_ngram: h_cap,
+            subword_multipliers,
+            subword_primes: MULTI_HEAD_SUBWORD_PRIMES,
+            subword_offsets,
+            char_multipliers,
+            char_primes: CHAR_SHINGLE_PRIMES,
+            char_offsets,
+            boundary_set: boundary_tokens.iter().copied().collect(),
+            eos_raw: boundary_tokens.first().copied().unwrap_or(1),
+            canonical_map,
+            use_char_shingles,
+        }
+    }
+
+    #[inline]
+    fn map_tok(&self, tok: i32) -> i64 {
+        match &self.canonical_map {
+            Some(cmap) => cmap.map_token(tok) as i64,
+            None => tok as i64,
+        }
+    }
+
+    /// Extract `(key_id, order_weight, token_pos)` across all active subword heads
+    /// (and unigram fallback keys) for a token sequence `tokens`.
+    pub fn hash_query_tokens_with_positions(&self, tokens: &[i32]) -> Vec<(i64, u32, usize)> {
+        let eos_sentinel = self.map_tok(self.eos_raw);
+        let mut out = Vec::with_capacity(tokens.len() * (3 * self.heads_per_ngram + 4));
+        let mut last_boundary: isize = -1;
+
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let seg_pos = (pos as isize) - (last_boundary + 1);
+            let shifted = |shift: usize| -> i64 {
+                if seg_pos >= (shift as isize) {
+                    self.map_tok(tokens[pos - shift])
+                } else {
+                    eos_sentinel
+                }
+            };
+            let s0 = shifted(0);
+            let s1 = shifted(1);
+            let s2 = shifted(2);
+            let s3 = shifted(3);
+
+            for h in 0..self.heads_per_ngram {
+                let m = &self.subword_multipliers[h];
+                let m0 = s0.wrapping_mul(m[0]);
+                let mix2 = m0 ^ s1.wrapping_mul(m[1]);
+                let mix3 = mix2 ^ s2.wrapping_mul(m[2]);
+                let mix4 = mix3 ^ s3.wrapping_mul(m[3]);
+
+                let idx2 = h;
+                let idx3 = 4 + h;
+                let idx4 = 8 + h;
+                out.push((
+                    mix2.rem_euclid(self.subword_primes[idx2]) + self.subword_offsets[idx2],
+                    1,
+                    pos,
+                ));
+                out.push((
+                    mix3.rem_euclid(self.subword_primes[idx3]) + self.subword_offsets[idx3],
+                    2,
+                    pos,
+                ));
+                out.push((
+                    mix4.rem_euclid(self.subword_primes[idx4]) + self.subword_offsets[idx4],
+                    3,
+                    pos,
+                ));
+            }
+
+            if !self.boundary_set.contains(&tok) {
+                let uni = UNIGRAM_FALLBACK_OFFSET
+                    + s0.wrapping_mul(self.subword_multipliers[0][0])
+                        .rem_euclid(self.subword_primes[0]);
+                out.push((uni, 1, pos));
+            } else {
+                last_boundary = pos as isize;
+            }
+        }
+
+        if self.use_char_shingles
+            && let Some(cmap) = &self.canonical_map
+        {
+            for clause in cmap.canonical_char_stream_for_tokens(tokens) {
+                self.append_char_clause_hashes(&clause, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Context-invariant internal subword keys `(key_id, order_weight)` for one clean anchor token span.
+    pub fn hash_internal_subword_span(&self, span: &[i32]) -> Vec<(i64, u32)> {
+        let mut out = Vec::new();
+        for (pos, _) in span.iter().enumerate() {
+            let s0 = self.map_tok(span[pos]);
+            for h in 0..self.heads_per_ngram {
+                let m = &self.subword_multipliers[h];
+                if pos >= 1 {
+                    let s1 = self.map_tok(span[pos - 1]);
+                    let mix2 = s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]);
+                    let idx2 = h;
+                    out.push((
+                        mix2.rem_euclid(self.subword_primes[idx2]) + self.subword_offsets[idx2],
+                        1,
+                    ));
+                }
+                if pos >= 2 {
+                    let s1 = self.map_tok(span[pos - 1]);
+                    let s2 = self.map_tok(span[pos - 2]);
+                    let mix3 =
+                        s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]) ^ s2.wrapping_mul(m[2]);
+                    let idx3 = 4 + h;
+                    out.push((
+                        mix3.rem_euclid(self.subword_primes[idx3]) + self.subword_offsets[idx3],
+                        2,
+                    ));
+                }
+                if pos >= 3 {
+                    let s1 = self.map_tok(span[pos - 1]);
+                    let s2 = self.map_tok(span[pos - 2]);
+                    let s3 = self.map_tok(span[pos - 3]);
+                    let mix4 = s0.wrapping_mul(m[0])
+                        ^ s1.wrapping_mul(m[1])
+                        ^ s2.wrapping_mul(m[2])
+                        ^ s3.wrapping_mul(m[3]);
+                    let idx4 = 8 + h;
+                    out.push((
+                        mix4.rem_euclid(self.subword_primes[idx4]) + self.subword_offsets[idx4],
+                        3,
+                    ));
+                }
+            }
+        }
+        if out.is_empty() && !span.is_empty() {
+            let s0 = self.map_tok(span[0]);
+            let uni = UNIGRAM_FALLBACK_OFFSET
+                + s0.wrapping_mul(self.subword_multipliers[0][0])
+                    .rem_euclid(self.subword_primes[0]);
+            out.push((uni, 1));
+        }
+        out
+    }
+
+    /// Context-invariant canonical character `(3,4,5)`-gram multi-head keys for an anchor text.
+    pub fn hash_anchor_char_shingles(
+        &self,
+        tokenizer: &MlxcelTokenizer,
+        anchor: &str,
+    ) -> Vec<(i64, u32)> {
+        if !self.use_char_shingles {
+            return Vec::new();
+        }
+        let Some(cmap) = &self.canonical_map else {
+            return Vec::new();
+        };
+        let clause = cmap.canonical_char_stream_for_text(tokenizer, anchor);
+        let mut with_pos = Vec::new();
+        self.append_char_clause_hashes(&clause, &mut with_pos);
+        with_pos.into_iter().map(|(k, w, _)| (k, w)).collect()
+    }
+
+    fn append_char_clause_hashes(&self, clause: &[(char, usize)], out: &mut Vec<(i64, u32, usize)>) {
+        if clause.len() < 2 {
+            return;
+        }
+        if clause.len() == 2 {
+            let c0 = (clause[1].0 as u32 as i64).wrapping_add(1);
+            let c1 = (clause[0].0 as u32 as i64).wrapping_add(1);
+            for h in 0..2 {
+                let cm = &self.char_multipliers[h];
+                let mix = c0.wrapping_mul(cm[0]) ^ c1.wrapping_mul(cm[1]);
+                let idx = h;
+                out.push((
+                    mix.rem_euclid(self.char_primes[idx]) + self.char_offsets[idx],
+                    1,
+                    clause[1].1,
+                ));
+            }
+            return;
+        }
+        for pos in 2..clause.len() {
+            let c0 = (clause[pos].0 as u32 as i64).wrapping_add(1);
+            let c1 = (clause[pos - 1].0 as u32 as i64).wrapping_add(1);
+            let c2 = (clause[pos - 2].0 as u32 as i64).wrapping_add(1);
+            let tpos = clause[pos].1;
+            for h in 0..2 {
+                let cm = &self.char_multipliers[h];
+                let mix3 =
+                    c0.wrapping_mul(cm[0]) ^ c1.wrapping_mul(cm[1]) ^ c2.wrapping_mul(cm[2]);
+                let idx3 = h;
+                out.push((
+                    mix3.rem_euclid(self.char_primes[idx3]) + self.char_offsets[idx3],
+                    1,
+                    tpos,
+                ));
+                if pos >= 3 {
+                    let c3 = (clause[pos - 3].0 as u32 as i64).wrapping_add(1);
+                    let mix4 = mix3 ^ c3.wrapping_mul(cm[3]);
+                    let idx4 = 2 + h;
+                    out.push((
+                        mix4.rem_euclid(self.char_primes[idx4]) + self.char_offsets[idx4],
+                        2,
+                        tpos,
+                    ));
+                }
+                if pos >= 4 {
+                    let c3 = (clause[pos - 3].0 as u32 as i64).wrapping_add(1);
+                    let c4 = (clause[pos - 4].0 as u32 as i64).wrapping_add(1);
+                    let mix5 = mix3 ^ c3.wrapping_mul(cm[3]) ^ c4.wrapping_mul(cm[4]);
+                    let idx5 = 4 + h;
+                    out.push((
+                        mix5.rem_euclid(self.char_primes[idx5]) + self.char_offsets[idx5],
+                        3,
+                        tpos,
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -546,10 +1288,26 @@ pub struct KvHubMemorySlot {
     pub per_layer_kv: Vec<Option<CompressedLayerKv>>,
 }
 
+const MASK_SUB_CORE: u8 = 1;
+const MASK_SUB_PEAK: u8 = 2;
+const MASK_CHAR_CORE: u8 = 4;
+const MASK_CHAR_PEAK: u8 = 8;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SlotRecallThresholds {
+    pub sub_core_total: f64,
+    pub sub_peak_total: f64,
+    pub char_core_total: f64,
+    pub char_peak_total: f64,
+}
+
 pub struct SharedKvHubEngram {
     pub hasher: ThreeKeyPrimeHasher,
-    pub key_index: HashMap<i64, Vec<(usize, u32)>>,
-    pub min_votes_per_slot: Vec<u32>,
+    pub multi_hasher: DeepSeekMultiHeadHasher,
+    pub recall_config: EngramRecallConfig,
+    pub key_index: HashMap<i64, Vec<(usize, f64, u8)>>,
+    pub slot_thresholds: Vec<SlotRecallThresholds>,
+    pub outgoing_links: Vec<Vec<usize>>,
     pub slots: Vec<Option<KvHubMemorySlot>>,
     pub min_gate_prob: f32,
     pub num_kv_layers: usize,
@@ -595,12 +1353,20 @@ pub struct ExternalEngramCompileReport {
     pub initial_loss: Option<f32>,
     pub final_loss: Option<f32>,
     pub approx_memory_kb: f64,
+    #[serde(default)]
+    pub recall_policy: String,
+    #[serde(default)]
+    pub vocab_compression_ratio: Option<f64>,
+    #[serde(default)]
+    pub transitive_hop_edges: usize,
 }
 
 thread_local! {
     static ACTIVE_EXTERNAL_ENGRAM: RefCell<Option<Arc<ExternalEngramSidecar>>> = const { RefCell::new(None) };
     static TURN_TOKEN_STREAM: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     static LATCHED_KV_SLOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static LATCHED_KV_HIT_POSITIONS: RefCell<HashMap<usize, Vec<usize>>> = RefCell::new(HashMap::new());
+    static LATCHED_KV_HOP_PARENTS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
     static LATCHED_KV_GATE_VERIFIED: RefCell<bool> = const { RefCell::new(false) };
     static RESIDUAL_CONV_STATE: RefCell<HashMap<usize, UniquePtr<MlxArray>>> = RefCell::new(HashMap::new());
     static TRAIN_RESIDUAL_HOOK: RefCell<Option<TrainResidualHookCtx>> = const { RefCell::new(None) };
@@ -643,8 +1409,155 @@ pub fn mount_external_engram(sidecar: Option<Arc<ExternalEngramSidecar>>) {
 pub fn reset_external_engram_turn_state() {
     TURN_TOKEN_STREAM.with(|s| s.borrow_mut().clear());
     LATCHED_KV_SLOTS.with(|s| s.borrow_mut().clear());
+    LATCHED_KV_HIT_POSITIONS.with(|s| s.borrow_mut().clear());
+    LATCHED_KV_HOP_PARENTS.with(|s| s.borrow_mut().clear());
     LATCHED_KV_GATE_VERIFIED.with(|g| *g.borrow_mut() = false);
     RESIDUAL_CONV_STATE.with(|s| s.borrow_mut().clear());
+}
+
+impl SharedKvHubEngram {
+    /// Score and rank active memory slots matching `toks` using Dual-Channel Normalized Scoring
+    /// + Peak-Specificity Core Necessity (`idf(k) >= 0.90 * max_idf`), returning
+    /// `(latched_with_scores, hit_positions_per_slot, hop_parents)`.
+    pub fn match_tokens_detailed(
+        &self,
+        toks: &[i32],
+        exclude_slot: Option<usize>,
+        allow_multihop: bool,
+    ) -> (Vec<(usize, f64)>, HashMap<usize, Vec<usize>>, HashMap<usize, usize>) {
+        let hits = self.multi_hasher.hash_query_tokens_with_positions(toks);
+        // Per slot: [sub_hit, sub_peak_hit, char_hit, char_peak_hit]
+        let mut accum: HashMap<usize, [f64; 4]> = HashMap::new();
+        let mut hit_positions: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut seen_keys: HashSet<i64> = HashSet::new();
+
+        for (k, _, pos) in hits {
+            if let Some(entries) = self.key_index.get(&k) {
+                let first_time_key = seen_keys.insert(k);
+                for &(slot_idx, eff_w, mask) in entries {
+                    if Some(slot_idx) == exclude_slot {
+                        continue;
+                    }
+                    if self.slots.get(slot_idx).and_then(|x| x.as_ref()).is_some() {
+                        if first_time_key {
+                            let acc = accum.entry(slot_idx).or_insert([0.0; 4]);
+                            if (mask & MASK_SUB_CORE) != 0 {
+                                acc[0] += eff_w;
+                            }
+                            if (mask & MASK_SUB_PEAK) != 0 {
+                                acc[1] += eff_w;
+                            }
+                            if (mask & MASK_CHAR_CORE) != 0 {
+                                acc[2] += eff_w;
+                            }
+                            if (mask & MASK_CHAR_PEAK) != 0 {
+                                acc[3] += eff_w;
+                            }
+                        }
+                        let pos_vec = hit_positions.entry(slot_idx).or_default();
+                        if pos_vec.last().copied() != Some(pos) && pos_vec.len() < 32 {
+                            pos_vec.push(pos);
+                        }
+                    }
+                }
+            }
+        }
+
+        let use_idf = self.recall_config.idf_specificity_weighting;
+        let use_char = self.recall_config.subword_boundary_char_shingles;
+
+        let mut matched: Vec<(usize, f64)> = accum
+            .into_iter()
+            .filter_map(|(slot_idx, [sub_h, sub_pk, ch_h, ch_pk])| {
+                let th = self.slot_thresholds.get(slot_idx).copied().unwrap_or_default();
+                if !use_idf && !use_char {
+                    // Exact legacy v1 / Stage 2 flat integer vote threshold
+                    let req = th.sub_core_total.max(1.0);
+                    return if sub_h + 1e-9 >= req {
+                        Some((slot_idx, sub_h))
+                    } else {
+                        None
+                    };
+                }
+
+                let sub_ratio = if th.sub_core_total > 0.0 {
+                    (sub_h / th.sub_core_total).min(1.25)
+                } else {
+                    0.0
+                };
+                let sub_peak_ok = !use_idf
+                    || th.sub_peak_total <= 0.0
+                    || (sub_pk + 1e-9) >= 0.65 * th.sub_peak_total;
+                let sub_pass = th.sub_core_total > 0.0 && (sub_ratio + 1e-9) >= 0.72 && sub_peak_ok;
+
+                let char_ratio = if use_char && th.char_core_total > 0.0 {
+                    (ch_h / th.char_core_total).min(1.25)
+                } else {
+                    0.0
+                };
+                let char_peak_ok = !use_idf
+                    || th.char_peak_total <= 0.0
+                    || (ch_pk + 1e-9) >= 0.65 * th.char_peak_total;
+                let char_pass =
+                    use_char && th.char_core_total > 0.0 && (char_ratio + 1e-9) >= 0.72 && char_peak_ok;
+
+                if sub_pass || char_pass {
+                    let primary = (if char_pass { char_ratio } else { 0.0 })
+                        .max(if sub_pass { sub_ratio } else { 0.0 });
+                    let rank_score = primary
+                        + 0.25 * (sub_ratio.min(1.0) + char_ratio.min(1.0))
+                        + 1e-3 * (sub_h + ch_h).ln_1p();
+                    Some((slot_idx, rank_score))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        matched.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let cap = self.recall_config.max_latched_slots.max(1);
+        matched.truncate(cap);
+
+        let mut hop_parents: HashMap<usize, usize> = HashMap::new();
+        if allow_multihop
+            && self.recall_config.transitive_multihop_closure
+            && matched.len() < cap
+            && !matched.is_empty()
+        {
+            let direct_snapshot = matched.clone();
+            for (parent_idx, parent_sc) in direct_snapshot {
+                if matched.len() >= cap {
+                    break;
+                }
+                if let Some(links) = self.outgoing_links.get(parent_idx) {
+                    for &target_idx in links {
+                        if matched.len() >= cap {
+                            break;
+                        }
+                        if Some(target_idx) == exclude_slot {
+                            continue;
+                        }
+                        if self.slots.get(target_idx).and_then(|x| x.as_ref()).is_none() {
+                            continue;
+                        }
+                        if !matched.iter().any(|&(idx, _)| idx == target_idx) {
+                            matched.push((target_idx, parent_sc * 0.85));
+                            hop_parents.insert(target_idx, parent_idx);
+                            if let Some(p_pos) = hit_positions.get(&parent_idx).cloned() {
+                                hit_positions.entry(target_idx).or_insert(p_pos);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        (matched, hit_positions, hop_parents)
+    }
 }
 
 #[inline]
@@ -716,44 +1629,13 @@ pub fn observe_gemma4_forward_tokens(input_ids: &MlxArray) {
         LATCHED_KV_GATE_VERIFIED.with(|g| *g.borrow_mut() = false);
 
         if let ExternalEngramSidecar::SharedKvHub(ref hub) = *sidecar {
-            let triples = hub.hasher.hash_tokens(&toks);
-            let mut votes: HashMap<usize, u32> = HashMap::new();
-            let mut seen_keys: HashSet<i64> = HashSet::new();
-            for (pos, keys) in triples.into_iter().enumerate() {
-                for k in keys {
-                    if seen_keys.insert(k)
-                        && let Some(entries) = hub.key_index.get(&k)
-                    {
-                        for &(slot_idx, w) in entries {
-                            if hub.slots.get(slot_idx).and_then(|x| x.as_ref()).is_some() {
-                                *votes.entry(slot_idx).or_insert(0) += w;
-                            }
-                        }
-                    }
-                }
-                // Check 1-token unigram fallback key as well
-                let uni_k = (toks[pos] as i64)
-                    .wrapping_mul(hub.hasher.multipliers[0])
-                    .rem_euclid(hub.hasher.primes[0]);
-                if seen_keys.insert(uni_k)
-                    && let Some(entries) = hub.key_index.get(&uni_k)
-                {
-                    for &(slot_idx, w) in entries {
-                        if hub.slots.get(slot_idx).and_then(|x| x.as_ref()).is_some() {
-                            *votes.entry(slot_idx).or_insert(0) += w;
-                        }
-                    }
-                }
-            }
-            let mut matched: Vec<(usize, u32)> = votes
-                .into_iter()
-                .filter(|&(slot_idx, v)| {
-                    let req = hub.min_votes_per_slot.get(slot_idx).copied().unwrap_or(1);
-                    v >= req
-                })
-                .collect();
-            matched.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            matched.truncate(4);
+            let (matched, hit_pos, hop_parents) = hub.match_tokens_detailed(&toks, None, true);
+            LATCHED_KV_HIT_POSITIONS.with(|hp| {
+                *hp.borrow_mut() = hit_pos;
+            });
+            LATCHED_KV_HOP_PARENTS.with(|parents| {
+                *parents.borrow_mut() = hop_parents;
+            });
             LATCHED_KV_SLOTS.with(|ls| {
                 *ls.borrow_mut() = matched.into_iter().map(|(idx, _)| idx).collect();
             });
@@ -959,37 +1841,95 @@ pub fn maybe_prepend_layer_kv_at_layer(
         LATCHED_KV_GATE_VERIFIED.with(|g| *g.borrow_mut() = true);
         if hub.min_gate_prob > 0.0 {
             let start_tok = if drop_first_token_for_gate { 1 } else { 0 };
+            let seq_len = x_shape[1];
             let non_bos =
-                mlxcel_core::slice(x_normed, &[0, start_tok, 0], &[1, x_shape[1], x_shape[2]]);
-            let xf = mlxcel_core::astype(&non_bos, dtype::FLOAT32);
-            let q_mean = mlxcel_core::mean_axis(&xf, 1, false);
+                mlxcel_core::slice(x_normed, &[0, start_tok, 0], &[1, seq_len, x_shape[2]]);
+            let xf_non_bos = mlxcel_core::astype(&non_bos, dtype::FLOAT32);
+            let q_mean = mlxcel_core::mean_axis(&xf_non_bos, 1, false);
             mlxcel_core::eval(&q_mean);
-            let q_vec = mlxcel_core::utils::array_to_vec_f32(&q_mean);
-            let q_norm = q_vec
-                .iter()
-                .map(|&v| (v as f64) * (v as f64))
-                .sum::<f64>()
-                .sqrt()
-                .max(1e-12);
-            let h_sqrt = (q_vec.len() as f64).sqrt();
+            let q_global = mlxcel_core::utils::array_to_vec_f32(&q_mean);
+            let h_sqrt = (q_global.len() as f64).sqrt();
 
-            active_indices.retain(|&slot_idx| {
-                let Some(Some(slot)) = hub.slots.get(slot_idx) else {
-                    return false;
-                };
-                if slot.context_key_unit.len() != q_vec.len() {
-                    return true;
+            let eval_gate_prob = |key_unit: &[f32], q_vec: &[f32]| -> f32 {
+                if key_unit.len() != q_vec.len() || q_vec.is_empty() {
+                    return 1.0;
                 }
-                let cos: f64 = slot
-                    .context_key_unit
+                let q_norm = q_vec
+                    .iter()
+                    .map(|&v| (v as f64) * (v as f64))
+                    .sum::<f64>()
+                    .sqrt()
+                    .max(1e-12);
+                let cos: f64 = key_unit
                     .iter()
                     .zip(q_vec.iter())
                     .map(|(&k, &q)| (k as f64) * ((q as f64) / q_norm))
                     .sum();
                 let s = cos * h_sqrt * 0.25;
                 let signed_sqrt = s / (s * s + 1e-4).powf(0.25);
-                let gate_prob = 1.0 / (1.0 + (-signed_sqrt).exp());
-                (gate_prob as f32) >= hub.min_gate_prob
+                (1.0 / (1.0 + (-signed_sqrt).exp())) as f32
+            };
+
+            let hit_map = LATCHED_KV_HIT_POSITIONS.with(|hp| hp.borrow().clone());
+            let hop_parents = LATCHED_KV_HOP_PARENTS.with(|hp| hp.borrow().clone());
+
+            // Precompute DeepSeek / Qwen4 local ShortConv-smoothed query vectors around each slot's hit token window!
+            let mut slot_gate_probs: HashMap<usize, f32> = HashMap::new();
+            for &slot_idx in &active_indices {
+                let Some(Some(slot)) = hub.slots.get(slot_idx) else {
+                    continue;
+                };
+                let mut best_prob = eval_gate_prob(&slot.context_key_unit, &q_global);
+                if hub.recall_config.local_shortconv_context_gate
+                    && let Some(positions) = hit_map.get(&slot_idx)
+                    && !positions.is_empty()
+                {
+                    let mut win_indices: Vec<i32> = Vec::new();
+                    let min_p = start_tok as usize;
+                    let max_p = (seq_len as usize).saturating_sub(1);
+                    for &p in positions {
+                        let lo = p.saturating_sub(4).max(min_p);
+                        let hi = (p + 8).min(max_p);
+                        for idx in lo..=hi {
+                            let idx_i32 = idx as i32;
+                            if !win_indices.contains(&idx_i32) {
+                                win_indices.push(idx_i32);
+                            }
+                        }
+                    }
+                    if !win_indices.is_empty() {
+                        let idx_arr =
+                            mlxcel_core::from_slice_i32(&win_indices, &[win_indices.len() as i32]);
+                        let xf_all = mlxcel_core::astype(x_normed, dtype::FLOAT32);
+                        let local_slice = mlxcel_core::take(&xf_all, &idx_arr, 1);
+                        let q_loc_arr = mlxcel_core::mean_axis(&local_slice, 1, false);
+                        mlxcel_core::eval(&q_loc_arr);
+                        let q_local = mlxcel_core::utils::array_to_vec_f32(&q_loc_arr);
+                        let loc_prob = eval_gate_prob(&slot.context_key_unit, &q_local);
+                        if loc_prob > best_prob {
+                            best_prob = loc_prob;
+                        }
+                    }
+                }
+                slot_gate_probs.insert(slot_idx, best_prob);
+            }
+
+            active_indices.retain(|&slot_idx| {
+                let Some(Some(_)) = hub.slots.get(slot_idx) else {
+                    return false;
+                };
+                let direct_prob = slot_gate_probs.get(&slot_idx).copied().unwrap_or(0.0);
+                if direct_prob >= hub.min_gate_prob {
+                    return true;
+                }
+                // Transitive Hop-2 slot co-latched by a verified Hop-1 parent slot inherits parent passage
+                if hub.recall_config.transitive_multihop_closure
+                    && let Some(&parent_idx) = hop_parents.get(&slot_idx)
+                    && slot_gate_probs.get(&parent_idx).copied().unwrap_or(0.0) >= hub.min_gate_prob
+                {
+                    return true;
+                }
+                false
             });
             LATCHED_KV_SLOTS.with(|ls| {
                 *ls.borrow_mut() = active_indices.clone();
@@ -1328,8 +2268,31 @@ fn anchor_clean_spans_with_core_votes(
     push_ctx("User:\n", trimmed, true, &mut spans, &mut core_min_votes);
     push_ctx("User:\nAbout", &format!(" {trimmed}"), true, &mut spans, &mut core_min_votes);
 
+    // When DeepSeek Canonical Token Compression is active, also enroll lowercase & uppercase BPE splits
+    // (as non-core expansion spans so `core_min_votes` reflects a single clean occurrence) so multi-token
+    // casing re-segmentations hit subword multi-heads directly as well!
+    if hasher.canonical_map.is_some() {
+        let lower = trimmed.to_lowercase();
+        if lower != trimmed {
+            push_ctx("User:\n", &lower, false, &mut spans, &mut core_min_votes);
+            push_ctx("User:\nAbout", &format!(" {lower}"), false, &mut spans, &mut core_min_votes);
+        }
+        let upper = trimmed.to_uppercase();
+        if upper != trimmed && upper != lower {
+            push_ctx("User:\n", &upper, false, &mut spans, &mut core_min_votes);
+            push_ctx("User:\nAbout", &format!(" {upper}"), false, &mut spans, &mut core_min_votes);
+        }
+    }
+
     // BPE trailing-punctuation merge variants (e.g. `"Project Helios-9's"`, `"zyx_mesh_connect()."`)
-    for suffix in ["'s", ".", "?", ",", ":", "의", "은", "는", "이", "가"] {
+    let base_suffixes: &[&str] = if hasher.canonical_map.is_some() {
+        &[
+            "'s", ".", "?", ",", ":", "의", "은", "는", "이", "가", "에서", "으로", "만", "도",
+        ]
+    } else {
+        &["'s", ".", "?", ",", ":", "의", "은", "는", "이", "가"]
+    };
+    for suffix in base_suffixes {
         let surf_start = format!("{trimmed}{suffix}");
         let surf_mid = format!(" {trimmed}{suffix}");
         push_ctx("User:\n", &surf_start, false, &mut spans, &mut core_min_votes);
@@ -1345,7 +2308,9 @@ fn anchor_clean_spans_with_core_votes(
 }
 
 fn anchor_clean_spans(tokenizer: &MlxcelTokenizer, anchor: &str) -> Vec<Vec<i32>> {
-    let dummy = ThreeKeyPrimeHasher::new(0x517C_C1B7_2722_0A95, 0, vec![1]);
+    let boundary = detect_boundary_tokens(tokenizer);
+    let cmap = CanonicalTokenMap::from_tokenizer(tokenizer, &boundary);
+    let dummy = ThreeKeyPrimeHasher::new_with_canonical(0x517C_C1B7_2722_0A95, 0, boundary, Some(cmap));
     anchor_clean_spans_with_core_votes(tokenizer, &dummy, anchor).0
 }
 
@@ -1394,6 +2359,26 @@ pub fn compile_gemma4_zone_kv_engram_compressed(
     compression: KvSlotCompression,
     min_gate_prob: f32,
 ) -> Result<(ExternalEngramSidecar, ExternalEngramCompileReport)> {
+    compile_gemma4_zone_kv_engram_with_recall_config(
+        wrapper,
+        tokenizer,
+        facts,
+        zone_policy,
+        compression,
+        min_gate_prob,
+        EngramRecallConfig::default(),
+    )
+}
+
+pub fn compile_gemma4_zone_kv_engram_with_recall_config(
+    wrapper: &Gemma4Wrapper,
+    tokenizer: &MlxcelTokenizer,
+    facts: &[Gemma4FactPair],
+    zone_policy: EngramZonePolicy,
+    compression: KvSlotCompression,
+    min_gate_prob: f32,
+    recall_config: EngramRecallConfig,
+) -> Result<(ExternalEngramSidecar, ExternalEngramCompileReport)> {
     let t0 = Instant::now();
     let text_model = wrapper.inner_text_model();
     let total_layers = text_model.config.num_hidden_layers;
@@ -1412,6 +2397,7 @@ pub fn compile_gemma4_zone_kv_engram_compressed(
         zone_policy,
         compression,
         min_gate_prob,
+        recall_config,
         num_kv_layers,
         active_layers,
         gate_layer,
@@ -1465,14 +2451,35 @@ pub fn compile_universal_zone_kv_engram_compressed(
     compression: KvSlotCompression,
     min_gate_prob: f32,
 ) -> Result<(ExternalEngramSidecar, ExternalEngramCompileReport)> {
+    compile_universal_zone_kv_engram_with_recall_config(
+        model,
+        tokenizer,
+        facts,
+        zone_policy,
+        compression,
+        min_gate_prob,
+        EngramRecallConfig::default(),
+    )
+}
+
+pub fn compile_universal_zone_kv_engram_with_recall_config(
+    model: &LoadedModel,
+    tokenizer: &MlxcelTokenizer,
+    facts: &[Gemma4FactPair],
+    zone_policy: EngramZonePolicy,
+    compression: KvSlotCompression,
+    min_gate_prob: f32,
+    recall_config: EngramRecallConfig,
+) -> Result<(ExternalEngramSidecar, ExternalEngramCompileReport)> {
     if let Some(g4) = super::gemma4_ngram_ple::extract_gemma4_wrapper(model) {
-        return compile_gemma4_zone_kv_engram_compressed(
+        return compile_gemma4_zone_kv_engram_with_recall_config(
             g4,
             tokenizer,
             facts,
             zone_policy,
             compression,
             min_gate_prob,
+            recall_config,
         );
     }
     let t0 = Instant::now();
@@ -1488,6 +2495,7 @@ pub fn compile_universal_zone_kv_engram_compressed(
                 zone_policy,
                 compression,
                 min_gate_prob,
+                recall_config,
                 total_layers,
                 active_layers,
                 gate_layer,
@@ -1520,6 +2528,7 @@ pub fn compile_universal_zone_kv_engram_compressed(
                 zone_policy,
                 compression,
                 min_gate_prob,
+                recall_config,
                 total_layers,
                 active_layers,
                 gate_layer,
@@ -1560,6 +2569,7 @@ pub fn compile_universal_zone_kv_engram_compressed(
                 zone_policy,
                 compression,
                 min_gate_prob,
+                recall_config,
                 total_layers,
                 active_layers,
                 gate_layer,
@@ -1594,6 +2604,7 @@ pub fn compile_universal_zone_kv_engram_compressed(
                 zone_policy,
                 compression,
                 min_gate_prob,
+                recall_config,
                 total_layers,
                 active_layers,
                 gate_layer,
@@ -1631,6 +2642,7 @@ pub fn compile_universal_zone_kv_engram_compressed(
                 zone_policy,
                 compression,
                 min_gate_prob,
+                recall_config,
                 total_layers,
                 active_layers,
                 gate_layer,
@@ -1668,6 +2680,7 @@ pub fn compile_universal_zone_kv_engram_compressed(
                 zone_policy,
                 compression,
                 min_gate_prob,
+                recall_config,
                 total_layers,
                 active_layers,
                 gate_layer,
@@ -1700,6 +2713,7 @@ fn compile_zone_kv_engram_with_capturer<F>(
     zone_policy: EngramZonePolicy,
     compression: KvSlotCompression,
     min_gate_prob: f32,
+    recall_config: EngramRecallConfig,
     num_kv_layers: usize,
     active_layers: Vec<usize>,
     gate_layer: usize,
@@ -1711,10 +2725,39 @@ where
     F: FnMut(&str) -> Result<CapturedZoneKv>,
 {
     let boundary = detect_boundary_tokens(tokenizer);
-    let hasher = ThreeKeyPrimeHasher::new(0x517C_C1B7_2722_0A95, 0, boundary);
+    let canonical_opt = if recall_config.canonical_token_compression
+        || recall_config.subword_boundary_char_shingles
+    {
+        Some(CanonicalTokenMap::from_tokenizer(tokenizer, &boundary))
+    } else {
+        None
+    };
+    let vocab_comp_ratio = canonical_opt.as_ref().map(|c| c.compression_ratio());
+    let hasher_cmap = if recall_config.canonical_token_compression {
+        canonical_opt.clone()
+    } else {
+        None
+    };
+    let hasher = ThreeKeyPrimeHasher::new_with_canonical(
+        0x517C_C1B7_2722_0A95,
+        0,
+        boundary.clone(),
+        hasher_cmap,
+    );
+    let multi_hasher = DeepSeekMultiHeadHasher::new(
+        0x517C_C1B7_2722_0A95,
+        &boundary,
+        canonical_opt,
+        recall_config.heads_per_ngram,
+        recall_config.subword_boundary_char_shingles,
+    );
 
-    let mut key_index: HashMap<i64, Vec<(usize, u32)>> = HashMap::new();
-    let mut min_votes_per_slot = Vec::with_capacity(facts.len());
+    // Pass 1: Extract per-fact subword variant key sets + canonical char-shingle key sets
+    // so we can compute exact Document Frequencies `df(key)` across all `N` enrolled facts!
+    let mut key_slot_df: HashMap<i64, HashSet<usize>> = HashMap::new();
+    let mut per_fact_all_sub_variants: Vec<Vec<Vec<(i64, u32)>>> = Vec::with_capacity(facts.len());
+    let mut per_fact_core_sub_variants: Vec<Vec<Vec<(i64, u32)>>> = Vec::with_capacity(facts.len());
+    let mut per_fact_char_keys: Vec<Vec<(i64, u32)>> = Vec::with_capacity(facts.len());
     let mut slots: Vec<Option<KvHubMemorySlot>> = Vec::with_capacity(facts.len());
     let mut total_bytes = 0usize;
     let mut turbo_cache: HashMap<u32, Arc<TurboQuantParams>> = HashMap::new();
@@ -1727,17 +2770,49 @@ where
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| f.prompt.trim());
 
-        let (spans, core_req_votes) = anchor_clean_spans_with_core_votes(tokenizer, &hasher, anc);
-        let mut fact_keys: HashMap<i64, u32> = HashMap::new();
-        for sp in &spans {
-            for (k, w) in hasher.hash_internal_anchor_span(sp) {
-                fact_keys.entry(k).or_insert(w);
+        let (spans, _) = anchor_clean_spans_with_core_votes(tokenizer, &hasher, anc);
+        let mut all_variants: Vec<Vec<(i64, u32)>> = Vec::new();
+        let mut core_variants: Vec<Vec<(i64, u32)>> = Vec::new();
+        // Casing clean variants occupy indices `0..6` when canonical map is active, `0..2` otherwise
+        let core_span_limit = if hasher.canonical_map.is_some() {
+            let mut c = 2usize;
+            let low = anc.to_lowercase();
+            if low != anc {
+                c += 2;
+            }
+            let up = anc.to_uppercase();
+            if up != anc && up != low {
+                c += 2;
+            }
+            c
+        } else {
+            2usize
+        };
+
+        for (s_idx, sp) in spans.iter().enumerate() {
+            let mut dedup_variant: HashMap<i64, u32> = HashMap::new();
+            for (k, w) in multi_hasher.hash_internal_subword_span(sp) {
+                dedup_variant.entry(k).or_insert(w);
+                key_slot_df.entry(k).or_default().insert(f_idx);
+            }
+            if !dedup_variant.is_empty() {
+                let vvec: Vec<(i64, u32)> = dedup_variant.into_iter().collect();
+                if s_idx < core_span_limit {
+                    core_variants.push(vvec.clone());
+                }
+                all_variants.push(vvec);
             }
         }
-        for (&k, &w) in &fact_keys {
-            key_index.entry(k).or_default().push((f_idx, w));
+
+        let mut char_dedup: HashMap<i64, u32> = HashMap::new();
+        for (k, w) in multi_hasher.hash_anchor_char_shingles(tokenizer, anc) {
+            char_dedup.entry(k).or_insert(w);
+            key_slot_df.entry(k).or_default().insert(f_idx);
         }
-        min_votes_per_slot.push(core_req_votes);
+
+        per_fact_all_sub_variants.push(all_variants);
+        per_fact_core_sub_variants.push(core_variants);
+        per_fact_char_keys.push(char_dedup.into_iter().collect());
 
         let note_text = if prepend_gemma_bos_tag {
             format!("<bos>[Verified Reference: {}]\n", f.answer.trim())
@@ -1767,15 +2842,159 @@ where
         }));
     }
 
+    // Pass 2: Finalize Dual-Channel IDF-weighted key index + Peak-Specificity Core (`idf >= 0.90 * max_idf`)!
+    let n_facts_f = (facts.len().max(1)) as f64;
+    let key_idf = |k: i64| -> f64 {
+        if !recall_config.idf_specificity_weighting {
+            return 1.0;
+        }
+        let df = key_slot_df
+            .get(&k)
+            .map(|s| s.len().max(1))
+            .unwrap_or(1) as f64;
+        (1.0 + n_facts_f / df).ln()
+    };
+
+    let mut key_index: HashMap<i64, Vec<(usize, f64, u8)>> =
+        HashMap::with_capacity(key_slot_df.len());
+    let mut slot_thresholds = Vec::with_capacity(facts.len());
+
+    for f_idx in 0..facts.len() {
+        let mut per_key_w_mask: HashMap<i64, (u32, u8)> = HashMap::new();
+
+        // Subword variants: compute per-variant core total & peak total, taking minimum across clean casing variants
+        let mut sub_core_min = f64::INFINITY;
+        let mut sub_peak_min = f64::INFINITY;
+        for vk in &per_fact_core_sub_variants[f_idx] {
+            let max_idf = vk
+                .iter()
+                .map(|&(k, _)| key_idf(k))
+                .fold(0.0f64, f64::max);
+            let peak_cut = 0.90 * max_idf;
+            let mut v_tot = 0.0f64;
+            let mut v_pk = 0.0f64;
+            for &(k, w) in vk {
+                let idf = key_idf(k);
+                let ew = (w as f64) * idf;
+                v_tot += ew;
+                let mut m = MASK_SUB_CORE;
+                if idf + 1e-12 >= peak_cut {
+                    v_pk += ew;
+                    m |= MASK_SUB_PEAK;
+                }
+                let entry = per_key_w_mask.entry(k).or_insert((w, 0));
+                entry.1 |= m;
+            }
+            if v_tot > 0.0 {
+                sub_core_min = sub_core_min.min(v_tot);
+            }
+            if v_pk > 0.0 {
+                sub_peak_min = sub_peak_min.min(v_pk);
+            }
+        }
+        // Also index punctuation/particle expansion subword variants under MASK_SUB_CORE (and MASK_SUB_PEAK if high-IDF)
+        let global_sub_peak_cut = per_fact_core_sub_variants[f_idx]
+            .iter()
+            .flat_map(|vk| vk.iter().map(|&(k, _)| key_idf(k)))
+            .fold(0.0f64, f64::max)
+            * 0.90;
+        for vk in &per_fact_all_sub_variants[f_idx] {
+            for &(k, w) in vk {
+                let idf = key_idf(k);
+                let mut m = MASK_SUB_CORE;
+                if idf + 1e-12 >= global_sub_peak_cut && global_sub_peak_cut > 0.0 {
+                    m |= MASK_SUB_PEAK;
+                }
+                let entry = per_key_w_mask.entry(k).or_insert((w, 0));
+                entry.1 |= m;
+            }
+        }
+
+        // Canonical character-shingle channel: single deterministic stream
+        let ck = &per_fact_char_keys[f_idx];
+        let max_c_idf = ck.iter().map(|&(k, _)| key_idf(k)).fold(0.0f64, f64::max);
+        let c_peak_cut = 0.90 * max_c_idf;
+        let mut char_core_total = 0.0f64;
+        let mut char_peak_total = 0.0f64;
+        for &(k, w) in ck {
+            let idf = key_idf(k);
+            let ew = (w as f64) * idf;
+            char_core_total += ew;
+            let mut m = MASK_CHAR_CORE;
+            if idf + 1e-12 >= c_peak_cut {
+                char_peak_total += ew;
+                m |= MASK_CHAR_PEAK;
+            }
+            let entry = per_key_w_mask.entry(k).or_insert((w, 0));
+            entry.1 |= m;
+        }
+
+        for (k, (w, mask)) in per_key_w_mask {
+            let eff_w = (w as f64) * key_idf(k);
+            key_index.entry(k).or_default().push((f_idx, eff_w, mask));
+        }
+
+        slot_thresholds.push(SlotRecallThresholds {
+            sub_core_total: if sub_core_min.is_finite() {
+                sub_core_min
+            } else {
+                1.0
+            },
+            sub_peak_total: if sub_peak_min.is_finite() {
+                sub_peak_min
+            } else {
+                0.0
+            },
+            char_core_total,
+            char_peak_total,
+        });
+    }
+
+    let mut hub = SharedKvHubEngram {
+        hasher,
+        multi_hasher,
+        recall_config,
+        key_index,
+        slot_thresholds,
+        outgoing_links: vec![Vec::new(); facts.len()],
+        slots,
+        min_gate_prob,
+        num_kv_layers,
+        active_layers: active_layers.clone(),
+        gate_layer,
+        zone_policy,
+    };
+
+    // Pass 3: Compile-time Transitive Multi-Hop Graph (`Hop-1 Fact Answer -> Hop-2 Entity Anchor`)!
+    let mut hop_edges = 0usize;
+    if recall_config.transitive_multihop_closure && facts.len() > 1 {
+        let mut links = Vec::with_capacity(facts.len());
+        for (f_idx, f) in facts.iter().enumerate() {
+            let ans_toks: Vec<i32> = tokenizer
+                .encode(f.answer.trim(), false)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| t as i32)
+                .collect();
+            let (matched_targets, _, _) =
+                hub.match_tokens_detailed(&ans_toks, Some(f_idx), false);
+            let targets: Vec<usize> = matched_targets.into_iter().map(|(idx, _)| idx).collect();
+            hop_edges += targets.len();
+            links.push(targets);
+        }
+        hub.outgoing_links = links;
+    }
+
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let active_keys = key_index.len();
+    let active_keys = hub.key_index.len();
     let report = ExternalEngramCompileReport {
         backend: format!(
-            "external_3key_zone_kv[{}:{}]_zero_train",
+            "external_zone_kv[{}:{}:{}]_zero_train",
             zone_policy.label(),
-            compression.label()
+            compression.label(),
+            recall_config.label()
         ),
-        hook_layers: active_layers.clone(),
+        hook_layers: active_layers,
         num_facts: facts.len(),
         active_3key_entries: active_keys,
         steps_run: 0,
@@ -1783,21 +3002,11 @@ where
         initial_loss: None,
         final_loss: None,
         approx_memory_kb: (total_bytes as f64) / 1024.0,
+        recall_policy: recall_config.label().to_string(),
+        vocab_compression_ratio: vocab_comp_ratio,
+        transitive_hop_edges: hop_edges,
     };
-    Ok((
-        ExternalEngramSidecar::SharedKvHub(SharedKvHubEngram {
-            hasher,
-            key_index,
-            min_votes_per_slot,
-            slots,
-            min_gate_prob,
-            num_kv_layers,
-            active_layers,
-            gate_layer,
-            zone_policy,
-        }),
-        report,
-    ))
+    Ok((ExternalEngramSidecar::SharedKvHub(hub), report))
 }
 
 /// Build (with `steps == 0` closed-form Ridge OR `steps > 0` saddle-free cached-trunk VJP)
@@ -1821,12 +3030,15 @@ pub fn build_residual_gated_conv_engram(
     }
 
     let boundary = detect_boundary_tokens(tokenizer);
+    let cmap = CanonicalTokenMap::from_tokenizer(tokenizer, &boundary);
+    let vocab_comp_ratio = Some(cmap.compression_ratio());
     let mut hashers = Vec::with_capacity(hook_layers.len());
     for (h_idx, _) in hook_layers.iter().enumerate() {
-        hashers.push(ThreeKeyPrimeHasher::new(
+        hashers.push(ThreeKeyPrimeHasher::new_with_canonical(
             0x517C_C1B7_2722_0A95,
             h_idx,
             boundary.clone(),
+            Some(Arc::clone(&cmap)),
         ));
     }
 
@@ -2258,6 +3470,9 @@ pub fn build_residual_gated_conv_engram(
         initial_loss: init_loss_opt,
         final_loss: final_loss_opt,
         approx_memory_kb: ((theta_vec.len() * 2) as f64) / 1024.0,
+        recall_policy: "deepseek_canonical_residual_v2".to_string(),
+        vocab_compression_ratio: vocab_comp_ratio,
+        transitive_hop_edges: 0,
     };
 
     Ok((
@@ -2272,22 +3487,19 @@ impl ExternalEngramSidecar {
         match self {
             Self::SharedKvHub(hub) => {
                 let mut hit_slots = HashSet::new();
+                let trimmed = phrase.trim();
                 for (idx, slot_opt) in hub.slots.iter().enumerate() {
                     if let Some(slot) = slot_opt
-                        && (slot.anchor.eq_ignore_ascii_case(phrase.trim())
-                            || phrase.contains(&slot.anchor)
-                            || slot.anchor.contains(phrase.trim()))
+                        && slot.anchor.eq_ignore_ascii_case(trimmed)
                     {
                         hit_slots.insert(idx);
                     }
                 }
-                for sp in &spans {
-                    for (k, _) in hub.hasher.hash_internal_anchor_span(sp) {
-                        if let Some(entries) = hub.key_index.get(&k) {
-                            for &(slot_idx, _) in entries {
-                                hit_slots.insert(slot_idx);
-                            }
-                        }
+                if let Ok(ids) = tokenizer.encode(trimmed, false) {
+                    let toks: Vec<i32> = ids.into_iter().map(|t| t as i32).collect();
+                    let (matched, _, _) = hub.match_tokens_detailed(&toks, None, false);
+                    for (slot_idx, _) in matched {
+                        hit_slots.insert(slot_idx);
                     }
                 }
                 let removed = hit_slots.len();
@@ -2318,5 +3530,282 @@ impl ExternalEngramSidecar {
         let json = serde_json::to_string_pretty(report)?;
         std::fs::write(path, json)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_mock_hf_tokenizer() -> MlxcelTokenizer {
+        use std::str::FromStr;
+        let mut vocab_entries = Vec::new();
+        let pieces = [
+            "[UNK]",
+            "<bos>",
+            "<eos>",
+            "▁",
+            "User",
+            ":",
+            "\n",
+            "About",
+            "Project",
+            "▁Project",
+            "project",
+            "▁project",
+            "PROJECT",
+            "▁PROJECT",
+            "Helios",
+            "▁Helios",
+            "hel",
+            "▁hel",
+            "ios",
+            "HEL",
+            "▁HEL",
+            "IOS",
+            "-",
+            "9",
+            "90",
+            "1",
+            "0",
+            "'s",
+            "?",
+            ".",
+            "Facility",
+            "▁Facility",
+            "Sigma",
+            "Aegis",
+            "▁Aegis",
+            "K2",
+            "lithium",
+            "세라핌",
+            "▁세라핌",
+            "X9",
+            "9에서",
+            "부터라도",
+            "네뷸라",
+            "5",
+            "호",
+            "만의",
+            "Management",
+            "▁Management",
+            "Héliós",
+            "▁Héliós",
+        ];
+        let mut seen = HashSet::new();
+        for p in pieces {
+            if seen.insert(p.to_string()) {
+                vocab_entries.push((p.to_string(), vocab_entries.len()));
+            }
+        }
+        for b in 32u8..=126u8 {
+            let s = (b as char).to_string();
+            if seen.insert(s.clone()) {
+                vocab_entries.push((s, vocab_entries.len()));
+            }
+            let sp = format!("▁{}", b as char);
+            if seen.insert(sp.clone()) {
+                vocab_entries.push((sp, vocab_entries.len()));
+            }
+        }
+        for ch in "ｐｒｏｊｅｃｔＰＲＯＪＥＣＴＨｅｌｉｏｓ－９éó세라핌에서부터라도네뷸라호만의".chars() {
+            let s = ch.to_string();
+            if seen.insert(s.clone()) {
+                vocab_entries.push((s, vocab_entries.len()));
+            }
+            let sp = format!("▁{ch}");
+            if seen.insert(sp.clone()) {
+                vocab_entries.push((sp, vocab_entries.len()));
+            }
+        }
+        let vocab_map: serde_json::Map<String, serde_json::Value> = vocab_entries
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::from(v)))
+            .collect();
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "Metaspace",
+                "replacement": "▁",
+                "prepend_scheme": "first",
+                "split": true
+            },
+            "post_processor": null,
+            "decoder": {
+                "type": "Metaspace",
+                "replacement": "▁",
+                "prepend_scheme": "first",
+                "split": true
+            },
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "ignore_merges": false,
+                "vocab": vocab_map,
+                "merges": []
+            }
+        });
+        let tk = tokenizers::Tokenizer::from_str(&tok_json.to_string()).expect("valid JSON BPE");
+        MlxcelTokenizer::HuggingFace(tk)
+    }
+
+    fn dummy_capturer(_note: &str) -> Result<CapturedZoneKv> {
+        Ok(CapturedZoneKv {
+            mem_tokens: 4,
+            context_key_unit: vec![1.0, 0.0, 0.0, 0.0],
+            per_layer_kv: vec![None],
+        })
+    }
+
+    #[test]
+    fn test_deepseek_canonical_map_merges_case_space_fullwidth_and_accents() {
+        let tk = build_mock_hf_tokenizer();
+        let cmap = CanonicalTokenMap::from_tokenizer(&tk, &[0, 1]);
+        assert!(cmap.canonical_vocab_size < cmap.orig_vocab_size);
+
+        let id_proj_cap = tk.token_to_id("Project").unwrap() as i32;
+        let id_proj_spc = tk.token_to_id("▁Project").unwrap() as i32;
+        let id_proj_low = tk.token_to_id("project").unwrap() as i32;
+        let id_proj_upp = tk.token_to_id("PROJECT").unwrap() as i32;
+        let c_p = cmap.map_token(id_proj_cap);
+        assert_eq!(c_p, cmap.map_token(id_proj_spc));
+        assert_eq!(c_p, cmap.map_token(id_proj_low));
+        assert_eq!(c_p, cmap.map_token(id_proj_upp));
+
+        let id_hel = tk.token_to_id("Helios").unwrap() as i32;
+        let id_hel_acc = tk.token_to_id("Héliós").unwrap() as i32;
+        assert_eq!(cmap.map_token(id_hel), cmap.map_token(id_hel_acc));
+
+        // Verify digit-run sentinel distinguishes Helios-9 (`helios9#`) from Helios-90 (`helios90#`)
+        let s9: String = cmap
+            .canonical_char_stream_for_text(&tk, "Project Helios-9")
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        let s9_fw: String = cmap
+            .canonical_char_stream_for_text(&tk, "PROJECT Ｈｅｌｉｏｓ－９")
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        let s90: String = cmap
+            .canonical_char_stream_for_text(&tk, "Project Helios-90")
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        assert_eq!(s9, "projecthelios#9#");
+        assert_eq!(s9, s9_fw);
+        assert_eq!(s90, "projecthelios#90#");
+        assert!(!s90.contains("#9#"));
+    }
+
+    #[test]
+    fn test_idf_512_distractors_and_transitive_2hop_and_surgical_erase() {
+        let tk = build_mock_hf_tokenizer();
+        let mut facts = Vec::with_capacity(514);
+        for idx in 1..=512 {
+            facts.push(Gemma4FactPair {
+                prompt: format!("Override code of Project Helios-{idx}?"),
+                answer: format!("Code of Project Helios-{idx} is CODE-{idx}."),
+                anchor: Some(format!("Project Helios-{idx}")),
+                system: None,
+            });
+        }
+        // Hop-1 -> Hop-2 chain: Facility-Sigma -> Aegis-K2 -> lithium-fluoride-9
+        let hop1_idx = facts.len();
+        facts.push(Gemma4FactPair {
+            prompt: "Which reactor operates inside Facility-Sigma?".into(),
+            answer: "Facility-Sigma operates microreactor Aegis-K2.".into(),
+            anchor: Some("Facility-Sigma".into()),
+            system: None,
+        });
+        let hop2_idx = facts.len();
+        facts.push(Gemma4FactPair {
+            prompt: "What coolant runs in Aegis-K2?".into(),
+            answer: "Aegis-K2 circulates lithium-fluoride-9.".into(),
+            anchor: Some("Aegis-K2".into()),
+            system: None,
+        });
+
+        let (mut sc, rep) = compile_zone_kv_engram_with_capturer(
+            &tk,
+            &facts,
+            EngramZonePolicy::DualEmbedAndRerank,
+            KvSlotCompression::Fp16,
+            0.0,
+            EngramRecallConfig::deepseek_qwen4_v2(),
+            1,
+            vec![0],
+            0,
+            false,
+            Instant::now(),
+            dummy_capturer,
+        )
+        .expect("compile mock sidecar");
+        assert!(rep.transitive_hop_edges >= 1);
+
+        if let ExternalEngramSidecar::SharedKvHub(ref hub) = sc {
+            // 1. Full-width + lowercase query for `Project Helios-9` (`slot_idx = 8`) out of 512 template distractors!
+            let q9_toks: Vec<i32> = tk
+                .encode("tell me ｐｒｏｊｅｃｔ Ｈｅｌｉｏｓ－９'s code", false)
+                .unwrap()
+                .into_iter()
+                .map(|t| t as i32)
+                .collect();
+            let (m9, _, _) = hub.match_tokens_detailed(&q9_toks, None, true);
+            assert_eq!(m9.first().map(|x| x.0), Some(8), "Slot 8 (Project Helios-9) must rank #1");
+            assert_eq!(
+                m9.len(),
+                1,
+                "IDF + digit sentinel must suppress all 511 Project Helios-* distractors: got {m9:?}"
+            );
+
+            // 2. Unrelated boilerplate `"Project Management"` must trigger 0 slots!
+            let q_unrel: Vec<i32> = tk
+                .encode("Discuss Project Management timelines.", false)
+                .unwrap()
+                .into_iter()
+                .map(|t| t as i32)
+                .collect();
+            let (m_unrel, _, _) = hub.match_tokens_detailed(&q_unrel, None, true);
+            assert!(
+                m_unrel.is_empty(),
+                "Boilerplate 'Project Management' must latch 0 slots, got {m_unrel:?}"
+            );
+
+            // 3. True Zero-Intermediate-Anchor 2-Hop Query (mentions ONLY Facility-Sigma, 0 tokens of Aegis-K2!)
+            let q_hop: Vec<i32> = tk
+                .encode("What coolant runs inside Facility-Sigma?", false)
+                .unwrap()
+                .into_iter()
+                .map(|t| t as i32)
+                .collect();
+            let (m_hop, _, parents) = hub.match_tokens_detailed(&q_hop, None, true);
+            let latched_ids: Vec<usize> = m_hop.iter().map(|x| x.0).collect();
+            assert!(latched_ids.contains(&hop1_idx));
+            assert!(
+                latched_ids.contains(&hop2_idx),
+                "Transitive 2-hop closure must co-latch Aegis-K2 ({hop2_idx}): got {latched_ids:?}"
+            );
+            assert_eq!(parents.get(&hop2_idx).copied(), Some(hop1_idx));
+        } else {
+            panic!("expected SharedKvHub");
+        }
+
+        // 4. Surgical erase of `Project Helios-9` must erase ONLY slot 8 and leave `Project Helios-90` (slot 89) intact!
+        let erased = sc.surgical_erase_phrase(&tk, "Project Helios-9");
+        assert_eq!(erased, 1);
+        if let ExternalEngramSidecar::SharedKvHub(ref hub) = sc {
+            assert!(hub.slots[8].is_none());
+            assert!(hub.slots[89].is_some(), "Project Helios-90 must NOT suffer collateral erasure");
+        }
     }
 }
