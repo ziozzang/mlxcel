@@ -326,6 +326,16 @@ impl Kanana2OAttention {
         };
 
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
+        let (cache_k, cache_v) = if crate::special::external_engram::current_layer_has_active_kv() {
+            crate::special::external_engram::maybe_prepend_layer_kv_current(
+                x,
+                cache_k,
+                cache_v,
+                &|k_raw, neg_off| self.rotate_keys_at_offset(k_raw, neg_off),
+            )
+        } else {
+            (cache_k, cache_v)
+        };
         let attn_out = if mask.is_none() {
             mlxcel_core::causal_attention(
                 &q,
@@ -355,6 +365,49 @@ impl Kanana2OAttention {
         let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);
         let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.num_heads * self.head_dim]);
         self.o_proj.forward(&attn_out)
+    }
+
+    fn rotate_keys_at_offset(&self, k_unrot: &MlxArray, offset: i32) -> UniquePtr<MlxArray> {
+        match self.rope_freqs.as_ref() {
+            Some(freqs) => {
+                let k_scaled;
+                let k_in: &MlxArray = if self.rope_mscale != 1.0 {
+                    k_scaled = mlxcel_core::multiply_scalar(k_unrot, self.rope_mscale);
+                    &k_scaled
+                } else {
+                    k_unrot
+                };
+                crate::special::external_engram::pure_rope_half_rotate_with_freqs(
+                    k_in,
+                    self.head_dim,
+                    self.rope_scale,
+                    offset,
+                    freqs,
+                )
+            }
+            None => crate::special::external_engram::pure_rope_half_rotate(
+                k_unrot,
+                self.head_dim,
+                self.rope_theta,
+                self.rope_scale,
+                false,
+                offset,
+            ),
+        }
+    }
+
+    fn project_unrotated_kv(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let shape = mlxcel_core::array_shape(x);
+        let (b, l) = (shape[0], shape[1]);
+        let k = self.k_proj.forward(x);
+        let v = self.v_proj.forward(x);
+        let k = mlxcel_core::reshape(&k, &[b, l, self.num_kv_heads, self.head_dim]);
+        let v = mlxcel_core::reshape(&v, &[b, l, self.num_kv_heads, self.head_dim]);
+        let k = self.k_norm.forward(&k);
+        (
+            mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]),
+            mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]),
+        )
     }
 
     fn from_weights(
@@ -555,6 +608,9 @@ impl Kanana2OTextModel {
         mask: Option<&MlxArray>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        if input_embeddings.is_none() && crate::special::external_engram::is_external_engram_active() {
+            crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
+        }
         let mut h = match input_embeddings {
             Some(embeds) => mlxcel_core::copy(embeds),
             None => self.embed_tokens.forward(input_ids),
@@ -576,6 +632,9 @@ impl Kanana2OTextModel {
         for (visit_idx, &phys_idx) in visits.iter().enumerate() {
             let _layer_guard =
                 crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n_layers);
+            if let Some(ext_h) = crate::special::external_engram::maybe_apply_residual_hook(phys_idx, &h) {
+                h = ext_h;
+            }
             h = self.layers[phys_idx].forward(&h, &mut caches[visit_idx], mask);
             if let Some(ref mut mhc) = mhc_state {
                 h = mhc.after_visit(visit_idx, h);
@@ -591,6 +650,91 @@ impl Kanana2OTextModel {
             return mlxcel_core::zeros(&[1, 1, 1], mlxcel_core::dtype::FLOAT32);
         }
         self.lm_head.forward(&h)
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn capture_selected_kv_layers_unrotated(
+        &self,
+        input_ids: &MlxArray,
+        active_layers: &[usize],
+        gate_layer: usize,
+        drop_first_token: bool,
+    ) -> crate::special::external_engram::CapturedZoneKv {
+        let n_layers = self.layers.len();
+        let max_needed = active_layers
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(gate_layer)
+            .min(n_layers.saturating_sub(1));
+        let mut h = self.embed_tokens.forward(input_ids);
+        let shape = mlxcel_core::array_shape(&h);
+        let total_len = shape[1];
+        let start_tok = if drop_first_token && total_len > 1 { 1 } else { 0 };
+        let m_len = (total_len - start_tok).max(1);
+        let h_dim = shape[2];
+        let mut caches = Kanana2OTextWrapper::build_layer_state(self);
+        let mut per_layer_kv: Vec<
+            Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        > = (0..n_layers).map(|_| None).collect();
+        let mut ctx_unit = Vec::new();
+
+        for i in 0..=max_needed {
+            let layer = &self.layers[i];
+            let want_kv = active_layers.contains(&i);
+            let want_gate = i == gate_layer;
+            if want_kv || want_gate {
+                let h_norm = layer.input_layernorm.forward(&h);
+                if want_gate {
+                    let span = mlxcel_core::slice(&h_norm, &[0, start_tok, 0], &[1, total_len, h_dim]);
+                    let hf = mlxcel_core::astype(&span, mlxcel_core::dtype::FLOAT32);
+                    let hm = mlxcel_core::mean_axis(&hf, 1, false);
+                    mlxcel_core::eval(&hm);
+                    let mut v = mlxcel_core::utils::array_to_vec_f32(&hm);
+                    let norm = v
+                        .iter()
+                        .map(|&x| (x as f64) * (x as f64))
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-12);
+                    for x in &mut v {
+                        *x = ((*x as f64) / norm) as f32;
+                    }
+                    ctx_unit = v;
+                }
+                if want_kv {
+                    let (ku_full, vu_full) = layer.self_attn.project_unrotated_kv(&h_norm);
+                    let ks = mlxcel_core::array_shape(&ku_full);
+                    let ku = mlxcel_core::slice(
+                        &ku_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let vu = mlxcel_core::slice(
+                        &vu_full,
+                        &[0, 0, start_tok, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let kp = layer.self_attn.rotate_keys_at_offset(&ku, -m_len);
+                    mlxcel_core::eval(&ku);
+                    mlxcel_core::eval(&kp);
+                    mlxcel_core::eval(&vu);
+                    per_layer_kv[i] = Some((ku, kp, vu));
+                }
+            }
+            if i < max_needed {
+                h = layer.forward(&h, &mut caches[i], None);
+            }
+        }
+        crate::special::external_engram::CapturedZoneKv {
+            mem_tokens: m_len,
+            context_key_unit: ctx_unit,
+            per_layer_kv,
+        }
     }
 
     pub fn from_weights(
@@ -750,6 +894,10 @@ pub struct Kanana2OTextWrapper {
 }
 
 impl Kanana2OTextWrapper {
+    pub fn inner_text_model(&self) -> &Kanana2OTextModel {
+        &self.model
+    }
+
     pub fn new(model: Kanana2OTextModel) -> Self {
         let fallback = RefCell::new(Self::build_layer_state(&model));
         Self { model, fallback }

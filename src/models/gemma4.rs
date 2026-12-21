@@ -448,7 +448,7 @@ impl TextConfig {
             })
     }
 
-    fn first_kv_shared_layer_idx(&self) -> usize {
+    pub(crate) fn first_kv_shared_layer_idx(&self) -> usize {
         self.num_hidden_layers
             .saturating_sub(self.num_kv_shared_layers)
     }
@@ -740,12 +740,204 @@ impl RMSNormNoScale {
     }
 
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        if crate::special::ple_trainer::is_autograd_active() {
+            let in_dtype = mlxcel_core::array_dtype(x);
+            let xf = mlxcel_core::astype(x, mlxcel_core::dtype::FLOAT32);
+            let mean_sq = mlxcel_core::mean_axis(&mlxcel_core::square(&xf), -1, true);
+            let eps = mlxcel_core::full_f32(&[1], self.eps, mlxcel_core::dtype::FLOAT32);
+            let inv = mlxcel_core::rsqrt(&mlxcel_core::add(&mean_sq, &eps));
+            return mlxcel_core::astype(&mlxcel_core::multiply(&xf, &inv), in_dtype);
+        }
         mlxcel_core::fast_rms_norm_no_weight(x, self.eps)
     }
 
     pub(crate) fn eps(&self) -> f32 {
         self.eps
     }
+}
+
+#[inline]
+fn gemma4_rms_norm(norm: &RMSNorm, x: &MlxArray) -> UniquePtr<MlxArray> {
+    if crate::special::ple_trainer::is_autograd_active() {
+        mlxcel_core::layers::rms_norm_round_once(x, &norm.weight, norm.eps)
+    } else {
+        norm.forward(x)
+    }
+}
+
+/// Pure-MLX differentiable `gelu_tanh_approx(gate) * up` used only when `is_autograd_active()`.
+fn differentiable_geglu_approx(gate: &MlxArray, up: &MlxArray) -> UniquePtr<MlxArray> {
+    let out_dtype = mlxcel_core::array_dtype(up);
+    let g = mlxcel_core::astype(gate, mlxcel_core::dtype::FLOAT32);
+    let u = mlxcel_core::astype(up, mlxcel_core::dtype::FLOAT32);
+    let g2 = mlxcel_core::multiply(&g, &g);
+    let g3 = mlxcel_core::multiply(&g2, &g);
+    let inner = mlxcel_core::multiply_scalar(
+        &mlxcel_core::add(&g, &mlxcel_core::multiply_scalar(&g3, 0.044715)),
+        0.797_884_6,
+    );
+    let one = mlxcel_core::full_f32(&[1], 1.0, mlxcel_core::dtype::FLOAT32);
+    let act = mlxcel_core::multiply(
+        &mlxcel_core::multiply_scalar(&g, 0.5),
+        &mlxcel_core::add(&one, &mlxcel_core::tanh(&inner)),
+    );
+    mlxcel_core::astype(&mlxcel_core::multiply(&act, &u), out_dtype)
+}
+
+/// Pure-MLX differentiable logit softcapping `tanh(clip(scores / cap, -20, 20)) * cap`.
+fn differentiable_softcap(scores: &MlxArray, cap: f32) -> UniquePtr<MlxArray> {
+    if cap <= 0.0 {
+        return mlxcel_core::copy(scores);
+    }
+    let out_dtype = mlxcel_core::array_dtype(scores);
+    let s = mlxcel_core::astype(scores, mlxcel_core::dtype::FLOAT32);
+    let scaled = mlxcel_core::multiply_scalar(&s, 1.0 / cap);
+    let lo = mlxcel_core::full_f32(&[1], -20.0, mlxcel_core::dtype::FLOAT32);
+    let hi = mlxcel_core::full_f32(&[1], 20.0, mlxcel_core::dtype::FLOAT32);
+    let clipped = mlxcel_core::minimum(&mlxcel_core::maximum(&scaled, &lo), &hi);
+    let capped = mlxcel_core::multiply_scalar(&mlxcel_core::tanh(&clipped), cap);
+    mlxcel_core::astype(&capped, out_dtype)
+}
+
+/// Pure-MLX differentiable RoPE matching both Gemma-4 `ProportionalRoPE` (full-head pairing with
+/// `inf`-frequency non-rotated tail) and `DefaultRoPE` (`rope_dims` prefix rotation).
+fn differentiable_gemma4_rope(
+    x: &MlxArray,
+    head_dim: i32,
+    rope_dims: i32,
+    partial_rotary_factor: f32,
+    theta: f32,
+    proportional: bool,
+    offset: i32,
+) -> UniquePtr<MlxArray> {
+    let shape = mlxcel_core::array_shape(x);
+    let (b, h, l, d) = (shape[0], shape[1], shape[2], shape[3]);
+    let in_dtype = mlxcel_core::array_dtype(x);
+
+    let (span, inv_freqs): (i32, Vec<f32>) = if proportional {
+        let half = head_dim / 2;
+        let rope_angles = ((partial_rotary_factor as f64) * (head_dim as f64) / 2.0)
+            .floor() as i32;
+        let rope_angles = rope_angles.clamp(0, half);
+        if rope_angles <= 0 {
+            return mlxcel_core::copy(x);
+        }
+        let mut inv = Vec::with_capacity(half as usize);
+        for i in 0..rope_angles {
+            let exp = (2 * i) as f32 / (head_dim as f32);
+            inv.push(theta.powf(-exp));
+        }
+        inv.resize(half as usize, 0.0f32);
+        (head_dim, inv)
+    } else {
+        let span = rope_dims.clamp(0, d) & !1;
+        if span <= 0 {
+            return mlxcel_core::copy(x);
+        }
+        let half = span / 2;
+        let mut inv = Vec::with_capacity(half as usize);
+        for i in 0..half {
+            let exp = (2 * i) as f32 / (span as f32);
+            inv.push(theta.powf(-exp));
+        }
+        (span, inv)
+    };
+
+    let half = span / 2;
+    let pos_vec: Vec<f32> = (0..l).map(|p| (offset + p) as f32).collect();
+    let pos_arr = mlxcel_core::from_slice_f32(&pos_vec, &[1, 1, l, 1]);
+    let inv_arr = mlxcel_core::from_slice_f32(&inv_freqs, &[1, 1, 1, half]);
+    let angles = mlxcel_core::multiply(&pos_arr, &inv_arr);
+    let cos = mlxcel_core::cos(&angles);
+    let sin = mlxcel_core::sin(&angles);
+
+    let xf = mlxcel_core::astype(x, mlxcel_core::dtype::FLOAT32);
+    let left = mlxcel_core::slice(&xf, &[0, 0, 0, 0], &[b, h, l, half]);
+    let right = mlxcel_core::slice(&xf, &[0, 0, 0, half], &[b, h, l, span]);
+    let rot_left = mlxcel_core::subtract(
+        &mlxcel_core::multiply(&left, &cos),
+        &mlxcel_core::multiply(&right, &sin),
+    );
+    let rot_right = mlxcel_core::add(
+        &mlxcel_core::multiply(&right, &cos),
+        &mlxcel_core::multiply(&left, &sin),
+    );
+    let rotated = mlxcel_core::concatenate(&rot_left, &rot_right, -1);
+    let full = if span < d {
+        let tail = mlxcel_core::slice(&xf, &[0, 0, 0, span], &[b, h, l, d]);
+        mlxcel_core::concatenate(&rotated, &tail, -1)
+    } else {
+        rotated
+    };
+    mlxcel_core::astype(&full, in_dtype)
+}
+
+/// Pure-MLX differentiable causal + sliding-window GQA SDPA in `FLOAT32`.
+fn differentiable_gemma4_sdpa(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    scale: f32,
+    window_size: i32,
+) -> UniquePtr<MlxArray> {
+    let q_dtype = mlxcel_core::array_dtype(q);
+    let q_shape = mlxcel_core::array_shape(q);
+    let k_shape = mlxcel_core::array_shape(k);
+    let (b, h_q, l_q, d) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (h_kv, l_k) = (k_shape[1], k_shape[2]);
+
+    let q_f32 = mlxcel_core::astype(q, mlxcel_core::dtype::FLOAT32);
+    let mut k_f32 = mlxcel_core::astype(k, mlxcel_core::dtype::FLOAT32);
+    let mut v_f32 = mlxcel_core::astype(v, mlxcel_core::dtype::FLOAT32);
+    if h_q != h_kv {
+        let rep = h_q / h_kv;
+        k_f32 = mlxcel_core::reshape(
+            &mlxcel_core::broadcast_to(
+                &mlxcel_core::expand_dims(&k_f32, 2),
+                &[b, h_kv, rep, l_k, d],
+            ),
+            &[b, h_q, l_k, d],
+        );
+        v_f32 = mlxcel_core::reshape(
+            &mlxcel_core::broadcast_to(
+                &mlxcel_core::expand_dims(&v_f32, 2),
+                &[b, h_q / rep, rep, l_k, d],
+            ),
+            &[b, h_q, l_k, d],
+        );
+    }
+
+    let k_t = mlxcel_core::transpose_axes(&k_f32, &[0, 1, 3, 2]);
+    let scores = mlxcel_core::multiply_scalar(&mlxcel_core::matmul(&q_f32, &k_t), scale);
+    let scores = if l_q > 1 || (window_size > 0 && l_k > window_size) {
+        let q_offset = (l_k - l_q).max(0);
+        let row_idx = mlxcel_core::reshape(
+            &mlxcel_core::arange_i32(q_offset, q_offset + l_q, 1),
+            &[1, 1, l_q, 1],
+        );
+        let col_idx =
+            mlxcel_core::reshape(&mlxcel_core::arange_i32(0, l_k, 1), &[1, 1, 1, l_k]);
+        let future = mlxcel_core::greater(&col_idx, &row_idx);
+        let masked = if window_size > 0 && l_k > window_size {
+            let min_col = mlxcel_core::subtract(
+                &row_idx,
+                &mlxcel_core::full_f32(&[1], (window_size - 1) as f32, mlxcel_core::dtype::INT32),
+            );
+            let too_old = mlxcel_core::less(&col_idx, &min_col);
+            mlxcel_core::logical_or(&future, &too_old)
+        } else {
+            future
+        };
+        let neg_inf = mlxcel_core::full_f32(&[1], -1e9, mlxcel_core::dtype::FLOAT32);
+        let zero = mlxcel_core::full_f32(&[1], 0.0, mlxcel_core::dtype::FLOAT32);
+        let mask_arr = mlxcel_core::where_cond(&masked, &neg_inf, &zero);
+        mlxcel_core::add(&scores, &mask_arr)
+    } else {
+        scores
+    };
+    let probs = mlxcel_core::softmax(&scores, -1);
+    let out = mlxcel_core::matmul(&probs, &v_f32);
+    mlxcel_core::astype(&out, q_dtype)
 }
 
 struct SwitchGeGLU {
@@ -1165,6 +1357,12 @@ fn dense_mlp_scaled_fused_path_eligible(
 
 impl MLP {
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        if crate::special::ple_trainer::is_autograd_active() {
+            let gate = self.gate_proj.forward(x);
+            let up = self.up_proj.forward(x);
+            let hidden = differentiable_geglu_approx(&gate, &up);
+            return self.down_proj.forward(&hidden);
+        }
         // Dense quantized MLP with a shared gate/up/down quant layout uses the
         // fused gate/up/gelu/down C++ path. When the projections carry a native
         // NVFP4 `weight_scale_2` sidecar (issue #693/#697), the fused scaled
@@ -2356,6 +2554,62 @@ impl Attention {
     /// the row's own logical positions to keep B = 1 relative RoPE distances.
     /// B and L are tiny on that path (opt-in verify blocks), so the per-row
     /// slice/rotate/concat loop is cheap relative to the layer matmuls.
+    /// Pure-MLX float32 RoPE rotation supporting arbitrary (including negative `-M`) offsets,
+    /// used by `ExternalEngramSidecar::SharedKvHub` to pre-rotate external KV memory slots.
+    pub(crate) fn rotate_keys_at_offset(&self, k_unrot: &MlxArray, offset: i32) -> UniquePtr<MlxArray> {
+        differentiable_gemma4_rope(
+            k_unrot,
+            self.head_dim,
+            self.rope_dims,
+            self.proportional_partial_rotary_factor,
+            self.rope_theta,
+            self.proportional_rope_freqs.is_some(),
+            offset,
+        )
+    }
+
+    /// Project un-rotated post-`k_norm` `[B, H_kv, L, D]` keys and post-`v_norm` `[B, H_kv, L, D]` values.
+    pub(crate) fn project_unrotated_kv(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let shape = mlxcel_core::array_shape(x);
+        let (b, l) = (shape[0], shape[1]);
+        let (raw_keys, raw_values) = match &self.projection {
+            AttentionProjection::Fused(proj) => {
+                let (_, k, v) = proj.forward_rows(x, fused_qkv_min_rows());
+                (k, Some(v))
+            }
+            AttentionProjection::Separate { k_proj, v_proj, .. } => {
+                let rk = k_proj.forward(x);
+                let rv = if self.use_k_eq_v {
+                    None
+                } else {
+                    Some(
+                        v_proj
+                            .as_ref()
+                            .expect("Gemma4 attention expected v_proj")
+                            .forward(x),
+                    )
+                };
+                (rk, rv)
+            }
+            AttentionProjection::KvShared { .. } => {
+                unreachable!("project_unrotated_kv called on KV-shared layer")
+            }
+        };
+        let k_norm = self.k_norm.as_ref().expect("k_norm required");
+        let k_4d = mlxcel_core::reshape(&raw_keys, &[b, l, self.n_kv_heads, self.head_dim]);
+        let k_normed = k_norm.forward(&k_4d);
+        let keys_unrot = mlxcel_core::transpose_axes(&k_normed, &[0, 2, 1, 3]);
+
+        let raw_v_ref = raw_values
+            .as_ref()
+            .map(|v| v.as_ref().unwrap())
+            .unwrap_or_else(|| raw_keys.as_ref().unwrap());
+        let v_4d = mlxcel_core::reshape(raw_v_ref, &[b, l, self.n_kv_heads, self.head_dim]);
+        let v_normed = self.v_norm.forward(&v_4d);
+        let values = mlxcel_core::transpose_axes(&v_normed, &[0, 2, 1, 3]);
+        (keys_unrot, values)
+    }
+
     fn apply_rope_per_row(&self, x: &MlxArray, offsets: &[i32]) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         debug_assert_eq!(shape.len(), 4, "rope input must be [B, H, L, D]");
@@ -2616,7 +2870,8 @@ impl Attention {
         // The uniform path's head norms and rotation in two launches where
         // the kernel runs (CUDA): q in one, k and v in the other, written in
         // the `[B, H, L, D]` layout the cache and attention take.
-        let fused_heads = if !row_rope && tree_positions.is_none() && rope_offsets.is_none() {
+        let autograd = crate::special::ple_trainer::is_autograd_active();
+        let fused_heads = if !autograd && !row_rope && tree_positions.is_none() && rope_offsets.is_none() {
             self.fused_uniform_heads(x, &q_proj_out, fused_kv.as_ref(), b, offset)
         } else {
             None
@@ -2625,7 +2880,20 @@ impl Attention {
             Some((q, k, v)) => (Some(q), Some((k, v))),
             None => (None, None),
         };
-        let queries = if let Some(queries) = fused_queries {
+        let queries = if autograd {
+            let q = mlxcel_core::reshape(&q_proj_out, &[b, l, self.n_heads, self.head_dim]);
+            let q = gemma4_rms_norm(&self.q_norm, &q);
+            let q = mlxcel_core::transpose_axes(&q, &[0, 2, 1, 3]);
+            differentiable_gemma4_rope(
+                &q,
+                self.head_dim,
+                self.rope_dims,
+                self.proportional_partial_rotary_factor,
+                self.rope_theta,
+                self.proportional_rope_freqs.is_some(),
+                offset,
+            )
+        } else if let Some(queries) = fused_queries {
             queries
         } else if row_rope {
             self.head_rows_like_decode(&q_proj_out, &self.q_norm, self.n_heads, offset)
@@ -2723,7 +2991,9 @@ impl Attention {
                 row_rope,
             ),
         };
-        if l == 1
+        if !autograd
+            && !crate::special::external_engram::current_layer_has_active_kv()
+            && l == 1
             && mask.is_none()
             && !mtp_verify
             && !self.store_full_length_kv
@@ -2732,7 +3002,21 @@ impl Attention {
             let attn_out = cache.attend_single_decode(&queries, new_keys, new_values, self.scale);
             return (self.project_output(&attn_out, b, l), None);
         }
-        let (keys, values) = cache.update_and_fetch(new_keys, new_values);
+        let (keys, values) = if autograd {
+            (new_keys, new_values)
+        } else {
+            cache.update_and_fetch(new_keys, new_values)
+        };
+        let (keys, values) = if !autograd && crate::special::external_engram::is_external_engram_kv_active() {
+            crate::special::external_engram::maybe_prepend_layer_kv_current(
+                x,
+                keys,
+                values,
+                &|k_raw, neg_off| self.rotate_keys_at_offset(k_raw, neg_off),
+            )
+        } else {
+            (keys, values)
+        };
         let attn_out = self.attend(&queries, &keys, &values, mask, mtp_verify, ring_cursor);
         let stored = if self.store_full_length_kv {
             Some((keys, values))
@@ -2752,6 +3036,15 @@ impl Attention {
         mtp_verify: bool,
         ring_cursor: Option<i32>,
     ) -> UniquePtr<MlxArray> {
+        if crate::special::ple_trainer::is_autograd_active() {
+            return differentiable_gemma4_sdpa(
+                queries,
+                keys,
+                values,
+                self.scale,
+                self.window_size,
+            );
+        }
         let query_len = mlxcel_core::array_shape(queries)[2];
         let local_mask = trim_mask_to_keys(mask, keys, query_len);
         // Row-wise MTP verify (31B and 12B; see
@@ -2926,7 +3219,20 @@ impl Attention {
             .k_norm
             .as_ref()
             .expect("k_norm must be Some for non-KV-shared layers");
-        let keys = if row_rope {
+        let keys = if crate::special::ple_trainer::is_autograd_active() {
+            let k = mlxcel_core::reshape(&raw_keys, &[b, l, self.n_kv_heads, self.head_dim]);
+            let k = gemma4_rms_norm(k_norm, &k);
+            let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
+            differentiable_gemma4_rope(
+                &k,
+                self.head_dim,
+                self.rope_dims,
+                self.proportional_partial_rotary_factor,
+                self.rope_theta,
+                self.proportional_rope_freqs.is_some(),
+                offset,
+            )
+        } else if row_rope {
             self.head_rows_like_decode(&raw_keys, k_norm, self.n_kv_heads, offset)
         } else if let Some(positions) = tree_positions {
             if let Some(ref freqs) = self.proportional_rope_freqs {
@@ -3597,7 +3903,7 @@ impl DecoderLayer {
         // applied this layer's input norm to `x`.
         let h_attn = match normed_input {
             Some(normed) => normed,
-            None => self.input_layernorm.forward(x),
+            None => gemma4_rms_norm(&self.input_layernorm, x),
         };
         timer.tick("input_layernorm", &h_attn);
         let (h_attn, stored_kv) = self.self_attn.forward_mtp(
@@ -3676,7 +3982,9 @@ impl DecoderLayer {
         // norm, add and layer scalar as another (`gemma_norm.cpp`). The
         // per-op timer and probe split is kept on the unfused path, which also
         // serves every other backend and the MoE layers.
-        let fused_ok = self.router.is_none()
+        let autograd = crate::special::ple_trainer::is_autograd_active();
+        let fused_ok = !autograd
+            && self.router.is_none()
             && !timer.enabled
             && !capture_probe
             && !crate::special::rank2_adapter::is_any_hook_active();
@@ -3694,7 +4002,7 @@ impl DecoderLayer {
             let out = self.mlp.forward(&h_norm);
             (after_attn, out)
         } else {
-            let h_attn = self.post_attention_layernorm.forward(h_attn);
+            let h_attn = gemma4_rms_norm(&self.post_attention_layernorm, h_attn);
             let h_attn = if layer_idx != usize::MAX {
                 crate::special::rank2_adapter::apply_active_rank2_site(
                     layer_idx,
@@ -3748,7 +4056,7 @@ impl DecoderLayer {
             return (h, None);
         }
 
-        let ffn_out = self.post_feedforward_layernorm.forward(&ffn_out);
+        let ffn_out = gemma4_rms_norm(&self.post_feedforward_layernorm, &ffn_out);
         let ffn_out = if layer_idx != usize::MAX {
             crate::special::rank2_adapter::apply_active_rank2_site(
                 layer_idx,
@@ -3783,8 +4091,9 @@ impl DecoderLayer {
             // prefill versus the compiled op-at-a-time activation, so
             // multi-token inputs bypass the fused path regardless of the kill
             // switch (issue #698 follow-up).
-            let combined = if let (Some(gate_qw), Some(proj_qw)) =
-                (gate_proj.quantized_weight(), proj.quantized_weight())
+            let combined = if !autograd
+                && let (Some(gate_qw), Some(proj_qw)) =
+                    (gate_proj.quantized_weight(), proj.quantized_weight())
                 && per_layer_input_gate_fused_path_eligible(
                     gate_qw,
                     proj_qw,
@@ -3810,6 +4119,12 @@ impl DecoderLayer {
                         &gate_qw.mode,
                     )
                 }
+            } else if autograd {
+                let gate = gate_proj.forward(&after_ffn);
+                let gated = differentiable_geglu_approx(&gate, per_layer_input);
+                let gate = proj.forward(&gated);
+                let gate = gemma4_rms_norm(post_norm, &gate);
+                mlxcel_core::add(&after_ffn, &gate)
             } else {
                 let gate = gate_proj.forward(&after_ffn);
                 let gated = mlxcel_core::compiled_geglu_approx_activation(&gate, per_layer_input);
@@ -3894,7 +4209,7 @@ impl DecoderLayer {
             trace("MoE combine", &combined);
             combined
         } else {
-            let h_norm = self.pre_feedforward_layernorm.forward(after_attn);
+            let h_norm = gemma4_rms_norm(&self.pre_feedforward_layernorm, after_attn);
             timer.tick("pre_ffn_ln", &h_norm);
             let out = self.mlp.forward(&h_norm);
             timer.tick("mlp", &out);
@@ -3927,7 +4242,7 @@ impl DecoderLayer {
         let after_attn = mlxcel_core::add(x, &h_attn);
 
         let ffn_out = self.ffn_branch(&after_attn, &mut timer, None, false);
-        let ffn_out = self.post_feedforward_layernorm.forward(&ffn_out);
+        let ffn_out = gemma4_rms_norm(&self.post_feedforward_layernorm, &ffn_out);
         let after_ffn = mlxcel_core::add(&after_attn, &ffn_out);
 
         mlxcel_core::multiply(&after_ffn, layer_scalar)
@@ -3954,7 +4269,7 @@ impl DecoderLayer {
         let after_attn = mlxcel_core::add(x, &h_attn);
 
         let ffn_out = self.ffn_branch(&after_attn, &mut timer, None, false);
-        let ffn_out = self.post_feedforward_layernorm.forward(&ffn_out);
+        let ffn_out = gemma4_rms_norm(&self.post_feedforward_layernorm, &ffn_out);
         let after_ffn = mlxcel_core::add(&after_attn, &ffn_out);
 
         mlxcel_core::multiply(&after_ffn, &self.layer_scalar)
@@ -4426,6 +4741,9 @@ impl Gemma4TextModel {
         // merging. Scaling here would double-scale the text tokens and
         // incorrectly scale image/audio features that are already in the
         // language-model embedding space..
+        if input_embeddings.is_none() && crate::special::external_engram::is_external_engram_active() {
+            crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
+        }
         let mut h = if let Some(embeddings) = input_embeddings {
             mlxcel_core::copy(embeddings)
         } else {
@@ -4809,6 +5127,7 @@ impl Gemma4TextModel {
 
         let mut shared_kv_store: HashMap<usize, (UniquePtr<MlxArray>, UniquePtr<MlxArray>, i32)> =
             HashMap::new();
+        let mut shared_kv_prepended: HashMap<usize, i32> = HashMap::new();
 
         // Per-layer profiling: set `MLXCEL_PROFILE_PER_LAYER=1` to dump a
         // `[LAYER xx] type=... ms=...` line to stderr for every layer on
@@ -4853,6 +5172,10 @@ impl Gemma4TextModel {
         for (visit_idx, &i) in visits.iter().enumerate() {
             let _layer_guard =
                 crate::special::rank2_adapter::enter_layer_visit(visit_idx, i, n_layers);
+            if let Some(ext_h) = crate::special::external_engram::maybe_apply_residual_hook(i, &h) {
+                h = ext_h;
+                normed_h = None;
+            }
             let layer = &self.layers[i];
             let mut shared_placeholder = SharedKvCachePlaceholder::default();
             let cache: &mut dyn CacheInterface = match caches[visit_idx].as_interface_opt() {
@@ -4910,10 +5233,28 @@ impl Gemma4TextModel {
                 shared_kv = Some((keys.as_ref().unwrap(), values.as_ref().unwrap()));
             }
 
-            let local_mask = match layer.layer_type.as_str() {
+            let base_local_mask = match layer.layer_type.as_str() {
                 "full_attention" => global_mask.as_ref().map(|m| m.as_ref().unwrap()),
                 _ => sliding_mask.as_ref().map(|m| m.as_ref().unwrap()),
             };
+            let extended_local_mask = if layer.self_attn.is_kv_shared_layer
+                && let Some(ref_idx) = layer.self_attn.kv_shared_layer_index
+                && let Some(&m_ext) = shared_kv_prepended.get(&ref_idx)
+                && m_ext > 0
+                && let Some(bm) = base_local_mask
+            {
+                let ms = mlxcel_core::array_shape(bm);
+                let mut z_shape = ms[..ms.len() - 1].to_vec();
+                z_shape.push(m_ext);
+                let z = mlxcel_core::zeros(&z_shape, mlxcel_core::array_dtype(bm));
+                Some(mlxcel_core::concatenate(&z, bm, -1))
+            } else {
+                None
+            };
+            let local_mask = extended_local_mask
+                .as_ref()
+                .map(|m| m.as_ref().unwrap())
+                .or(base_local_mask);
 
             let layer_input = per_layer_inputs.as_ref().map(|inputs| {
                 slice_layer_input(
@@ -4947,7 +5288,11 @@ impl Gemma4TextModel {
             let next_norm = visits
                 .get(visit_idx + 1)
                 .copied()
-                .filter(|_| mhc_state.is_none() && !crate::special::layer_embed::is_active())
+                .filter(|_| {
+                    mhc_state.is_none()
+                        && !crate::special::layer_embed::is_active()
+                        && !crate::special::external_engram::is_external_engram_active()
+                })
                 .and_then(|next_idx| {
                     let next = self.layers.get(next_idx)?;
                     let trims = !tail_trimmed
@@ -5024,6 +5369,14 @@ impl Gemma4TextModel {
             }
 
             if let Some((keys, values)) = stored_kv {
+                let prepended_m = if crate::special::external_engram::is_external_engram_kv_active_at_layer(i) {
+                    crate::special::external_engram::current_latched_kv_tokens()
+                } else {
+                    0
+                };
+                if prepended_m > 0 {
+                    shared_kv_prepended.insert(i, prepended_m);
+                }
                 shared_kv_store.insert(i, (keys, values, pre_offset));
             }
 
@@ -5098,7 +5451,7 @@ impl Gemma4TextModel {
         );
 
         let shape = mlxcel_core::array_shape(input_ids);
-        mlxcel_core::reshape(
+        let raw_ple = mlxcel_core::reshape(
             &embedded,
             &[
                 shape[0],
@@ -5106,6 +5459,12 @@ impl Gemma4TextModel {
                 self.config.num_hidden_layers as i32,
                 self.config.hidden_size_per_layer_input as i32,
             ],
+        );
+        crate::special::gemma4_ngram_ple::maybe_add_ngram_ple_delta(
+            input_ids,
+            raw_ple,
+            self.config.num_hidden_layers,
+            self.config.hidden_size_per_layer_input,
         )
     }
 
@@ -5130,11 +5489,12 @@ impl Gemma4TextModel {
                 self.config.hidden_size_per_layer_input as i32,
             ],
         );
-        let projected = self
-            .per_layer_projection_norm
-            .as_ref()
-            .expect("Gemma4 per_layer_projection_norm missing")
-            .forward(&projected);
+        let projected = gemma4_rms_norm(
+            self.per_layer_projection_norm
+                .as_ref()
+                .expect("Gemma4 per_layer_projection_norm missing"),
+            &projected,
+        );
 
         if let Some(per_layer_inputs) = per_layer_inputs {
             let sum = mlxcel_core::add(&projected, per_layer_inputs);
@@ -5231,6 +5591,356 @@ impl Gemma4TextModel {
 
     pub(crate) fn make_caches(&self) -> Vec<Cache> {
         self.make_caches_with_modes(None)
+    }
+
+    /// Precompute and materialize the frozen lower trunk (`0..split_layer`) + base projected
+    /// PLE tail (`[B, S, L - split_layer, P]`) + any KV-sharing source slabs produced below
+    /// `split_layer` using fast non-autograd Metal inference kernels.
+    pub(crate) fn precompute_trunk_for_ngram_graft(
+        &self,
+        input_ids: &MlxArray,
+        split_layer: usize,
+    ) -> Gemma4CachedTrunk {
+        let n_layers = self.layers.len();
+        let split = split_layer.min(n_layers);
+        let embeds = self.embed_tokens.forward(input_ids);
+        let mut h =
+            mlxcel_core::multiply_scalar(&embeds, (self.config.hidden_size as f32).sqrt());
+        let shape = mlxcel_core::array_shape(&h);
+        let (b, l) = (shape[0], shape[1]);
+        let ple_dim = self.config.hidden_size_per_layer_input as i32;
+
+        let raw_1gram = self.get_per_layer_inputs(input_ids);
+        let full_proj_ple = self.project_per_layer_inputs(&h, Some(&raw_1gram));
+        let base_proj_ple_tail = mlxcel_core::slice(
+            &full_proj_ple,
+            &[0, 0, split as i32, 0],
+            &[b, l, n_layers as i32, ple_dim],
+        );
+
+        let mut caches = self.make_caches();
+        let (global_mask, sliding_mask) = if l > 1 {
+            text_prefill_masks(
+                self.first_sliding_attention(),
+                &h,
+                &caches,
+                l,
+                self.config.sliding_window as i32,
+            )
+        } else {
+            (None, None)
+        };
+
+        let mut shared_kv_snapshot: HashMap<usize, (UniquePtr<MlxArray>, UniquePtr<MlxArray>)> =
+            HashMap::new();
+        for i in 0..split {
+            let layer = &self.layers[i];
+            let mut shared_placeholder = SharedKvCachePlaceholder::default();
+            let cache: &mut dyn CacheInterface = match caches[i].as_interface_opt() {
+                Some(c) => c,
+                None => &mut shared_placeholder,
+            };
+            let mut shared_kv = None;
+            if layer.self_attn.is_kv_shared_layer
+                && let Some(ref_idx) = layer.self_attn.kv_shared_layer_index
+                && let Some((keys, values)) = shared_kv_snapshot.get(&ref_idx)
+            {
+                shared_kv = Some((keys.as_ref().unwrap(), values.as_ref().unwrap()));
+            }
+            let local_mask = match layer.layer_type.as_str() {
+                "full_attention" => global_mask.as_ref().map(|m| m.as_ref().unwrap()),
+                _ => sliding_mask.as_ref().map(|m| m.as_ref().unwrap()),
+            };
+            let layer_input = slice_layer_input(&full_proj_ple, i as i32, b, l, ple_dim);
+            let (next_h, stored_kv) = layer.forward(
+                &h,
+                local_mask,
+                cache,
+                Some(&layer_input),
+                shared_kv,
+            );
+            h = next_h;
+            if let Some((keys, values)) = stored_kv {
+                mlxcel_core::eval(&keys);
+                mlxcel_core::eval(&values);
+                shared_kv_snapshot.insert(i, (keys, values));
+            }
+        }
+        mlxcel_core::eval(&h);
+        mlxcel_core::eval(&base_proj_ple_tail);
+        Gemma4CachedTrunk {
+            split_layer: split,
+            batch: b,
+            seq_len: l,
+            h_split: h,
+            base_proj_ple_tail,
+            shared_kv_snapshot,
+        }
+    }
+
+    /// Execute ONLY layers `trunk.split_layer..num_layers` during differentiable CachedTrunk VJP.
+    pub(crate) fn forward_tail_from_cached_trunk(
+        &self,
+        trunk: &Gemma4CachedTrunk,
+        tail_per_layer_inputs: &MlxArray,
+    ) -> UniquePtr<MlxArray> {
+        let n_layers = self.layers.len();
+        let b = trunk.batch;
+        let l = trunk.seq_len;
+        let ple_dim = self.config.hidden_size_per_layer_input as i32;
+        let mut h = mlxcel_core::copy(&trunk.h_split);
+        let mut local_shared_kv: HashMap<usize, (UniquePtr<MlxArray>, UniquePtr<MlxArray>)> =
+            HashMap::new();
+
+        for i in trunk.split_layer..n_layers {
+            if let Some(ext_h) = crate::special::external_engram::maybe_apply_residual_hook(i, &h) {
+                h = ext_h;
+            }
+            let layer = &self.layers[i];
+            let mut dummy_cache = SharedKvCachePlaceholder::default();
+            let mut shared_kv = None;
+            if layer.self_attn.is_kv_shared_layer
+                && let Some(ref_idx) = layer.self_attn.kv_shared_layer_index
+            {
+                if let Some((k, v)) = local_shared_kv.get(&ref_idx) {
+                    shared_kv = Some((k.as_ref().unwrap(), v.as_ref().unwrap()));
+                } else if let Some((k, v)) = trunk.shared_kv_snapshot.get(&ref_idx) {
+                    shared_kv = Some((k.as_ref().unwrap(), v.as_ref().unwrap()));
+                }
+            }
+            let rel_idx = (i - trunk.split_layer) as i32;
+            let layer_input = slice_layer_input(tail_per_layer_inputs, rel_idx, b, l, ple_dim);
+            let (next_h, stored_kv) =
+                layer.forward(&h, None, &mut dummy_cache, Some(&layer_input), shared_kv);
+            h = next_h;
+            if let Some((keys, values)) = stored_kv {
+                local_shared_kv.insert(i, (keys, values));
+            }
+        }
+        h
+    }
+
+    /// Full-stack (`0..num_layers`) differentiable pre-norm forward pass for autograd benchmarks.
+    pub(crate) fn forward_pre_norm_for_autograd(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [Cache],
+    ) -> UniquePtr<MlxArray> {
+        self.forward_with_speculative_sinks(
+            input_ids, None, caches, None, None, None, None, true, None, None, None, None,
+        )
+    }
+
+    /// Build a transposed `[H, V_sub]` weight matrix for the active hard-negative + target
+    /// sub-vocabulary (`100x+` faster than full `262,144`-vocab GEMM during N-gram VJP).
+    pub(crate) fn build_subvocab_head_weight_t(&self, subvocab_ids: &[i32]) -> UniquePtr<MlxArray> {
+        let ids_arr = mlxcel_core::from_slice_i32(subvocab_ids, &[subvocab_ids.len() as i32]);
+        let w_sub = self.embed_tokens.forward(&ids_arr);
+        let w_sub_t = mlxcel_core::transpose_axes(&w_sub, &[1, 0]);
+        mlxcel_core::eval(&w_sub_t);
+        w_sub_t
+    }
+
+    /// Differentiable final `RMSNorm` + compact `[H, V_sub]` sub-vocabulary LM head + softcap.
+    pub(crate) fn differentiable_norm_and_subvocab_head(
+        &self,
+        hidden: &MlxArray,
+        w_sub_t: &MlxArray,
+        softcap: Option<f32>,
+    ) -> UniquePtr<MlxArray> {
+        let normed = gemma4_rms_norm(&self.norm, hidden);
+        let w_cast = mlxcel_core::astype(w_sub_t, mlxcel_core::array_dtype(&normed));
+        let logits = mlxcel_core::matmul(&normed, &w_cast);
+        if let Some(cap) = softcap {
+            if crate::special::ple_trainer::is_autograd_active() {
+                differentiable_softcap(&logits, cap)
+            } else {
+                mlxcel_core::compiled_softcap(&logits, cap)
+            }
+        } else {
+            logits
+        }
+    }
+
+    /// Return `(sliding_kv_source_layer, full_kv_source_layer)` feeding all upper KV-shared layers.
+    pub(crate) fn kv_sharing_source_layers(&self) -> Option<(usize, usize)> {
+        let first_shared = self.config.first_kv_shared_layer_idx();
+        if self.config.num_kv_shared_layers == 0 || first_shared == 0 {
+            return None;
+        }
+        let prev = &self.config.layer_types[..first_shared];
+        let sliding = prev.iter().rposition(|t| t != "full_attention")?;
+        let full = prev.iter().rposition(|t| t == "full_attention")?;
+        Some((sliding, full))
+    }
+
+    /// 1-pass forward capture (`0` backprop!) of `<bos>`-calibrated post-`<bos>` (`1..1+M`)
+    /// un-rotated `(K_raw, V_raw)` + pre-rotated `R(-M) K` ONLY across `active_layers`
+    /// (stopping early right after `max(active_layers, gate_layer)`!), plus a non-`<bos>`
+    /// unit semantic context key captured right at `gate_layer` (`L_embed`)!
+    pub(crate) fn capture_selected_kv_layers_unrotated(
+        &self,
+        input_ids_with_bos: &MlxArray,
+        active_layers: &[usize],
+        gate_layer: usize,
+    ) -> Gemma4AllKvCaptured {
+        let first_shared = self.config.first_kv_shared_layer_idx();
+        let n_kv_layers = if first_shared > 0 {
+            first_shared
+        } else {
+            self.layers.len()
+        };
+        let max_needed = active_layers
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(gate_layer)
+            .min(n_kv_layers.saturating_sub(1));
+
+        let embeds = self.embed_tokens.forward(input_ids_with_bos);
+        let mut h =
+            mlxcel_core::multiply_scalar(&embeds, (self.config.hidden_size as f32).sqrt());
+        let shape = mlxcel_core::array_shape(&h);
+        let (b, total_len) = (shape[0], shape[1]);
+        let m_len = (total_len - 1).max(1);
+        let ple_dim = self.config.hidden_size_per_layer_input as i32;
+        let raw_1gram = self.get_per_layer_inputs(input_ids_with_bos);
+        let full_proj_ple = self.project_per_layer_inputs(&h, Some(&raw_1gram));
+        let mut caches = self.make_caches();
+
+        let mut per_layer_kv: Vec<
+            Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        > = (0..n_kv_layers).map(|_| None).collect();
+        let mut ctx_unit = Vec::new();
+
+        for i in 0..=max_needed {
+            let layer = &self.layers[i];
+            let want_kv = active_layers.contains(&i);
+            let want_gate = i == gate_layer;
+
+            if want_kv || want_gate {
+                let h_norm = layer.input_layernorm.forward(&h);
+                if want_gate {
+                    // Capture semantic non-`<bos>` context key right at `gate_layer` (`L_embed`)!
+                    let h_dim = self.config.hidden_size as i32;
+                    let non_bos =
+                        mlxcel_core::slice(&h_norm, &[0, 1, 0], &[1, total_len, h_dim]);
+                    let hf = mlxcel_core::astype(&non_bos, mlxcel_core::dtype::FLOAT32);
+                    let hm = mlxcel_core::mean_axis(&hf, 1, false);
+                    mlxcel_core::eval(&hm);
+                    let mut v = mlxcel_core::utils::array_to_vec_f32(&hm);
+                    let n = v
+                        .iter()
+                        .map(|&x| (x as f64) * (x as f64))
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-12);
+                    for x in &mut v {
+                        *x = ((*x as f64) / n) as f32;
+                    }
+                    ctx_unit = v;
+                }
+                if want_kv {
+                    let (ku_full, vu_full) = layer.self_attn.project_unrotated_kv(&h_norm);
+                    let ks = mlxcel_core::array_shape(&ku_full);
+                    // Drop token 0 (`<bos>`) so the live prompt keeps its own single `<bos>` attention sink!
+                    let ku = mlxcel_core::slice(
+                        &ku_full,
+                        &[0, 0, 1, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let vu = mlxcel_core::slice(
+                        &vu_full,
+                        &[0, 0, 1, 0],
+                        &[ks[0], ks[1], total_len, ks[3]],
+                    );
+                    let kp = layer.self_attn.rotate_keys_at_offset(&ku, -m_len);
+                    mlxcel_core::eval(&ku);
+                    mlxcel_core::eval(&kp);
+                    mlxcel_core::eval(&vu);
+                    per_layer_kv[i] = Some((ku, kp, vu));
+                }
+            }
+
+            if i < max_needed {
+                let cache = caches[i]
+                    .as_interface_opt()
+                    .expect("non-shared layer must own a cache");
+                let layer_input =
+                    slice_layer_input(&full_proj_ple, i as i32, b, total_len, ple_dim);
+                let (next_h, _) = layer.forward(&h, None, cache, Some(&layer_input), None);
+                h = next_h;
+            }
+        }
+        Gemma4AllKvCaptured {
+            mem_tokens: m_len,
+            context_key_unit: ctx_unit,
+            per_layer_kv,
+        }
+    }
+
+    /// Capture the last-token pre-layer hidden vector `h_target[-1] ∈ R^H` in `f32` (`0` backprop).
+    pub(crate) fn capture_layer_entry_last_token(
+        &self,
+        tokens: &[i32],
+        target_layer: usize,
+    ) -> Vec<f32> {
+        let l = tokens.len() as i32;
+        let input_ids = mlxcel_core::from_slice_i32(tokens, &[1, l]);
+        let embeds = self.embed_tokens.forward(&input_ids);
+        let mut h =
+            mlxcel_core::multiply_scalar(&embeds, (self.config.hidden_size as f32).sqrt());
+        let ple_dim = self.config.hidden_size_per_layer_input as i32;
+        let raw_1gram = self.get_per_layer_inputs(&input_ids);
+        let full_proj_ple = self.project_per_layer_inputs(&h, Some(&raw_1gram));
+        let mut caches = self.make_caches();
+        let mut shared_kv_store: HashMap<usize, (UniquePtr<MlxArray>, UniquePtr<MlxArray>)> =
+            HashMap::new();
+
+        for i in 0..target_layer.min(self.layers.len()) {
+            let layer = &self.layers[i];
+            let mut dummy = SharedKvCachePlaceholder::default();
+            let cache: &mut dyn CacheInterface = match caches[i].as_interface_opt() {
+                Some(c) => c,
+                None => &mut dummy,
+            };
+            let shared_kv = layer
+                .self_attn
+                .kv_shared_layer_index
+                .and_then(|r| shared_kv_store.get(&r))
+                .map(|(k, v)| (k.as_ref().unwrap(), v.as_ref().unwrap()));
+            let layer_input = slice_layer_input(&full_proj_ple, i as i32, 1, l, ple_dim);
+            let (next_h, stored) = layer.forward(&h, None, cache, Some(&layer_input), shared_kv);
+            h = next_h;
+            if let Some(kv) = stored {
+                shared_kv_store.insert(i, kv);
+            }
+        }
+        let h_dim = self.config.hidden_size as i32;
+        let last = mlxcel_core::slice(&h, &[0, l - 1, 0], &[1, l, h_dim]);
+        let last_f32 = mlxcel_core::astype(&last, mlxcel_core::dtype::FLOAT32);
+        mlxcel_core::eval(&last_f32);
+        mlxcel_core::utils::array_to_vec_f32(&last_f32)
+    }
+
+    /// Differentiable final `RMSNorm` + tied `embed_tokens` LM head + optional `final_logit_softcapping`.
+    pub(crate) fn differentiable_norm_and_lm_head(
+        &self,
+        hidden: &MlxArray,
+        softcap: Option<f32>,
+    ) -> UniquePtr<MlxArray> {
+        let normed = gemma4_rms_norm(&self.norm, hidden);
+        let logits = self.embed_tokens.as_linear(&normed);
+        if let Some(cap) = softcap {
+            if crate::special::ple_trainer::is_autograd_active() {
+                differentiable_softcap(&logits, cap)
+            } else {
+                mlxcel_core::compiled_softcap(&logits, cap)
+            }
+        } else {
+            logits
+        }
     }
 
     pub(crate) fn make_caches_with_modes(&self, modes: Option<&KvCacheLayerModes>) -> Vec<Cache> {
@@ -6391,6 +7101,7 @@ impl Gemma4StageModel {
 
         let mut shared_kv_store: HashMap<usize, (UniquePtr<MlxArray>, UniquePtr<MlxArray>, i32)> =
             HashMap::new();
+        let shared_kv_prepended: HashMap<usize, i32> = HashMap::new();
         let n_layers = self.layers.len();
 
         for (local_idx, (global_idx, layer)) in self.layers.iter().enumerate() {
@@ -6411,10 +7122,28 @@ impl Gemma4StageModel {
                 shared_kv = Some((keys.as_ref().unwrap(), values.as_ref().unwrap()));
             }
 
-            let local_mask = match layer.layer_type.as_str() {
+            let base_local_mask = match layer.layer_type.as_str() {
                 "full_attention" => global_mask.as_ref().map(|m| m.as_ref().unwrap()),
                 _ => sliding_mask.as_ref().map(|m| m.as_ref().unwrap()),
             };
+            let extended_local_mask = if layer.self_attn.is_kv_shared_layer
+                && let Some(ref_idx) = layer.self_attn.kv_shared_layer_index
+                && let Some(&m_ext) = shared_kv_prepended.get(&ref_idx)
+                && m_ext > 0
+                && let Some(bm) = base_local_mask
+            {
+                let ms = mlxcel_core::array_shape(bm);
+                let mut z_shape = ms[..ms.len() - 1].to_vec();
+                z_shape.push(m_ext);
+                let z = mlxcel_core::zeros(&z_shape, mlxcel_core::array_dtype(bm));
+                Some(mlxcel_core::concatenate(&z, bm, -1))
+            } else {
+                None
+            };
+            let local_mask = extended_local_mask
+                .as_ref()
+                .map(|m| m.as_ref().unwrap())
+                .or(base_local_mask);
 
             let layer_input = local_per_layer_inputs.as_ref().map(|inputs| {
                 slice_layer_input(
@@ -6638,6 +7367,23 @@ impl Gemma4StageModel {
 /// and handed to [`LanguageModel::forward_layer_state`]. The wrapper keeps
 /// only the id-less fallback slot a bare `forward` (CLI / benchmarks /
 /// offline MTP) runs on.
+pub struct Gemma4AllKvCaptured {
+    pub(crate) mem_tokens: i32,
+    pub(crate) context_key_unit: Vec<f32>,
+    /// Optional `(k_unrotated, k_prerotated_neg_m, v_normed)` per KV-owning layer `0..first_kv_shared`.
+    pub(crate) per_layer_kv:
+        Vec<Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>)>>,
+}
+
+pub struct Gemma4CachedTrunk {
+    pub(crate) split_layer: usize,
+    pub(crate) batch: i32,
+    pub(crate) seq_len: i32,
+    pub(crate) h_split: UniquePtr<MlxArray>,
+    pub(crate) base_proj_ple_tail: UniquePtr<MlxArray>,
+    pub(crate) shared_kv_snapshot: HashMap<usize, (UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+}
+
 pub struct Gemma4Wrapper {
     model: Gemma4Model,
     /// State of the id-less single-sequence run (a bare `forward`, offline
@@ -7170,6 +7916,14 @@ impl Gemma4Wrapper {
             }
         }
         BlockChainExactness::Equal
+    }
+
+    pub(crate) fn inner_text_model(&self) -> &Gemma4TextModel {
+        &self.model.text_model
+    }
+
+    pub(crate) fn final_logit_softcapping(&self) -> Option<f32> {
+        self.model.config.final_logit_softcapping
     }
 
     pub(crate) fn input_embeddings(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {

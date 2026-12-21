@@ -256,6 +256,11 @@ impl BatchScheduler {
             piece.range.start,
             tokens.len(),
         );
+        let _g4_ple_guard = crate::special::gemma4_ngram_ple::enter_prefill_piece(
+            &seq.prompt_tokens,
+            piece.range.start,
+            tokens.len(),
+        );
         let upcoming = plan
             .piece_starting_at(piece.range.end)
             .and_then(|next| seq.prompt_tokens.get(next.range.clone()))

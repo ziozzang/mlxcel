@@ -1313,8 +1313,11 @@ impl BatchScheduler {
         };
         let input = mlxcel_core::step_inputs::stage_i32(&last_tokens, &[b as i32, 1]);
 
-        let _ve_decode_guard = if let Some(max_k) =
-            crate::special::virtual_engram::active_profile_needs_decode_tail()
+        let needed_tail = crate::special::virtual_engram::active_profile_needs_decode_tail()
+            .into_iter()
+            .chain(crate::special::gemma4_ngram_ple::active_profile_needs_decode_tail())
+            .max();
+        let (_ve_decode_guard, _g4_ple_decode_guard) = if let Some(max_k) = needed_tail
         {
             let mut tails = Vec::with_capacity(b);
             for &seq_id in seq_ids {
@@ -1337,9 +1340,12 @@ impl BatchScheduler {
                     tails.push(Vec::new());
                 }
             }
-            Some(crate::special::virtual_engram::enter_decode_batch(&tails))
+            (
+                Some(crate::special::virtual_engram::enter_decode_batch(&tails)),
+                Some(crate::special::gemma4_ngram_ple::enter_decode_batch(&tails)),
+            )
         } else {
-            None
+            (None, None)
         };
 
         debug_assert!(

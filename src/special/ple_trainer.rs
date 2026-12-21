@@ -50,13 +50,13 @@ pub fn is_autograd_active() -> bool {
     AUTOGRAD_ACTIVE.with(Cell::get)
 }
 
-struct AutogradGuard {
+pub(crate) struct AutogradGuard {
     prev_autograd: bool,
     prev_profile: Option<std::sync::Arc<super::ResolvedProfile>>,
 }
 
 impl AutogradGuard {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         let prev_autograd = AUTOGRAD_ACTIVE.with(|c| {
             let old = c.get();
             c.set(true);
@@ -78,10 +78,10 @@ impl Drop for AutogradGuard {
     }
 }
 
-struct TrainOverrideGuard;
+pub(crate) struct TrainOverrideGuard;
 
 impl TrainOverrideGuard {
-    unsafe fn enter(traced_rows: &MlxArray, row_map: &HashMap<i64, usize>) -> Self {
+    pub(crate) unsafe fn enter(traced_rows: &MlxArray, row_map: &HashMap<i64, usize>) -> Self {
         TRAIN_PLE_OVERRIDE.with(|c| {
             c.set(Some((
                 traced_rows as *const MlxArray,
@@ -96,6 +96,11 @@ impl Drop for TrainOverrideGuard {
     fn drop(&mut self) {
         TRAIN_PLE_OVERRIDE.with(|c| c.set(None));
     }
+}
+
+#[inline]
+pub fn is_training_override_active() -> bool {
+    TRAIN_PLE_OVERRIDE.with(|c| c.get().is_some())
 }
 
 /// Differentiable PLE row-override hook invoked inside `apply_active_ple_overlay`.
@@ -788,6 +793,12 @@ pub fn run_one_step(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
         }
     };
 
+    if let Some(gemma4) = super::gemma4_ngram_ple::extract_gemma4_wrapper(model) {
+        run_gemma4_ple_job_sync(job, gemma4, tokenizer);
+        refresh_has_work();
+        return;
+    }
+
     let qwen4: &Qwen4ExpModel = match model {
         LoadedModel::Qwen4ExpVLM(vlm) => &vlm.text_model,
         _ => {
@@ -795,7 +806,7 @@ pub fn run_one_step(model: &LoadedModel, tokenizer: &MlxcelTokenizer) {
                 &job.job_id,
                 &job.req,
                 Err(anyhow::anyhow!(
-                    "native in-server PLE training requires a loaded Qwen4-Exp model"
+                    "native in-server PLE training requires a loaded Qwen4-Exp or Gemma-4 model"
                 )),
                 job.started.elapsed().as_millis() as u64,
             );
@@ -889,6 +900,96 @@ fn refresh_has_work() {
     if let Ok(q) = queue().lock() {
         HAS_WORK.store(!q.is_empty(), Ordering::Release);
     }
+}
+
+fn run_gemma4_ple_job_sync(
+    job: ActivePleJob,
+    gemma4: &crate::models::Gemma4Wrapper,
+    tokenizer: &MlxcelTokenizer,
+) {
+    use super::gemma4_ngram_ple::{
+        Gemma4FactPair, Gemma4NgramMode, Gemma4NgramTrainConfig, Gemma4TrainStrategy,
+        surgical_erase_gemma4_ngram_rows, train_gemma4_ngram_ple,
+    };
+
+    let outcome = (|| -> Result<(PathBuf, serde_json::Value)> {
+        let mut facts = Vec::new();
+        for ex in &job.dataset.train {
+            if ex.mode.unwrap_or(ExampleMode::Learn) == ExampleMode::Learn {
+                if let (Some(p), Some(a)) = (ex.prompt.as_ref(), ex.answer.as_ref()) {
+                    facts.push(Gemma4FactPair {
+                        prompt: p.clone(),
+                        answer: a.clone(),
+                        anchor: None,
+                        system: ex.system.clone(),
+                    });
+                }
+            }
+        }
+        if facts.is_empty() && !job.dataset.erase_phrases.is_empty() {
+            let base = job
+                .req
+                .base_artifact
+                .as_deref()
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("erase_phrases requires base_artifact"))?;
+            let (removed, remaining) = surgical_erase_gemma4_ngram_rows(
+                &base,
+                &job.artifact_path,
+                tokenizer,
+                &job.dataset.erase_phrases,
+                Gemma4NgramMode::MultiSkip3,
+            )?;
+            return Ok((
+                job.artifact_path.clone(),
+                serde_json::json!({
+                    "trainer": "gemma4_ngram_ple_surgical_erase",
+                    "erased_rows": removed,
+                    "rows_written": remaining,
+                }),
+            ));
+        }
+
+        let tcfg = &gemma4.inner_text_model().config;
+        let default_split = tcfg.first_kv_shared_layer_idx().saturating_sub(2);
+        let split_layer = job
+            .req
+            .training_data
+            .get("split_layer")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(default_split);
+        let batch_size = job
+            .req
+            .training_data
+            .get("batch_size")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or_else(|| facts.len().clamp(1, 16));
+
+        let g4_cfg = Gemma4NgramTrainConfig {
+            mode: Gemma4NgramMode::MultiSkip3,
+            strategy: Gemma4TrainStrategy::BatchedCachedTrunkVjp {
+                batch_size,
+                split_layer,
+            },
+            steps: job.cfg.max_steps,
+            lr: job.cfg.lr_max as f32,
+            lr_min: job.cfg.lr_min as f32,
+            warmup_steps: job.cfg.warmup_steps,
+            l2_reg: job.cfg.l2_reg,
+            grad_clip_norm: job.cfg.grad_clip_norm,
+            max_prompt_df: 2,
+            include_answer_ngrams: true,
+            use_active_subvocab_head: true,
+            target_loss: job.cfg.target_loss,
+        };
+        let rep = train_gemma4_ngram_ple(gemma4, tokenizer, &facts, &g4_cfg, &job.artifact_path)?;
+        Ok((job.artifact_path.clone(), serde_json::to_value(rep)?))
+    })();
+
+    let elapsed = job.started.elapsed().as_millis() as u64;
+    super::finetune::complete_native_job(&job.job_id, &job.req, outcome, elapsed);
 }
 
 /// Render a `(prompt, target)` pair or OpenAI `messages` conversation into
@@ -1845,7 +1946,7 @@ fn finalize_sple(job: &ActivePleJob) -> Result<(PathBuf, serde_json::Value)> {
     Ok((job.artifact_path.clone(), metrics))
 }
 
-fn read_sple_raw(path: &Path) -> Result<(usize, BTreeMap<u32, Vec<u8>>)> {
+pub(crate) fn read_sple_raw(path: &Path) -> Result<(usize, BTreeMap<u32, Vec<u8>>)> {
     let raw = std::fs::read(path)
         .with_context(|| format!("failed to read base SPLE {}", path.display()))?;
     if raw.len() < 16 || &raw[0..4] != b"SPLE" {
@@ -1870,7 +1971,7 @@ fn read_sple_raw(path: &Path) -> Result<(usize, BTreeMap<u32, Vec<u8>>)> {
     Ok((row_bytes, out))
 }
 
-fn write_sple_raw(path: &Path, row_bytes: usize, rows: &BTreeMap<u32, Vec<u8>>) -> Result<()> {
+pub(crate) fn write_sple_raw(path: &Path, row_bytes: usize, rows: &BTreeMap<u32, Vec<u8>>) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
