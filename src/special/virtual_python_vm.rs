@@ -27,11 +27,16 @@
 use std::collections::HashMap;
 use std::f64::consts::{E, PI, TAU};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use super::micro_compute::recognize_symbolic_constant;
+
+/// Read-only pure-Rust knowledge-base / RAG lookup callback exposed inside `VirtualPyVm`
+/// as `kb(query)` and `rag(query)` (`0` host syscalls, `< 30 us` in-memory/mmap lookup).
+pub type VirtualPyKbCallback = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct VirtualPyConfig {
@@ -44,7 +49,7 @@ pub struct VirtualPyConfig {
 impl Default for VirtualPyConfig {
     fn default() -> Self {
         Self {
-            max_fuel: 500_000,
+            max_fuel: 2_500_000,
             max_collection_len: 100_000,
             max_call_depth: 256,
             max_stdout_bytes: 16_384,
@@ -1467,6 +1472,8 @@ pub struct VirtualPyVm {
     steps: usize,
     stdout: String,
     executed_fence_count: usize,
+    kb_lookup: Option<VirtualPyKbCallback>,
+    kb_queries_executed: usize,
 }
 
 impl Default for VirtualPyVm {
@@ -1489,7 +1496,19 @@ impl VirtualPyVm {
             steps: 0,
             stdout: String::new(),
             executed_fence_count: 0,
+            kb_lookup: None,
+            kb_queries_executed: 0,
         }
+    }
+
+    /// Attach or clear an in-process read-only knowledge-base / RAG lookup callback
+    /// (`kb(query)` / `rag(query)` inside sandboxed Python, `0` syscalls).
+    pub fn set_kb_lookup(&mut self, cb: Option<VirtualPyKbCallback>) {
+        self.kb_lookup = cb;
+    }
+
+    pub fn kb_queries_executed(&self) -> usize {
+        self.kb_queries_executed
     }
 
     #[inline]
@@ -1650,6 +1669,45 @@ impl VirtualPyVm {
         } else {
             None
         }
+    }
+
+    /// Thought-Boundary Drafter helper: detects a newly closed `<py>...</py>` or
+    /// ```` ```python ... ``` ```` / ```` ```py ... ``` ```` block at the tail of `generated_so_far`
+    /// and returns the full `VirtualPyExecReport` (including `rep.ok == false` errors so the
+    /// thought-boundary drafter can optionally allow 1 in-thought repair before closing `</think>`).
+    pub fn intercept_closed_code_block_report(
+        &mut self,
+        generated_so_far: &str,
+    ) -> Option<VirtualPyExecReport> {
+        let trimmed = generated_so_far.trim_end_matches([' ', '\t']);
+        if let Some(before_close) = trimmed.strip_suffix("</py>")
+            && let Some(open_idx) = before_close.rfind("<py>")
+        {
+            let code = before_close[open_idx + 4..].trim();
+            if !code.is_empty() {
+                let rep = self.execute(code);
+                self.executed_fence_count += 1;
+                return Some(rep);
+            }
+            return None;
+        }
+        let trimmed_nl = trimmed.strip_suffix('\n').unwrap_or(trimmed);
+        let before_fence = trimmed_nl.strip_suffix("```")?;
+        let open_pos = before_fence
+            .rfind("```python\n")
+            .map(|p| (p, p + "```python\n".len()))
+            .or_else(|| before_fence.rfind("```py\n").map(|p| (p, p + "```py\n".len())))?;
+        let between = &before_fence[open_pos.1..];
+        if between.contains("```") {
+            return None;
+        }
+        let code = between.trim();
+        if code.is_empty() {
+            return None;
+        }
+        let rep = self.execute(code);
+        self.executed_fence_count += 1;
+        Some(rep)
     }
 
     fn get_var(&self, name: &str) -> Option<PyVal> {
@@ -2469,11 +2527,29 @@ impl VirtualPyVm {
                 if candidates.is_empty() {
                     return Err(format!("ValueError: {name}() arg is an empty sequence"));
                 }
+                let key_fn_opt = kwargs
+                    .iter()
+                    .find(|(k, _)| k == "key")
+                    .and_then(|(_, v)| match v {
+                        PyVal::Func(f) => Some(Rc::clone(f)),
+                        _ => None,
+                    });
                 let mut best = candidates[0].clone();
+                let mut best_key = if let Some(ref kf) = key_fn_opt {
+                    self.call_user_func(kf, vec![best.clone()], Vec::new())?
+                } else {
+                    best.clone()
+                };
                 for item in candidates.into_iter().skip(1) {
+                    let item_key = if let Some(ref kf) = key_fn_opt {
+                        self.call_user_func(kf, vec![item.clone()], Vec::new())?
+                    } else {
+                        item.clone()
+                    };
                     let cmp_op = if want_max { CmpOp::Gt } else { CmpOp::Lt };
-                    if eval_cmp(cmp_op, &item, &best)? {
+                    if eval_cmp(cmp_op, &item_key, &best_key)? {
                         best = item;
+                        best_key = item_key;
                     }
                 }
                 Ok(best)
@@ -2590,16 +2666,42 @@ impl VirtualPyVm {
             }
             "sorted" => {
                 let iter_v = args.into_iter().next().ok_or("TypeError: sorted() expects 1 argument")?;
-                let mut vec = self.val_to_vec(iter_v)?;
+                let vec = self.val_to_vec(iter_v)?;
                 let rev = kwargs
                     .iter()
                     .find(|(k, _)| k == "reverse")
                     .is_some_and(|(_, v)| v.is_truthy());
-                sort_pyvals(&mut vec)?;
+                let key_fn_opt = kwargs
+                    .iter()
+                    .find(|(k, _)| k == "key")
+                    .and_then(|(_, v)| match v {
+                        PyVal::Func(f) => Some(Rc::clone(f)),
+                        _ => None,
+                    });
+                let mut out = if let Some(kf) = key_fn_opt {
+                    let mut keyed = Vec::with_capacity(vec.len());
+                    for it in vec {
+                        let k = self.call_user_func(&kf, vec![it.clone()], Vec::new())?;
+                        keyed.push((k, it));
+                    }
+                    // Stable insertion sort by extracted key
+                    for i in 1..keyed.len() {
+                        let mut j = i;
+                        while j > 0 && eval_cmp(CmpOp::Lt, &keyed[j].0, &keyed[j - 1].0)? {
+                            keyed.swap(j - 1, j);
+                            j -= 1;
+                        }
+                    }
+                    keyed.into_iter().map(|(_, it)| it).collect()
+                } else {
+                    let mut plain = vec;
+                    sort_pyvals(&mut plain)?;
+                    plain
+                };
                 if rev {
-                    vec.reverse();
+                    out.reverse();
                 }
-                Ok(PyVal::List(vec))
+                Ok(PyVal::List(out))
             }
             "reversed" => {
                 let iter_v = args.into_iter().next().ok_or("TypeError: reversed() expects 1 argument")?;
@@ -2707,6 +2809,19 @@ impl VirtualPyVm {
                     Some(s) => PyVal::Str(s),
                     None => PyVal::None,
                 })
+            }
+            "kb" | "rag" | "lookup" => {
+                let q = args
+                    .first()
+                    .ok_or_else(|| format!("TypeError: {name}() requires 1 query string argument"))?
+                    .to_print_string();
+                self.burn(32)?;
+                self.kb_queries_executed += 1;
+                if let Some(ref cb) = self.kb_lookup {
+                    Ok(PyVal::Str(cb(q.trim())))
+                } else {
+                    Ok(PyVal::Str(String::new()))
+                }
             }
             "open" | "eval" | "exec" | "__import__" | "compile" | "input" => {
                 Err(format!("SandboxError: builtin '{name}' is prohibited in VirtualPyVm"))
