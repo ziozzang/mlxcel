@@ -439,6 +439,11 @@ impl Inkling2Model {
                 }
                 _ => None,
             };
+            if let Some(ext_x) =
+                crate::special::external_engram::maybe_apply_residual_hook(visit, &x)
+            {
+                x = ext_x;
+            }
             capture(visit, &x);
             let _layer_guard = crate::special::rank2_adapter::enter_layer_visit(
                 visit,

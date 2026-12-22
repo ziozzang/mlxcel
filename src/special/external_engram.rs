@@ -552,7 +552,7 @@ impl CanonicalTokenMap {
 }
 
 #[inline]
-fn splitmix64(mut z: u64) -> u64 {
+pub(crate) fn splitmix64(mut z: u64) -> u64 {
     z = z.wrapping_add(SPLITMIX_GAMMA);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -1348,6 +1348,28 @@ impl CompressedLayerKv {
     }
 }
 
+/// Lazy on-demand disk/`mmap` loader for offloaded ABox ontology KV slots (`Method B`).
+pub trait SlotMmapBacking: Send + Sync {
+    fn load_layer_kv(&self, slot_idx: usize, layer_idx: usize) -> Option<CompressedLayerKv>;
+    fn disk_bytes(&self) -> usize;
+    fn page_in_stats(&self) -> (usize, f64);
+}
+
+pub enum ResolvedLayerKv<'a> {
+    Borrowed(&'a CompressedLayerKv),
+    Paged(CompressedLayerKv),
+}
+
+impl<'a> ResolvedLayerKv<'a> {
+    #[inline]
+    pub fn as_ref(&self) -> &CompressedLayerKv {
+        match self {
+            Self::Borrowed(r) => r,
+            Self::Paged(owned) => owned,
+        }
+    }
+}
+
 /// One `<bos>`-calibrated external KV memory slot across selected active KV layers.
 pub struct KvHubMemorySlot {
     pub fact_index: usize,
@@ -1357,14 +1379,31 @@ pub struct KvHubMemorySlot {
     /// for signed-sqrt `Key · Query` gating.
     pub context_key_unit: Vec<f32>,
     /// Optional compressed KV slab per layer `0..num_kv_layers`
-    /// (`None` for frozen/skipped non-zone layers so zero KV memory is stored there!).
+    /// (`None` for frozen/skipped non-zone layers or disk-offloaded ABox slots!).
     pub per_layer_kv: Vec<Option<CompressedLayerKv>>,
+    /// Optional POSIX `mmap` disk backing for Two-Tier TBox-RAM + ABox-Disk tiering.
+    pub mmap_backing: Option<Arc<dyn SlotMmapBacking>>,
 }
 
-const MASK_SUB_CORE: u8 = 1;
-const MASK_SUB_PEAK: u8 = 2;
-const MASK_CHAR_CORE: u8 = 4;
-const MASK_CHAR_PEAK: u8 = 8;
+impl KvHubMemorySlot {
+    #[inline]
+    pub fn resolve_layer_kv(&self, layer_idx: usize) -> Option<ResolvedLayerKv<'_>> {
+        if let Some(Some(comp)) = self.per_layer_kv.get(layer_idx) {
+            return Some(ResolvedLayerKv::Borrowed(comp));
+        }
+        if let Some(ref backing) = self.mmap_backing
+            && let Some(paged) = backing.load_layer_kv(self.fact_index, layer_idx)
+        {
+            return Some(ResolvedLayerKv::Paged(paged));
+        }
+        None
+    }
+}
+
+pub(crate) const MASK_SUB_CORE: u8 = 1;
+pub(crate) const MASK_SUB_PEAK: u8 = 2;
+pub(crate) const MASK_CHAR_CORE: u8 = 4;
+pub(crate) const MASK_CHAR_PEAK: u8 = 8;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SlotRecallThresholds {
@@ -1380,6 +1419,11 @@ pub struct SharedKvHubEngram {
     pub recall_config: EngramRecallConfig,
     pub key_index: HashMap<i64, Vec<(usize, f64, u8)>>,
     pub slot_thresholds: Vec<SlotRecallThresholds>,
+    /// Optional virtual alias trigger -> physical KV slot mapping (`trigger_to_slot[trig_id] = slot_idx`).
+    /// Empty in 1:1 single-anchor mode; populated in multi-alias `.ttl` ontology mode (`rdfs:label` / `skos:altLabel`).
+    pub trigger_to_slot: Vec<usize>,
+    /// Optional `owl:disjointWith` rival physical slot indices (`disjoint_peers[slot_idx]`).
+    pub disjoint_peers: Vec<Vec<usize>>,
     pub outgoing_links: Vec<Vec<usize>>,
     pub slots: Vec<Option<KvHubMemorySlot>>,
     pub min_gate_prob: f32,
@@ -1516,31 +1560,37 @@ pub fn with_inkling_visit_gate_capture<F: FnOnce()>(
     })
 }
 
-struct TrainResidualHookCtx {
-    theta_ptr: *const MlxArray,
-    specs: Vec<TrainBlockLayout>,
-    batch_slot_indices: HashMap<usize, UniquePtr<MlxArray>>,
-    batch_size: i32,
-    seq_len: i32,
+pub(crate) struct TrainResidualHookCtx {
+    pub(crate) theta_ptr: *const MlxArray,
+    pub(crate) specs: Vec<TrainBlockLayout>,
+    pub(crate) batch_slot_indices: HashMap<usize, UniquePtr<MlxArray>>,
+    pub(crate) batch_size: i32,
+    pub(crate) seq_len: i32,
 }
 
 #[derive(Clone)]
-struct TrainBlockLayout {
-    layer_idx: usize,
-    num_slots: usize,
-    d_key: usize,
-    hidden_size: usize,
-    off_table: i32,
-    len_table: i32,
-    off_wk: i32,
-    len_wk: i32,
-    off_wv: i32,
-    len_wv: i32,
-    off_nk: i32,
-    off_nq: i32,
-    off_nc: i32,
-    off_conv: i32,
-    len_conv: i32,
+pub(crate) struct TrainBlockLayout {
+    pub(crate) layer_idx: usize,
+    pub(crate) num_slots: usize,
+    pub(crate) d_key: usize,
+    pub(crate) hidden_size: usize,
+    pub(crate) off_table: i32,
+    pub(crate) len_table: i32,
+    pub(crate) off_wk: i32,
+    pub(crate) len_wk: i32,
+    pub(crate) off_wv: i32,
+    pub(crate) len_wv: i32,
+    pub(crate) off_nk: i32,
+    pub(crate) off_nq: i32,
+    pub(crate) off_nc: i32,
+    pub(crate) off_conv: i32,
+    pub(crate) len_conv: i32,
+}
+
+pub(crate) fn set_train_residual_hook(ctx: Option<TrainResidualHookCtx>) {
+    TRAIN_RESIDUAL_HOOK.with(|cell| {
+        *cell.borrow_mut() = ctx;
+    });
 }
 
 pub fn mount_external_engram(sidecar: Option<Arc<ExternalEngramSidecar>>) {
@@ -1575,21 +1625,29 @@ impl SharedKvHubEngram {
         // unrelated numbers such as `"solar flux index 112 ... Project Helios-90"` from stitching
         // `"112"` + `"Project Helios"` across a 30-token gap into `"Project Helios-112"`!).
         const SPAN_LOCALITY_RADIUS: usize = 8;
-        let mut per_slot_events: HashMap<usize, Vec<(i64, f64, u8, usize)>> = HashMap::new();
-        let mut hit_positions: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut per_trig_events: HashMap<usize, Vec<(i64, f64, u8, usize)>> = HashMap::new();
+        let mut trig_hit_positions: HashMap<usize, Vec<usize>> = HashMap::new();
+
+        let resolve_phys = |trig_idx: usize| -> usize {
+            self.trigger_to_slot
+                .get(trig_idx)
+                .copied()
+                .unwrap_or(trig_idx)
+        };
 
         for (k, _, pos) in hits {
             if let Some(entries) = self.key_index.get(&k) {
-                for &(slot_idx, eff_w, mask) in entries {
-                    if Some(slot_idx) == exclude_slot {
+                for &(trig_idx, eff_w, mask) in entries {
+                    let phys_slot = resolve_phys(trig_idx);
+                    if Some(phys_slot) == exclude_slot {
                         continue;
                     }
-                    if self.slots.get(slot_idx).and_then(|x| x.as_ref()).is_some() {
-                        per_slot_events
-                            .entry(slot_idx)
+                    if self.slots.get(phys_slot).and_then(|x| x.as_ref()).is_some() {
+                        per_trig_events
+                            .entry(trig_idx)
                             .or_default()
                             .push((k, eff_w, mask, pos));
-                        let pos_vec = hit_positions.entry(slot_idx).or_default();
+                        let pos_vec = trig_hit_positions.entry(trig_idx).or_default();
                         if pos_vec.last().copied() != Some(pos) && pos_vec.len() < 32 {
                             pos_vec.push(pos);
                         }
@@ -1598,8 +1656,8 @@ impl SharedKvHubEngram {
             }
         }
 
-        let mut accum: HashMap<usize, [f64; 4]> = HashMap::with_capacity(per_slot_events.len());
-        for (slot_idx, events) in per_slot_events {
+        let mut accum: HashMap<usize, [f64; 4]> = HashMap::with_capacity(per_trig_events.len());
+        for (trig_idx, events) in per_trig_events {
             let mut centers: Vec<usize> = events.iter().map(|e| e.3).collect();
             centers.sort_unstable();
             centers.dedup();
@@ -1633,26 +1691,28 @@ impl SharedKvHubEngram {
                     best_acc = cur;
                 }
             }
-            accum.insert(slot_idx, best_acc);
+            accum.insert(trig_idx, best_acc);
         }
 
         let use_idf = self.recall_config.idf_specificity_weighting;
         let use_char = self.recall_config.subword_boundary_char_shingles;
 
-        let mut matched: Vec<(usize, f64)> = accum
-            .into_iter()
-            .filter_map(|(slot_idx, [sub_h, sub_pk, ch_h, ch_pk])| {
-                let th = self.slot_thresholds.get(slot_idx).copied().unwrap_or_default();
-                if !use_idf && !use_char {
-                    // Exact legacy v1 / Stage 2 flat integer vote threshold
-                    let req = th.sub_core_total.max(1.0);
-                    return if sub_h + 1e-9 >= req {
-                        Some((slot_idx, sub_h))
-                    } else {
-                        None
-                    };
-                }
+        // Disjunctive Multi-Alias Aggregation (`Theorem 10A`):
+        // Each passing virtual alias trigger maps back to `phys_slot = resolve_phys(trig_idx)`,
+        // retaining the maximum rank score across aliases with zero threshold dilution!
+        let mut best_phys_score: HashMap<usize, f64> = HashMap::new();
+        let mut hit_positions: HashMap<usize, Vec<usize>> = HashMap::new();
 
+        for (trig_idx, [sub_h, sub_pk, ch_h, ch_pk]) in accum {
+            let th = self.slot_thresholds.get(trig_idx).copied().unwrap_or_default();
+            let trig_score_opt = if !use_idf && !use_char {
+                let req = th.sub_core_total.max(1.0);
+                if sub_h + 1e-9 >= req {
+                    Some(sub_h)
+                } else {
+                    None
+                }
+            } else {
                 let sub_ratio = if th.sub_core_total > 0.0 {
                     (sub_h / th.sub_core_total).min(1.25)
                 } else {
@@ -1680,12 +1740,31 @@ impl SharedKvHubEngram {
                     let rank_score = primary
                         + 0.25 * (sub_ratio.min(1.0) + char_ratio.min(1.0))
                         + 1e-3 * (sub_h + ch_h).ln_1p();
-                    Some((slot_idx, rank_score))
+                    Some(rank_score)
                 } else {
                     None
                 }
-            })
-            .collect();
+            };
+
+            if let Some(sc) = trig_score_opt {
+                let phys_slot = resolve_phys(trig_idx);
+                let entry = best_phys_score.entry(phys_slot).or_insert(sc);
+                if sc > *entry {
+                    *entry = sc;
+                }
+                if let Some(t_pos) = trig_hit_positions.get(&trig_idx) {
+                    let p_vec = hit_positions.entry(phys_slot).or_default();
+                    for &p in t_pos {
+                        if !p_vec.contains(&p) && p_vec.len() < 32 {
+                            p_vec.push(p);
+                        }
+                    }
+                    p_vec.sort_unstable();
+                }
+            }
+        }
+
+        let mut matched: Vec<(usize, f64)> = best_phys_score.into_iter().collect();
 
         matched.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
@@ -2087,7 +2166,61 @@ pub fn maybe_prepend_layer_kv_at_layer(
                 slot_gate_probs.insert(slot_idx, best_prob);
             }
 
+            // OWL `owl:disjointWith` Contrastive Half-Space Disambiguation (`Theorem 10C`):
+            // When two mutually disjoint ontology entities share a homonymous alias (`"Mercury-7"`,
+            // `"Atlas-3"`), compare their global contextual cosines `<k_i - k_j, q_global>` (which
+            // algebraically cancels both the shared homonym token embedding and the anisotropic cone!)
+            // and prune the losing disjoint branch along with its transitive TBox children, then
+            // promote any un-latched TBox/ABox `outgoing_links` of surviving winners up to `cap`.
+            let mut disjoint_rejected: HashSet<usize> = HashSet::new();
+            if !hub.disjoint_peers.is_empty() && active_indices.len() >= 2 {
+                let mut global_cos: HashMap<usize, f64> = HashMap::new();
+                let qg_norm = q_global
+                    .iter()
+                    .map(|&v| (v as f64) * (v as f64))
+                    .sum::<f64>()
+                    .sqrt()
+                    .max(1e-12);
+                for &idx in &active_indices {
+                    if let Some(Some(slot)) = hub.slots.get(idx)
+                        && slot.context_key_unit.len() == q_global.len()
+                    {
+                        let c: f64 = slot
+                            .context_key_unit
+                            .iter()
+                            .zip(q_global.iter())
+                            .map(|(&k, &q)| (k as f64) * ((q as f64) / qg_norm))
+                            .sum();
+                        global_cos.insert(idx, c);
+                    }
+                }
+                for &idx_a in &active_indices {
+                    if hop_parents.contains_key(&idx_a) {
+                        continue;
+                    }
+                    if let Some(peers) = hub.disjoint_peers.get(idx_a) {
+                        let ca = global_cos.get(&idx_a).copied().unwrap_or(-1.0);
+                        for &idx_b in peers {
+                            if active_indices.contains(&idx_b) && !hop_parents.contains_key(&idx_b) {
+                                let cb = global_cos.get(&idx_b).copied().unwrap_or(-1.0);
+                                if cb > ca + 1e-7 || ((cb - ca).abs() <= 1e-7 && idx_b < idx_a) {
+                                    disjoint_rejected.insert(idx_a);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             active_indices.retain(|&slot_idx| {
+                if disjoint_rejected.contains(&slot_idx) {
+                    return false;
+                }
+                if let Some(&parent_idx) = hop_parents.get(&slot_idx)
+                    && disjoint_rejected.contains(&parent_idx)
+                {
+                    return false;
+                }
                 let Some(Some(_)) = hub.slots.get(slot_idx) else {
                     return false;
                 };
@@ -2098,12 +2231,40 @@ pub fn maybe_prepend_layer_kv_at_layer(
                 // Transitive Hop-2 slot co-latched by a verified Hop-1 parent slot inherits parent passage
                 if hub.recall_config.transitive_multihop_closure
                     && let Some(&parent_idx) = hop_parents.get(&slot_idx)
+                    && !disjoint_rejected.contains(&parent_idx)
                     && slot_gate_probs.get(&parent_idx).copied().unwrap_or(0.0) >= hub.min_gate_prob
                 {
                     return true;
                 }
                 false
             });
+
+            if !disjoint_rejected.is_empty() && hub.recall_config.transitive_multihop_closure {
+                let cap = hub.recall_config.max_latched_slots.max(1);
+                let survivors = active_indices.clone();
+                for &surv_idx in &survivors {
+                    if active_indices.len() >= cap {
+                        break;
+                    }
+                    if hop_parents.contains_key(&surv_idx) {
+                        continue;
+                    }
+                    if let Some(links) = hub.outgoing_links.get(surv_idx) {
+                        for &target_idx in links {
+                            if active_indices.len() >= cap {
+                                break;
+                            }
+                            if hub.slots.get(target_idx).and_then(|s| s.as_ref()).is_some()
+                                && !active_indices.contains(&target_idx)
+                                && !disjoint_rejected.contains(&target_idx)
+                            {
+                                active_indices.push(target_idx);
+                            }
+                        }
+                    }
+                }
+            }
+
             LATCHED_KV_SLOTS.with(|ls| {
                 *ls.borrow_mut() = active_indices.clone();
             });
@@ -2118,10 +2279,10 @@ pub fn maybe_prepend_layer_kv_at_layer(
         let Some(Some(slot)) = hub.slots.get(active_indices[0]) else {
             return (keys, values);
         };
-        let Some(Some(comp_kv)) = slot.per_layer_kv.get(layer_idx) else {
+        let Some(resolved_kv) = slot.resolve_layer_kv(layer_idx) else {
             return (keys, values);
         };
-        let (k_c, v_c) = comp_kv.decode_prerotated(kv_dtype);
+        let (k_c, v_c) = resolved_kv.as_ref().decode_prerotated(kv_dtype);
         return (
             mlxcel_core::concatenate(&k_c, &keys, 2),
             mlxcel_core::concatenate(&v_c, &values, 2),
@@ -2140,10 +2301,10 @@ pub fn maybe_prepend_layer_kv_at_layer(
         let Some(Some(slot)) = hub.slots.get(idx) else {
             continue;
         };
-        let Some(Some(comp_kv)) = slot.per_layer_kv.get(layer_idx) else {
+        let Some(resolved_kv) = slot.resolve_layer_kv(layer_idx) else {
             continue;
         };
-        let (k_raw, v_c) = comp_kv.decode_unrotated(kv_dtype);
+        let (k_raw, v_c) = resolved_kv.as_ref().decode_unrotated(kv_dtype);
         let k_rot = mlxcel_core::astype(&rotate_neg_fn(&k_raw, cur_neg_offset), kv_dtype);
         cur_neg_offset += slot.mem_tokens;
         k_cat = Some(match k_cat {
@@ -2366,7 +2527,7 @@ pub fn maybe_apply_residual_hook(layer_idx: usize, h: &MlxArray) -> Option<Uniqu
     Some(mlxcel_core::add(h, &delta))
 }
 
-fn detect_boundary_tokens(tokenizer: &MlxcelTokenizer) -> Vec<i32> {
+pub(crate) fn detect_boundary_tokens(tokenizer: &MlxcelTokenizer) -> Vec<i32> {
     let mut out = vec![1i32, 2, 106, 107];
     for special in [
         "<turn|>",
@@ -2406,7 +2567,7 @@ fn detect_boundary_tokens(tokenizer: &MlxcelTokenizer) -> Vec<i32> {
 /// Tokenize an anchor phrase across common BPE boundary contexts (start-of-line, space-prefixed,
 /// and punctuation-suffixed `'s`, `.`, `?`, `,` where SentencePiece/BPE merges trailing punctuation
 /// into the last subword token), returning `(spans, core_min_votes)`.
-fn anchor_clean_spans_with_core_votes(
+pub(crate) fn anchor_clean_spans_with_core_votes(
     tokenizer: &MlxcelTokenizer,
     hasher: &ThreeKeyPrimeHasher,
     anchor: &str,
@@ -2491,7 +2652,7 @@ fn anchor_clean_spans_with_core_votes(
     (spans, req)
 }
 
-fn anchor_clean_spans(tokenizer: &MlxcelTokenizer, anchor: &str) -> Vec<Vec<i32>> {
+pub(crate) fn anchor_clean_spans(tokenizer: &MlxcelTokenizer, anchor: &str) -> Vec<Vec<i32>> {
     let boundary = detect_boundary_tokens(tokenizer);
     let cmap = CanonicalTokenMap::from_tokenizer(tokenizer, &boundary);
     let dummy = ThreeKeyPrimeHasher::new_with_canonical(0x517C_C1B7_2722_0A95, 0, boundary, Some(cmap));
@@ -3523,6 +3684,7 @@ where
             mem_tokens: captured.mem_tokens,
             context_key_unit: captured.context_key_unit,
             per_layer_kv: compressed_layers,
+            mmap_backing: None,
         }));
     }
 
@@ -3723,6 +3885,8 @@ where
         recall_config,
         key_index,
         slot_thresholds,
+        trigger_to_slot: Vec::new(),
+        disjoint_peers: Vec::new(),
         outgoing_links: vec![Vec::new(); facts.len()],
         slots,
         min_gate_prob,

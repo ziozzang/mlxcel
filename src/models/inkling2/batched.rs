@@ -114,6 +114,9 @@ impl Inkling2Model {
             }
         }
         let length = mlxcel_core::array_shape(input)[1];
+        if ids.len() == 1 && crate::special::external_engram::is_external_engram_active() {
+            crate::special::external_engram::observe_gemma4_forward_tokens(input);
+        }
         let _wide = (length > 1).then(WideHistoryScope::enter);
         self.sequence_state
             .with_batched_sequence_states(ids, |states| {
