@@ -514,6 +514,16 @@ impl Inkling2Attention {
             keys = repeat_kv_heads(&keys, self.heads, self.kv_heads);
             values = repeat_kv_heads(&values, self.heads, self.kv_heads);
         }
+        if mlxcel_core::runtime_lora::is_traced_vjp_active() {
+            return mlxcel_core::layers::differentiable_sdpa(
+                q,
+                &keys,
+                &values,
+                inverse_sqrt(self.head_dim),
+                Some(&mask),
+                0.0,
+            );
+        }
         let mask_ptr = &*mask as *const MlxArray;
         // SAFETY: q, keys, values and mask are live MLX arrays owned above.
         unsafe {

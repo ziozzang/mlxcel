@@ -373,9 +373,48 @@ pub fn after_layer_visit(visit_idx: usize, h: &MlxArray) -> bool {
     })
 }
 
+static LAST_FINAL_NORM_TAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static LAST_FINAL_NORM_ROW_F32: std::cell::RefCell<Option<Vec<f32>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_last_final_norm_tap(enabled: bool) {
+    LAST_FINAL_NORM_TAP_ACTIVE.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        LAST_FINAL_NORM_ROW_F32.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+pub fn take_last_final_norm_row_f32() -> Option<Vec<f32>> {
+    LAST_FINAL_NORM_ROW_F32.with(|c| c.borrow_mut().take())
+}
+
 /// Record post-final-RMSNorm sequence hidden state `h_norm` (`[1, T, H]`) prior to `lm_head`.
 #[inline]
 pub fn record_final_norm(h_norm: &MlxArray) {
+    if LAST_FINAL_NORM_TAP_ACTIVE.load(Ordering::Relaxed) {
+        let sh = mlxcel_core::array_shape(h_norm);
+        if sh.len() == 3 && sh[1] >= 1 {
+            let last_t = sh[1] - 1;
+            let row = mlxcel_core::astype(
+                &mlxcel_core::slice(h_norm, &[0, last_t, 0], &[1, last_t + 1, sh[2]]),
+                mlxcel_core::dtype::FLOAT32,
+            );
+            mlxcel_core::eval(&row);
+            let vec = mlxcel_core::utils::array_to_vec_f32(&row);
+            LAST_FINAL_NORM_ROW_F32.with(|c| *c.borrow_mut() = Some(vec));
+        } else if sh.len() == 2 && sh[0] >= 1 {
+            let last_t = sh[0] - 1;
+            let row = mlxcel_core::astype(
+                &mlxcel_core::slice(h_norm, &[last_t, 0], &[last_t + 1, sh[1]]),
+                mlxcel_core::dtype::FLOAT32,
+            );
+            mlxcel_core::eval(&row);
+            let vec = mlxcel_core::utils::array_to_vec_f32(&row);
+            LAST_FINAL_NORM_ROW_F32.with(|c| *c.borrow_mut() = Some(vec));
+        }
+    }
     if !is_active() {
         return;
     }

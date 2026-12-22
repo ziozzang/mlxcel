@@ -770,10 +770,15 @@ fn differentiable_geglu_approx(gate: &MlxArray, up: &MlxArray) -> UniquePtr<MlxA
     let out_dtype = mlxcel_core::array_dtype(up);
     let g = mlxcel_core::astype(gate, mlxcel_core::dtype::FLOAT32);
     let u = mlxcel_core::astype(up, mlxcel_core::dtype::FLOAT32);
-    let g2 = mlxcel_core::multiply(&g, &g);
-    let g3 = mlxcel_core::multiply(&g2, &g);
+    // `tanh(0.7978846 * (x + 0.044715 * x^3))` saturates to exact `+-1.0` in f32 by `|x| = 12.0`;
+    // clamping the polynomial input prevents cubic `g^3` overflow to `inf/NaN` on wide 12B/31B MLPs!
+    let lo = mlxcel_core::full_f32(&[1], -12.0, mlxcel_core::dtype::FLOAT32);
+    let hi = mlxcel_core::full_f32(&[1], 12.0, mlxcel_core::dtype::FLOAT32);
+    let gc = mlxcel_core::minimum(&mlxcel_core::maximum(&g, &lo), &hi);
+    let g2 = mlxcel_core::multiply(&gc, &gc);
+    let g3 = mlxcel_core::multiply(&g2, &gc);
     let inner = mlxcel_core::multiply_scalar(
-        &mlxcel_core::add(&g, &mlxcel_core::multiply_scalar(&g3, 0.044715)),
+        &mlxcel_core::add(&gc, &mlxcel_core::multiply_scalar(&g3, 0.044715)),
         0.797_884_6,
     );
     let one = mlxcel_core::full_f32(&[1], 1.0, mlxcel_core::dtype::FLOAT32);
@@ -4744,6 +4749,11 @@ impl Gemma4TextModel {
         if input_embeddings.is_none() && crate::special::external_engram::is_external_engram_active() {
             crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
         }
+        if input_embeddings.is_none()
+            && crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active()
+        {
+            crate::special::gemma4_12b_ngram_lora_port::observe_gemma4_port_tokens(input_ids);
+        }
         let mut h = if let Some(embeddings) = input_embeddings {
             mlxcel_core::copy(embeddings)
         } else {
@@ -5174,6 +5184,12 @@ impl Gemma4TextModel {
                 crate::special::rank2_adapter::enter_layer_visit(visit_idx, i, n_layers);
             if let Some(ext_h) = crate::special::external_engram::maybe_apply_residual_hook(i, &h) {
                 h = ext_h;
+                normed_h = None;
+            }
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(i, &h)
+            {
+                h = port_h;
                 normed_h = None;
             }
             let layer = &self.layers[i];
@@ -5697,6 +5713,18 @@ impl Gemma4TextModel {
         let l = trunk.seq_len;
         let ple_dim = self.config.hidden_size_per_layer_input as i32;
         let mut h = mlxcel_core::copy(&trunk.h_split);
+        let mut caches = self.make_caches();
+        let (global_mask, sliding_mask) = if l > 1 {
+            text_prefill_masks(
+                self.first_sliding_attention(),
+                &h,
+                &caches,
+                l,
+                self.config.sliding_window as i32,
+            )
+        } else {
+            (None, None)
+        };
         let mut local_shared_kv: HashMap<usize, (UniquePtr<MlxArray>, UniquePtr<MlxArray>)> =
             HashMap::new();
 
@@ -5704,8 +5732,17 @@ impl Gemma4TextModel {
             if let Some(ext_h) = crate::special::external_engram::maybe_apply_residual_hook(i, &h) {
                 h = ext_h;
             }
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(i, &h)
+            {
+                h = port_h;
+            }
             let layer = &self.layers[i];
             let mut dummy_cache = SharedKvCachePlaceholder::default();
+            let cache: &mut dyn CacheInterface = match caches[i].as_interface_opt() {
+                Some(c) => c,
+                None => &mut dummy_cache,
+            };
             let mut shared_kv = None;
             if layer.self_attn.is_kv_shared_layer
                 && let Some(ref_idx) = layer.self_attn.kv_shared_layer_index
@@ -5716,11 +5753,15 @@ impl Gemma4TextModel {
                     shared_kv = Some((k.as_ref().unwrap(), v.as_ref().unwrap()));
                 }
             }
+            let local_mask = match layer.layer_type.as_str() {
+                "full_attention" => global_mask.as_ref().map(|m| m.as_ref().unwrap()),
+                _ => sliding_mask.as_ref().map(|m| m.as_ref().unwrap()),
+            };
             let rel_idx = (i - trunk.split_layer) as i32;
             let layer_input = (ple_dim > 0)
                 .then(|| slice_layer_input(tail_per_layer_inputs, rel_idx, b, l, ple_dim));
             let (next_h, stored_kv) =
-                layer.forward(&h, None, &mut dummy_cache, layer_input.as_deref(), shared_kv);
+                layer.forward(&h, local_mask, cache, layer_input.as_deref(), shared_kv);
             h = next_h;
             if let Some((keys, values)) = stored_kv {
                 local_shared_kv.insert(i, (keys, values));

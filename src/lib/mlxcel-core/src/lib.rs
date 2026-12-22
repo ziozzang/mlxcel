@@ -5011,6 +5011,15 @@ pub fn causal_attention(
 ) -> UniquePtr<MlxArray> {
     let q_len = ffi::array_shape(q)[2];
     let k_len = ffi::array_shape(k)[2];
+    if runtime_lora::is_traced_vjp_active() {
+        let offset = (k_len - q_len).max(0);
+        let mask = utils::create_causal_mask_with_window_full(
+            q_len,
+            offset,
+            (window_size > 0).then_some(window_size),
+        );
+        return layers::differentiable_sdpa(q, k, v, scale, Some(&mask), softcap);
+    }
 
     // Decode single-query fast path:
     // - Causal masking is unnecessary when q_len == 1 (no future positions).

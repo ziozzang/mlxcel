@@ -34,6 +34,7 @@ use super::shapes;
 use super::stream::arena::LayerStream;
 
 pub(crate) struct Qwen4ExpMoeBlock {
+    layer_idx: usize,
     router: UnifiedLinear,
     experts: SwitchGLU,
     /// The layer's slot arena when experts stream from disk; `experts` then
@@ -111,16 +112,18 @@ impl Qwen4ExpMoeBlock {
         };
         // Streaming swaps the checkpoint's stacked planes for slot tensors of
         // the same layout; the shape checks above still ran on the real ones.
+        let parsed_layer = layer_index(prefix)?;
         let (stream, slot_weights) = match &config.expert_stream {
             Some(plan) => {
                 let (stream, slots) =
-                    LayerStream::new(std::sync::Arc::clone(plan), layer_index(prefix)?, prefix)?;
+                    LayerStream::new(std::sync::Arc::clone(plan), parsed_layer, prefix)?;
                 (Some(stream), Some(slots))
             }
             None => (None, None),
         };
         let expert_weights = slot_weights.as_ref().unwrap_or(weights);
         Ok(Self {
+            layer_idx: parsed_layer,
             router: linear("gate", experts)?,
             experts: SwitchGLU::from_weights(
                 expert_weights,
@@ -165,10 +168,30 @@ impl Qwen4ExpMoeBlock {
         } else {
             logits
         };
+        let dormant_active = crate::special::moe_dormant_expert_lora::is_dormant_moe_active();
+        let logits = if dormant_active {
+            crate::special::moe_dormant_expert_lora::apply_router_delta_and_record(
+                self.layer_idx,
+                &x_flat,
+                logits,
+                n_experts as usize,
+                self.num_experts_per_tok as usize,
+                false,
+            )
+        } else {
+            logits
+        };
         let gates = mlxcel_core::softmax_precise(&logits, -1);
         let kth = n_experts - self.num_experts_per_tok;
         let order = mlxcel_core::argpartition(&gates, kth, -1);
         let topk = mlxcel_core::slice(&order, &[0, kth], &[tokens, n_experts]);
+        if dormant_active {
+            crate::special::moe_dormant_expert_lora::observe_selected_topk(
+                self.layer_idx,
+                &topk,
+                n_experts as usize,
+            );
+        }
         let mut scores = mlxcel_core::take_along_axis(&gates, &topk, -1);
         if self.norm_topk_prob {
             let sum = mlxcel_core::sum_axis_native_dtype(&scores, -1, true);
@@ -194,7 +217,18 @@ impl Qwen4ExpMoeBlock {
         };
         let scores = mlxcel_core::expand_dims(&scores, -1);
         let weighted = mlxcel_core::multiply(&expert_out, &scores);
-        let routed = mlxcel_core::sum_axis_native_dtype(&weighted, -2, false);
+        let mut routed = mlxcel_core::sum_axis_native_dtype(&weighted, -2, false);
+        if dormant_active {
+            routed = crate::special::moe_dormant_expert_lora::apply_single_expert_routed_delta(
+                self.layer_idx,
+                &x_flat,
+                &topk,
+                &scores,
+                &logits,
+                self.num_experts_per_tok as usize,
+                routed,
+            );
+        }
 
         // The shared expert is a dense SwiGLU MLP whose projections may be
         // unquantized; a verify block runs it one row at a time so each row

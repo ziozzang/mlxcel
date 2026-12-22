@@ -5850,6 +5850,12 @@ pub fn compiled_swiglu_mlp_fp16(
     up_proj: &UnifiedLinear,
     down_proj: &UnifiedLinear,
 ) -> Option<crate::UniquePtr<MlxArray>> {
+    if gate_proj.has_active_runtime_lora()
+        || up_proj.has_active_runtime_lora()
+        || down_proj.has_active_runtime_lora()
+    {
+        return None;
+    }
     let gate_lin = gate_proj.regular_weight()?;
     let up_lin = up_proj.regular_weight()?;
     let down_lin = down_proj.regular_weight()?;
@@ -6203,6 +6209,61 @@ pub fn metal4_causal_attention(
 /// stale, so the groups above are a summary. Regenerate the exact list with
 /// `grep -rln 'layers::attention(' src --include='*.rs' | grep -v 'tests\.rs$'`
 /// (the two MLA files import it by name and are not in that list).
+/// Pure-MLX differentiable scaled dot-product attention (`q @ k^T * scale [+ softcap] [+ mask] -> softmax -> @ v`)
+/// used automatically whenever `runtime_lora::is_traced_vjp_active()` is true.
+pub fn differentiable_sdpa(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    scale: f32,
+    mask: Option<&MlxArray>,
+    softcap: f32,
+) -> UniquePtr<MlxArray> {
+    let q_dtype = ffi::array_dtype(q);
+    let q_shape = ffi::array_shape(q);
+    let k_shape = ffi::array_shape(k);
+    let (b, h_q, l_q, d) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (h_kv, l_k) = (k_shape[1], k_shape[2]);
+
+    let (k_rep, v_rep) = if h_q > h_kv && h_kv > 0 && h_q % h_kv == 0 {
+        let rep = h_q / h_kv;
+        let ke = ffi::reshape(k, &[b, h_kv, 1, l_k, d]);
+        let kb = ffi::broadcast_to(&ke, &[b, h_kv, rep, l_k, d]);
+        let kr = ffi::reshape(&kb, &[b, h_q, l_k, d]);
+        let v_d = ffi::array_shape(v)[3];
+        let ve = ffi::reshape(v, &[b, h_kv, 1, l_k, v_d]);
+        let vb = ffi::broadcast_to(&ve, &[b, h_kv, rep, l_k, v_d]);
+        let vr = ffi::reshape(&vb, &[b, h_q, l_k, v_d]);
+        (kr, vr)
+    } else {
+        (ffi::copy(k), ffi::copy(v))
+    };
+
+    let q_f = ffi::astype(q, crate::dtype::FLOAT32);
+    let k_f = ffi::astype(&k_rep, crate::dtype::FLOAT32);
+    let v_f = ffi::astype(&v_rep, crate::dtype::FLOAT32);
+    let k_t = ffi::transpose_axes(&k_f, &[0, 1, 3, 2]);
+    let mut scores = crate::multiply_scalar(&ffi::matmul(&q_f, &k_t), scale);
+    if softcap > 0.0 {
+        let div = crate::multiply_scalar(&scores, 1.0 / softcap);
+        scores = crate::multiply_scalar(&ffi::tanh(&div), softcap);
+    }
+    if let Some(m) = mask {
+        let m_dtype = ffi::array_dtype(m);
+        if m_dtype == crate::dtype::BOOL {
+            let neg_inf = crate::from_slice_f32(&[-1e9], &[1]);
+            scores = ffi::where_cond(m, &scores, &neg_inf);
+        } else {
+            let m_f = ffi::astype(m, crate::dtype::FLOAT32);
+            scores = ffi::add(&scores, &m_f);
+        }
+    }
+    let _ = l_q;
+    let probs = ffi::softmax(&scores, -1);
+    let out = ffi::matmul(&probs, &v_f);
+    ffi::astype(&out, q_dtype)
+}
+
 pub fn attention(
     q: &MlxArray,
     k: &MlxArray,
@@ -6212,6 +6273,9 @@ pub fn attention(
     softcap: f32,
     window_size: i32,
 ) -> UniquePtr<MlxArray> {
+    if crate::runtime_lora::is_traced_vjp_active() {
+        return differentiable_sdpa(q, k, v, scale, mask, softcap);
+    }
     // `attention` always issues an array-masked (or unmasked) SDPA through
     // `fast_scaled_dot_product_attention`; it never asks MLX for causal mode,
     // so `do_causal` is false here. The causal entry point is

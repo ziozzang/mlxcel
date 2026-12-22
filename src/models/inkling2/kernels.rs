@@ -60,6 +60,9 @@ pub(crate) fn enabled_from(value: Option<&str>) -> bool {
 
 /// Whether [`KERNELS_ENV`] leaves the kernels on.
 pub(crate) fn enabled() -> bool {
+    if mlxcel_core::runtime_lora::is_traced_vjp_active() {
+        return false;
+    }
     enabled_from(std::env::var(KERNELS_ENV).ok().as_deref())
 }
 

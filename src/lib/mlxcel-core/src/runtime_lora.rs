@@ -74,31 +74,111 @@ pub struct TracedLoraSlotSpec {
     pub out_features: i32,
 }
 
-thread_local! {
-    static TRACED_LORA_THETA_PTR: Cell<*const MlxArray> = const { Cell::new(std::ptr::null()) };
-    static PENDING_TRACED_SLOTS: RefCell<HashMap<String, TracedLoraSlotSpec>> =
-        RefCell::new(HashMap::new());
+/// Automatically discovered and claimed linear projection during `load_model`
+/// when `stage_auto_traced_builder` is active.
+#[derive(Debug, Clone)]
+pub struct AutoClaimedLoraTarget {
+    pub prefix: String,
+    pub in_features: usize,
+    pub out_features: usize,
+    pub rank: usize,
+    pub a_offset: usize,
+    pub b_offset: usize,
 }
 
-/// RAII guard binding a traced 1-D `MlxArray` (`theta`) inside a
-/// `value_and_grad_1` closure so claimed `RuntimeLoraTerm`s differentiate
-/// directly with respect to `theta`.
+struct AutoTracedLoraBuilder {
+    rank: i32,
+    base_scale: f32,
+    handle: SharedLoraScale,
+    predicate: Box<dyn Fn(&str) -> bool>,
+    cursor: i32,
+    claimed: Vec<AutoClaimedLoraTarget>,
+}
+
+thread_local! {
+    static TRACED_LORA_THETA_PTR: Cell<*const MlxArray> = const { Cell::new(std::ptr::null()) };
+    static TRACED_LORA_VJP_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static PENDING_TRACED_SLOTS: RefCell<HashMap<String, TracedLoraSlotSpec>> =
+        RefCell::new(HashMap::new());
+    static AUTO_TRACED_BUILDER: RefCell<Option<AutoTracedLoraBuilder>> = const { RefCell::new(None) };
+}
+
+/// Stage an architecture-agnostic auto-claiming LoRA builder for the next
+/// `load_model(...)` call on this thread. Every `UnifiedLinear` / `FusedQKVLinear`
+/// / `MuseLinear` whose `prefix` satisfies `predicate(prefix)` is automatically
+/// assigned a contiguous `(a_offset, b_offset)` slice using its real `(in_features, out_features)`.
+pub fn stage_auto_traced_builder<F>(
+    rank: usize,
+    base_scale: f32,
+    handle: SharedLoraScale,
+    predicate: F,
+) where
+    F: Fn(&str) -> bool + 'static,
+{
+    AUTO_TRACED_BUILDER.with(|b| {
+        *b.borrow_mut() = Some(AutoTracedLoraBuilder {
+            rank: rank as i32,
+            base_scale,
+            handle,
+            predicate: Box::new(predicate),
+            cursor: 0,
+            claimed: Vec::new(),
+        });
+    });
+}
+
+/// Drain the auto-claimed targets and total flat parameter count after `load_model(...)`.
+pub fn take_auto_traced_claimed() -> (Vec<AutoClaimedLoraTarget>, usize) {
+    AUTO_TRACED_BUILDER.with(|b| match b.borrow_mut().take() {
+        Some(st) => (st.claimed, st.cursor as usize),
+        None => (Vec::new(), 0),
+    })
+}
+
+/// Returns `true` while a `TracedLoraThetaGuard` entered in VJP autograd mode is
+/// active on the current thread (so attention/MoE dispatchers switch from
+/// non-differentiable fused Metal kernels to pure-MLX differentiable ops).
+#[inline]
+pub fn is_traced_vjp_active() -> bool {
+    TRACED_LORA_VJP_ACTIVE.with(Cell::get)
+}
+
+/// RAII guard binding a 1-D `MlxArray` (`theta`) so claimed `RuntimeLoraTerm`s
+/// read `(a_t, b_t)` directly from `theta` (either traced inside `value_and_grad_1`
+/// or hot-mounted for zero-reload inference).
 pub struct TracedLoraThetaGuard {
     prev: *const MlxArray,
+    prev_vjp: bool,
 }
 
 impl TracedLoraThetaGuard {
+    /// Enter VJP autograd mode (`is_traced_vjp_active() == true`).
+    ///
     /// # Safety
     /// `traced_theta` must outlive the returned guard on the current thread.
     pub unsafe fn enter(traced_theta: &MlxArray) -> Self {
         let prev = TRACED_LORA_THETA_PTR.with(|c| c.replace(traced_theta as *const MlxArray));
-        Self { prev }
+        let prev_vjp = TRACED_LORA_VJP_ACTIVE.with(|c| c.replace(true));
+        Self { prev, prev_vjp }
+    }
+
+    /// Enter zero-reload hot-swap inference mode (`is_traced_vjp_active() == false`),
+    /// keeping 100% of native fused Metal attention/MoE/RoPE kernels active while
+    /// reading trained LoRA parameters from `trained_theta`.
+    ///
+    /// # Safety
+    /// `trained_theta` must outlive the returned guard on the current thread.
+    pub unsafe fn enter_inference(trained_theta: &MlxArray) -> Self {
+        let prev = TRACED_LORA_THETA_PTR.with(|c| c.replace(trained_theta as *const MlxArray));
+        let prev_vjp = TRACED_LORA_VJP_ACTIVE.with(|c| c.replace(false));
+        Self { prev, prev_vjp }
     }
 }
 
 impl Drop for TracedLoraThetaGuard {
     fn drop(&mut self) {
         TRACED_LORA_THETA_PTR.with(|c| c.set(self.prev));
+        TRACED_LORA_VJP_ACTIVE.with(|c| c.set(self.prev_vjp));
     }
 }
 
@@ -485,6 +565,7 @@ pub fn stage_with_embeddings(
 pub fn has_pending() -> bool {
     PENDING.with(|pending| !pending.borrow().is_empty())
         || PENDING_EMBEDDINGS.with(|pending| !pending.borrow().is_empty())
+        || AUTO_TRACED_BUILDER.with(|b| b.borrow().is_some())
 }
 
 /// Claim the staged terms for `prefix`. The terms are held in f32 (see
@@ -575,6 +656,42 @@ pub fn claim_linear(
 ) -> Result<Vec<RuntimeLoraTerm>, String> {
     if !has_pending() {
         return Ok(Vec::new());
+    }
+    if let Some(auto_term) = AUTO_TRACED_BUILDER.with(|b| {
+        let mut opt = b.borrow_mut();
+        let st = opt.as_mut()?;
+        if !(st.predicate)(prefix) {
+            return None;
+        }
+        let rank = st.rank;
+        let a_offset = st.cursor;
+        let b_offset = a_offset + in_features * rank;
+        st.cursor = b_offset + rank * out_features;
+        st.claimed.push(AutoClaimedLoraTarget {
+            prefix: prefix.to_string(),
+            in_features: in_features as usize,
+            out_features: out_features as usize,
+            rank: rank as usize,
+            a_offset: a_offset as usize,
+            b_offset: b_offset as usize,
+        });
+        Some(RuntimeLoraTerm {
+            handle: st.handle.clone(),
+            base_scale: st.base_scale,
+            a_t: crate::zeros(&[in_features, rank], crate::dtype::FLOAT32),
+            b_t: crate::zeros(&[rank, out_features], crate::dtype::FLOAT32),
+            traced_slot: Some(TracedLoraSlotSpec {
+                a_offset,
+                in_features,
+                rank,
+                b_offset,
+                out_features,
+            }),
+        })
+    }) {
+        let mut terms = claim(prefix);
+        terms.push(auto_term);
+        return Ok(terms);
     }
     PENDING.with(|pending| {
         pending

@@ -212,6 +212,80 @@ impl MuseGlimmerTextModel {
         self.hidden_size
     }
 
+    /// Evaluates and freezes layers `0..end_layer` once for cached-trunk shallow LoRA VJP.
+    pub fn forward_prefix_frozen(
+        &self,
+        input_ids: &MlxArray,
+        end_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let end = end_layer.min(self.layers.len());
+        let mut caches = self.make_muse_caches();
+        let mut h = self.numerics.residual_input(self.embed_input_ids(input_ids));
+        for i in 0..end {
+            h = self.layers[i].forward(&h, &mut caches[i], None);
+        }
+        mlxcel_core::eval(&h);
+        h
+    }
+
+    /// Runs layers `start_layer..num_layers` + final `MuseRmsNorm` inside a VJP tape.
+    pub fn forward_suffix_normed(
+        &self,
+        h_prefix: &MlxArray,
+        start_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let start = start_layer.min(self.layers.len());
+        let mut caches = self.make_muse_caches();
+        let mut h = mlxcel_core::copy(h_prefix);
+        for i in start..self.layers.len() {
+            h = self.layers[i].forward(&h, &mut caches[i], None);
+        }
+        self.norm.forward(&h)
+    }
+
+    /// Projects normalized `[1, N_sup, H]` hidden rows through `lm_head` + `softcap_logits`.
+    pub fn logits_from_normed(&self, normed_h: &MlxArray) -> UniquePtr<MlxArray> {
+        let logits = self.lm_head.forward(normed_h);
+        Self::softcap_logits(
+            &logits,
+            self.output_multiplier,
+            self.final_logit_softcapping,
+        )
+    }
+
+    /// Extracts a compact `[H, V_sub]` float32 readout matrix for active sub-vocabulary VJP.
+    pub fn build_subvocab_head_weight_t(&self, subvocab_ids: &[i32]) -> UniquePtr<MlxArray> {
+        let h_dim = self.hidden_size as i32;
+        let eye = mlxcel_core::eye(h_dim, h_dim, 0, mlxcel_core::dtype::FLOAT32);
+        let eye_3d = mlxcel_core::reshape(&eye, &[1, h_dim, h_dim]);
+        let full_t = mlxcel_core::astype(&self.lm_head.forward(&eye_3d), mlxcel_core::dtype::FLOAT32);
+        let ids_arr = mlxcel_core::from_slice_i32(subvocab_ids, &[subvocab_ids.len() as i32]);
+        let sub_3d = mlxcel_core::take(&full_t, &ids_arr, 2);
+        let w_sub_t = mlxcel_core::reshape(&sub_3d, &[h_dim, subvocab_ids.len() as i32]);
+        mlxcel_core::eval(&w_sub_t);
+        w_sub_t
+    }
+
+    /// Differentiable `[N_sup, V_sub]` sub-vocabulary logits with `Muse` multiplier + `tanh` softcap.
+    pub fn subvocab_logits_from_normed(
+        &self,
+        normed_h_2d: &MlxArray,
+        w_sub_t: &MlxArray,
+        extra_delta_2d: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        let h_f32 = mlxcel_core::astype(normed_h_2d, mlxcel_core::dtype::FLOAT32);
+        let raw = mlxcel_core::matmul(&h_f32, w_sub_t);
+        let capped = Self::softcap_logits(
+            &raw,
+            self.output_multiplier,
+            self.final_logit_softcapping,
+        );
+        match extra_delta_2d {
+            Some(d) => mlxcel_core::add(&capped, d),
+            None => capped,
+        }
+    }
+
     /// 1-pass forward capture (`0` backprop) of selected active zone layers `(K_raw, R(-M) K, V_raw)`
     /// plus unit context key at `gate_layer` (`L_embed`) for `ExternalEngramSidecar::SharedKvHub`.
     pub fn capture_selected_kv_layers_unrotated(

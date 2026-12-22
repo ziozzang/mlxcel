@@ -321,6 +321,97 @@ impl Inkling2Model {
         self.layer_indices.len()
     }
 
+    pub fn num_physical_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Evaluates visits `0..split_visit` (`split_visit` in the postlude, `>= 42` on Mini)
+    /// once outside VJP and snapshots `(x, blocks)` for fast postlude LoRA VJP.
+    pub fn forward_postlude_prefix_frozen(
+        &self,
+        input_ids: &MlxArray,
+        split_visit: usize,
+    ) -> (UniquePtr<MlxArray>, Vec<UniquePtr<MlxArray>>) {
+        let embeddings = self.normalized_input_embeddings(input_ids);
+        let mut caches = self.make_internal_caches();
+        let _rows = self.row_invariant_scope(&mlxcel_core::array_shape(&embeddings));
+        let mut x = mlxcel_core::copy(&embeddings);
+        let mut blocks: Vec<UniquePtr<MlxArray>> = Vec::new();
+        let mut prelude: Option<(UniquePtr<MlxArray>, Vec<UniquePtr<MlxArray>>)> = None;
+        let mut bank: Option<UniquePtr<MlxArray>> = None;
+        let hidden = self.config.text_config.hidden_size as i32;
+        let end_visit = split_visit.min(self.layer_indices.len());
+
+        for (visit, &index) in self.layer_indices[..end_visit].iter().enumerate() {
+            if let Some(lc) = self.loop_config
+                && index == lc.core_start
+            {
+                match &prelude {
+                    None => prelude = Some((mlxcel_core::copy(&x), copy_all(&blocks))),
+                    Some((prelude_x, prelude_blocks)) => {
+                        let mut states: Vec<_> = blocks[prelude_blocks.len() + 1..]
+                            .iter()
+                            .map(|block| mlxcel_core::astype(block, dtype::FLOAT32))
+                            .collect();
+                        states.push(mlxcel_core::astype(&x, dtype::FLOAT32));
+                        let stacked = mlxcel_core::stack_owned(&states, -2);
+                        bank = Some(mlxcel_core::fast_rms_norm_no_weight(&stacked, 1e-6));
+                        x = mlxcel_core::copy(prelude_x);
+                        blocks = copy_all(prelude_blocks);
+                    }
+                }
+            }
+            let messages = match (self.loop_config, &bank) {
+                (Some(lc), Some(bank)) if index < lc.core_end => {
+                    let query = &self.message_queries[index - lc.core_start];
+                    Some(row_invariant::per_position(bank, |bank| {
+                        let scores =
+                            mlxcel_core::matmul(query, &mlxcel_core::swap_axes(bank, -1, -2));
+                        let scores =
+                            mlxcel_core::multiply_scalar(&scores, attention::inverse_sqrt(hidden));
+                        mlxcel_core::matmul(&mlxcel_core::softmax(&scores, -1), bank)
+                    }))
+                }
+                _ => None,
+            };
+            let mut visit_rows: Vec<&mut InklingLayerCache> = vec![&mut caches[visit]];
+            x = self.layers[index].forward(&x, &mut blocks, &mut visit_rows, messages.as_deref());
+        }
+        mlxcel_core::eval(&x);
+        for b in &blocks {
+            mlxcel_core::eval(b);
+        }
+        (x, blocks)
+    }
+
+    /// Runs postlude visits `split_visit..visit_count` + `final_input` inside a VJP tape.
+    pub fn forward_postlude_suffix_pre_norm(
+        &self,
+        x_prefix: &MlxArray,
+        blocks_prefix: &[UniquePtr<MlxArray>],
+        split_visit: usize,
+    ) -> UniquePtr<MlxArray> {
+        let _rows = row_invariant::Scope::enter(row_invariant::Mode {
+            kernel: false,
+            verify_block: false,
+        });
+        let mut caches = self.make_internal_caches();
+        let mut x = mlxcel_core::copy(x_prefix);
+        let mut blocks = copy_all(blocks_prefix);
+        let start = split_visit.min(self.layer_indices.len());
+        for (visit, &index) in self.layer_indices.iter().enumerate().skip(start) {
+            let mut visit_rows: Vec<&mut InklingLayerCache> = vec![&mut caches[visit]];
+            x = self.layers[index].forward(&x, &mut blocks, &mut visit_rows, None);
+        }
+        let out = self.final_input.forward(&blocks, &x);
+        mlxcel_core::squeeze_axis(&mlxcel_core::utils::slice_axis(&out, -2, 0, 1), -2)
+    }
+
+    /// Projects pre-norm `[1, N_sup, H]` hidden rows through `norm` + `head` + softcap.
+    pub fn logits_from_pre_norm(&self, pre_norm_h: &MlxArray) -> UniquePtr<MlxArray> {
+        self.project(pre_norm_h)
+    }
+
     /// `embed_norm(embed_tokens(ids))`: the matrix image features are
     /// scattered into before the decoder.
     pub fn normalized_input_embeddings(&self, input: &MlxArray) -> UniquePtr<MlxArray> {

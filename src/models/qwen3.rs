@@ -934,6 +934,42 @@ impl Qwen3Model {
         states
     }
 
+    /// Evaluates and freezes layers `0..end_layer` once for cached-trunk shallow LoRA VJP.
+    pub fn forward_prefix_frozen(
+        &self,
+        input_ids: &MlxArray,
+        end_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let end = end_layer.min(self.layers.len());
+        let mut caches = self.make_caches();
+        let mut h = self.embed_tokens.forward(input_ids);
+        for i in 0..end {
+            h = self.layers[i].forward(&h, &mut caches[i], None);
+        }
+        mlxcel_core::eval(&h);
+        h
+    }
+
+    /// Runs layers `start_layer..num_layers` + final `RMSNorm` inside a VJP tape.
+    pub fn forward_suffix_normed(
+        &self,
+        h_prefix: &MlxArray,
+        start_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let start = start_layer.min(self.layers.len());
+        let mut caches = self.make_caches();
+        let mut h = mlxcel_core::copy(h_prefix);
+        for i in start..self.layers.len() {
+            h = self.layers[i].forward(&h, &mut caches[i], None);
+        }
+        self.norm.forward(&h)
+    }
+
+    /// Projects normalized `[1, N_sup, H]` hidden rows to vocabulary logits.
+    pub fn logits_from_normed(&self, normed_h: &MlxArray) -> UniquePtr<MlxArray> {
+        self.logits_from_hidden(normed_h)
+    }
+
     /// Forward with optional pre-computed embeddings (for VLM prefill).
     /// Used by: MiniCPM-o VLM
     pub fn forward_impl(

@@ -31,6 +31,7 @@ use super::quant::{ExpertQuant, Inkling2QuantTable, MXFP8, NVFP4};
 use crate::models::switch_layers::{SwitchGLU, SwitchGluActivation};
 
 pub struct Inkling2Moe {
+    layer_idx: usize,
     /// f32 `[experts, hidden]`.
     gate_weight: UniquePtr<MlxArray>,
     /// f32 `[experts]`.
@@ -170,6 +171,7 @@ impl Inkling2Moe {
         let grouped = super::kernels::grouped_experts_wanted(config, super::kernels::enabled())
             && super::kernels::grouped_experts_supported(&experts_glu);
         Ok(Self {
+            layer_idx: layer,
             gate_weight: mlxcel_core::astype(gate_weight, dtype::FLOAT32),
             bias,
             experts: experts_glu,
@@ -179,8 +181,8 @@ impl Inkling2Moe {
         })
     }
 
-    /// `(indices [N, k] uint32-compatible, weights [N, k] f32)`.
-    fn route(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+    /// `(indices [N, k] uint32-compatible, weights [N, k] f32, sel_scores [N, E] f32)`.
+    fn route(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let moe_hook = crate::special::moe_router::is_moe_hook_active();
         let raw_logits = mlxcel_core::row_invariant::dense(
             &mlxcel_core::astype(x, dtype::FLOAT32),
@@ -189,6 +191,19 @@ impl Inkling2Moe {
         let n_experts = *mlxcel_core::array_shape(&raw_logits).last().unwrap_or(&0) as usize;
         let raw_logits = if moe_hook {
             crate::special::moe_router::apply_pre_router_overrides(raw_logits, n_experts)
+        } else {
+            raw_logits
+        };
+        let dormant_active = crate::special::moe_dormant_expert_lora::is_dormant_moe_active();
+        let raw_logits = if dormant_active {
+            crate::special::moe_dormant_expert_lora::apply_router_delta_and_record(
+                self.layer_idx,
+                x,
+                raw_logits,
+                n_experts,
+                self.top_k as usize,
+                true,
+            )
         } else {
             raw_logits
         };
@@ -212,6 +227,13 @@ impl Inkling2Moe {
         let order = mlxcel_core::argpartition(&biased, self.top_k - 1, -1);
         let rows = mlxcel_core::array_shape(&order)[0];
         let indices = mlxcel_core::slice(&order, &[0, 0], &[rows, self.top_k]);
+        if dormant_active {
+            crate::special::moe_dormant_expert_lora::observe_selected_topk(
+                self.layer_idx,
+                &indices,
+                n_experts,
+            );
+        }
         let picked = mlxcel_core::take_along_axis(&scores, &indices, -1);
         let total = mlxcel_core::add(
             &mlxcel_core::sum_axis(&picked, -1, true),
@@ -224,7 +246,7 @@ impl Inkling2Moe {
                 &indices, weights, n_experts,
             );
         }
-        (indices, weights)
+        (indices, weights, raw_logits)
     }
 
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
@@ -232,8 +254,10 @@ impl Inkling2Moe {
         let hidden = shape[shape.len() - 1];
         let tokens: i32 = shape[..shape.len() - 1].iter().product();
         let flat = mlxcel_core::reshape(x, &[tokens, hidden]);
-        let (indices, weights) = self.route(&flat);
-        let grouped = (self.grouped && super::kernels::grouped_experts_apply(x, self.top_k))
+        let (indices, weights, raw_logits) = self.route(&flat);
+        let grouped = (!mlxcel_core::runtime_lora::is_traced_vjp_active()
+            && self.grouped
+            && super::kernels::grouped_experts_apply(x, self.top_k))
             .then(|| super::kernels::grouped_expert_projections(&self.experts, &flat, &indices))
             .flatten();
         let out = match grouped {
@@ -241,11 +265,24 @@ impl Inkling2Moe {
             None => expert_projections(&self.experts, &flat, &indices),
         };
         let out_dtype = mlxcel_core::array_dtype(&out);
+        let exp_weights = mlxcel_core::expand_dims(&weights, -1);
         let weighted = mlxcel_core::multiply(
             &mlxcel_core::astype(&out, dtype::FLOAT32),
-            &mlxcel_core::expand_dims(&weights, -1),
+            &exp_weights,
         );
-        let combined = mlxcel_core::astype(&mlxcel_core::sum_axis(&weighted, -2, false), out_dtype);
+        let mut combined_f32 = mlxcel_core::sum_axis(&weighted, -2, false);
+        if crate::special::moe_dormant_expert_lora::is_dormant_moe_active() {
+            combined_f32 = crate::special::moe_dormant_expert_lora::apply_single_expert_routed_delta(
+                self.layer_idx,
+                &flat,
+                &indices,
+                &exp_weights,
+                &raw_logits,
+                self.top_k as usize,
+                combined_f32,
+            );
+        }
+        let combined = mlxcel_core::astype(&combined_f32, out_dtype);
         mlxcel_core::reshape(&combined, &shape)
     }
 }
