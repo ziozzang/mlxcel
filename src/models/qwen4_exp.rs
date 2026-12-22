@@ -1193,6 +1193,13 @@ impl Qwen4ExpModel {
         Ok((vals, width))
     }
 
+    /// Differentiable full-sequence forward pass returning `[B, L, hidden]` pre-head states
+    /// so supervised-position-only PLE VJP can gather `sup_pos` before running `lm_head`.
+    pub(crate) fn forward_hidden_for_training(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
+        let mut caches = self.make_internal_caches();
+        self.forward_hidden(input_ids, None, &mut caches, None)
+    }
+
     /// Differentiable full-sequence forward pass returning `[1, L, vocab]` logits
     /// with fresh internal caches (for native in-server MLX VJP training).
     pub(crate) fn forward_logits_for_training(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {

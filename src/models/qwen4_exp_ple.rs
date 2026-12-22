@@ -608,6 +608,12 @@ impl PleLayer {
             .lookup(&ids)
             .unwrap_or_else(|error| panic!("Qwen4-Exp PLE lookup failed: {error}"));
         let rows = crate::special::ple_overlay::apply_active_ple_overlay(&ids, rows);
+        let rows = crate::special::qwen4_canonical_ple::apply_qwen4_canonical_ple_hook(
+            tokens,
+            &ids,
+            self.hasher.ngram_heads(),
+            rows,
+        );
         self.gather_ahead(tokens.len(), cache);
         let batch = tokens.len() as i32;
         let length = tokens.first().map_or(0, Vec::len) as i32;
@@ -743,9 +749,22 @@ impl PleLayer {
         let gate =
             mlxcel_core::sum_axis_native_dtype(&mlxcel_core::multiply(&keys, &queries), -1, true);
         let gate = mlxcel_core::divide_scalar(&gate, (self.hidden_size as f32).sqrt());
-        let floor = mlxcel_core::full_f32(&[1], 1e-6, mlxcel_core::array_dtype(&gate));
-        let magnitude = mlxcel_core::sqrt(&mlxcel_core::maximum(&mlxcel_core::abs(&gate), &floor));
-        let gate = mlxcel_core::multiply(&mlxcel_core::sign(&gate), &magnitude);
+        let gate = if crate::special::ple_trainer::is_autograd_active() {
+            // Smooth C-infinity signed-sqrt surrogate `s / (s^2 + 1e-4)^(1/4)` during VJP backward
+            // so near-zero PLE gate coordinates never suffer `1 / sqrt(1e-6) = 1000x` gradient spikes.
+            let gf = mlxcel_core::astype(&gate, mlxcel_core::dtype::FLOAT32);
+            let eps = mlxcel_core::full_f32(&[1], 1e-4, mlxcel_core::dtype::FLOAT32);
+            let denom = mlxcel_core::sqrt(&mlxcel_core::sqrt(&mlxcel_core::add(
+                &mlxcel_core::square(&gf),
+                &eps,
+            )));
+            mlxcel_core::astype(&mlxcel_core::divide(&gf, &denom), mlxcel_core::array_dtype(&gate))
+        } else {
+            let floor = mlxcel_core::full_f32(&[1], 1e-6, mlxcel_core::array_dtype(&gate));
+            let magnitude =
+                mlxcel_core::sqrt(&mlxcel_core::maximum(&mlxcel_core::abs(&gate), &floor));
+            mlxcel_core::multiply(&mlxcel_core::sign(&gate), &magnitude)
+        };
         let gated = mlxcel_core::multiply(
             &mlxcel_core::sigmoid(&gate),
             &mlxcel_core::expand_dims(&values, -2),
@@ -760,7 +779,14 @@ impl PleLayer {
                 tokens: tokens.to_vec(),
             });
         }
-        mlxcel_core::add(&gated, &conv)
+        let native_ple_delta = mlxcel_core::add(&gated, &conv);
+        crate::special::deepseek_qwen4_engram_graft::maybe_apply_deepseek_layer1_engram_graft(
+            hidden,
+            tokens,
+            self.hc_count,
+            self.hidden_size,
+            native_ple_delta,
+        )
     }
 
     /// Rewind `cache` to the first `keep` positions of the block `capture`
