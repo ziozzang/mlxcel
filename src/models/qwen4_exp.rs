@@ -1200,6 +1200,66 @@ impl Qwen4ExpModel {
         self.forward_hidden(input_ids, None, &mut caches, None)
     }
 
+    /// Pre-compute frozen lower-trunk `4`-stream `mHC` activations (`[B, L, hc_count * hidden]`)
+    /// through layers `0..end_layer_exclusive` once per training sequence for shallow LoRA VJP.
+    pub(crate) fn forward_prefix_streams_frozen(
+        &self,
+        input_ids: &MlxArray,
+        end_layer_exclusive: usize,
+    ) -> (UniquePtr<MlxArray>, Option<Vec<Vec<i64>>>) {
+        let embeddings = self.embed_tokens.forward(input_ids);
+        let shape = mlxcel_core::array_shape(&embeddings);
+        let (batch, seq_len) = (shape[0], shape[1]);
+        let mut hidden =
+            mlxcel_core::tile(&embeddings, &[1, 1, self.config.raw.hc_count as i32]);
+        let positions = Self::text_positions(batch, seq_len, 0);
+        let rope = RopeContext::new(&self.mrope, positions);
+        let tokens = self
+            .layers
+            .iter()
+            .any(|layer| layer.ple.is_some())
+            .then(|| Self::host_tokens(input_ids));
+        let mut caches = self.make_internal_caches();
+        let end = end_layer_exclusive.min(self.layers.len());
+        for layer_idx in 0..end {
+            hidden = self.layers[layer_idx].forward_captured(
+                hidden,
+                tokens.as_deref(),
+                &mut caches[layer_idx],
+                &rope,
+                None,
+            );
+        }
+        mlxcel_core::eval(&hidden);
+        (hidden, tokens)
+    }
+
+    /// Differentiable upper-trunk forward pass from cached `prefix_streams` across layers
+    /// `start_layer..num_layers`, returning collapsed `[B, L, hidden]` pre-head states.
+    pub(crate) fn forward_suffix_hidden_from_streams(
+        &self,
+        prefix_streams: &MlxArray,
+        host_tokens: Option<&[Vec<i64>]>,
+        start_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(prefix_streams);
+        let (batch, seq_len) = (shape[0], shape[1]);
+        let positions = Self::text_positions(batch, seq_len, 0);
+        let rope = RopeContext::new(&self.mrope, positions);
+        let mut caches = self.make_internal_caches();
+        let mut hidden = mlxcel_core::copy(prefix_streams);
+        for layer_idx in start_layer.min(self.layers.len())..self.layers.len() {
+            hidden = self.layers[layer_idx].forward_captured(
+                hidden,
+                host_tokens,
+                &mut caches[layer_idx],
+                &rope,
+                None,
+            );
+        }
+        self.collapse_streams(&hidden, false)
+    }
+
     /// Differentiable full-sequence forward pass returning `[1, L, vocab]` logits
     /// with fresh internal caches (for native in-server MLX VJP training).
     pub(crate) fn forward_logits_for_training(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {

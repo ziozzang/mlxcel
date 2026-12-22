@@ -238,7 +238,30 @@ pub(crate) fn load_qwen4_exp_vlm(model_path: &Path) -> Result<LoadedModel> {
         &text_config.quantization,
         text.keys().map(String::as_str),
     );
-    let text_model = models::Qwen4ExpModel::from_weights(&text, &text_config)
+    let auto_bundled_lora_dir = model_path.join("compute_reflex_lora");
+    let staged_bundled_lora = if !mlxcel_core::runtime_lora::has_pending()
+        && auto_bundled_lora_dir.join("adapters.safetensors").exists()
+        && auto_bundled_lora_dir.join("adapter_config.json").exists()
+    {
+        let spec = crate::lora::LoraAdapterSpec {
+            path: auto_bundled_lora_dir,
+            scale: 1.0,
+            apply: true,
+        };
+        let set = crate::lora::RuntimeLoraSet::from_specs(&[spec])?;
+        crate::lora::stage_runtime_adapters(&text, &set)?;
+        true
+    } else {
+        false
+    };
+    let text_model_res = models::Qwen4ExpModel::from_weights(&text, &text_config);
+    if staged_bundled_lora {
+        let unclaimed = crate::lora::finish_runtime_staging();
+        if text_model_res.is_ok() {
+            crate::lora::ensure_runtime_terms_claimed(&unclaimed)?;
+        }
+    }
+    let text_model = text_model_res
         .map_err(|error| anyhow::anyhow!("Failed to load Qwen4-Exp text model: {error}"))?;
     drop(text);
 

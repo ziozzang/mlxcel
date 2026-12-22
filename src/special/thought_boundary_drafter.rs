@@ -753,7 +753,7 @@ impl ThinDraftKnowledgeIndex {
             if erased.contains(&ent_idx) || seen.contains(&ent_idx) {
                 continue;
             }
-            if norm_q.contains(norm_alias) || norm_alias.contains(&norm_q) {
+            if norm_q.contains(norm_alias) || (norm_q.len() >= 5 && norm_alias.contains(&norm_q)) {
                 seen.insert(ent_idx);
                 matched.push(self.entities[ent_idx].card.clone());
                 for &hop2 in &self.outgoing_links[ent_idx] {

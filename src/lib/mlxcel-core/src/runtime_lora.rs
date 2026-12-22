@@ -53,7 +53,7 @@
 //! adapters at scale zero is byte-identical to the base model. That is the
 //! control arm the numerical validation of the unfused path gates on.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -61,6 +61,53 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use cxx::UniquePtr;
 
 use crate::ffi::{self, MlxArray};
+
+/// Specification mapping one runtime LoRA linear pair `(a_t, b_t)` to slices
+/// inside a single flat 1-D traced MLX parameter vector `theta` during
+/// `value_and_grad_1` shallow LoRA training.
+#[derive(Debug, Clone, Copy)]
+pub struct TracedLoraSlotSpec {
+    pub a_offset: i32,
+    pub in_features: i32,
+    pub rank: i32,
+    pub b_offset: i32,
+    pub out_features: i32,
+}
+
+thread_local! {
+    static TRACED_LORA_THETA_PTR: Cell<*const MlxArray> = const { Cell::new(std::ptr::null()) };
+    static PENDING_TRACED_SLOTS: RefCell<HashMap<String, TracedLoraSlotSpec>> =
+        RefCell::new(HashMap::new());
+}
+
+/// RAII guard binding a traced 1-D `MlxArray` (`theta`) inside a
+/// `value_and_grad_1` closure so claimed `RuntimeLoraTerm`s differentiate
+/// directly with respect to `theta`.
+pub struct TracedLoraThetaGuard {
+    prev: *const MlxArray,
+}
+
+impl TracedLoraThetaGuard {
+    /// # Safety
+    /// `traced_theta` must outlive the returned guard on the current thread.
+    pub unsafe fn enter(traced_theta: &MlxArray) -> Self {
+        let prev = TRACED_LORA_THETA_PTR.with(|c| c.replace(traced_theta as *const MlxArray));
+        Self { prev }
+    }
+}
+
+impl Drop for TracedLoraThetaGuard {
+    fn drop(&mut self) {
+        TRACED_LORA_THETA_PTR.with(|c| c.set(self.prev));
+    }
+}
+
+/// Stage optional `TracedLoraSlotSpec` metadata alongside `stage(...)` so the
+/// next model construction attaches differentiable slice offsets to each
+/// claimed `RuntimeLoraTerm`.
+pub fn stage_traced_slots(slots: HashMap<String, TracedLoraSlotSpec>) {
+    PENDING_TRACED_SLOTS.with(|p| *p.borrow_mut() = slots);
+}
 
 /// A user scale shared between the serving layer (which sets it) and every
 /// linear layer holding a term of the adapter (which read it per forward).
@@ -104,6 +151,7 @@ pub struct RuntimeLoraTerm {
     pub base_scale: f32,
     pub a_t: UniquePtr<MlxArray>,
     pub b_t: UniquePtr<MlxArray>,
+    pub traced_slot: Option<TracedLoraSlotSpec>,
 }
 
 impl RuntimeLoraTerm {
@@ -116,11 +164,28 @@ impl RuntimeLoraTerm {
         if user_scale == 0.0 {
             return None;
         }
+        let x_f32 = ffi::astype(x, crate::dtype::FLOAT32);
+        let traced_ptr = TRACED_LORA_THETA_PTR.with(Cell::get);
+        if !traced_ptr.is_null()
+            && let Some(slot) = self.traced_slot
+        {
+            // SAFETY: `TracedLoraThetaGuard` guarantees `traced_ptr` is alive
+            // for the synchronous `value_and_grad_1` callback on this thread.
+            let theta = unsafe { &*traced_ptr };
+            let a_len = slot.in_features * slot.rank;
+            let b_len = slot.rank * slot.out_features;
+            let a_flat = ffi::slice(theta, &[slot.a_offset], &[slot.a_offset + a_len]);
+            let b_flat = ffi::slice(theta, &[slot.b_offset], &[slot.b_offset + b_len]);
+            let a_t = ffi::reshape(&a_flat, &[slot.in_features, slot.rank]);
+            let b_t = ffi::reshape(&b_flat, &[slot.rank, slot.out_features]);
+            let low = ffi::matmul(&x_f32, &a_t);
+            let out = ffi::matmul(&low, &b_t);
+            return Some(crate::multiply_scalar(&out, user_scale * self.base_scale));
+        }
         // f32 term arithmetic (see the struct docs): matches the fused
         // path's f32 delta and promoted weight, so the two paths agree to
         // the rounding class instead of diverging by a bf16-truncated
         // low-rank product.
-        let x_f32 = ffi::astype(x, crate::dtype::FLOAT32);
         let low = ffi::matmul(&x_f32, &self.a_t);
         let out = ffi::matmul(&low, &self.b_t);
         Some(crate::multiply_scalar(&out, user_scale * self.base_scale))
@@ -218,6 +283,7 @@ impl RuntimeLoraEmbeddingTerm {
             base_scale: self.base_scale,
             a_t: ffi::transpose(&self.b),
             b_t: ffi::transpose(&self.a),
+            traced_slot: None,
         }
     }
 
@@ -439,6 +505,7 @@ pub fn claim(prefix: &str) -> Vec<RuntimeLoraTerm> {
         return Vec::new();
     }
     let staged = PENDING.with(|pending| pending.borrow_mut().remove(prefix));
+    let traced_slot = PENDING_TRACED_SLOTS.with(|p| p.borrow_mut().remove(prefix));
     let mut claimed: Vec<RuntimeLoraTerm> = staged
         .unwrap_or_default()
         .into_iter()
@@ -447,6 +514,7 @@ pub fn claim(prefix: &str) -> Vec<RuntimeLoraTerm> {
             base_scale: term.base_scale,
             a_t: ffi::astype(&term.a_t, crate::dtype::FLOAT32),
             b_t: ffi::astype(&term.b_t, crate::dtype::FLOAT32),
+            traced_slot,
         })
         .collect();
     PENDING_EMBEDDINGS.with(|pending| {

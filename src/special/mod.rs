@@ -36,6 +36,7 @@ pub mod probe_suite;
 pub mod pseudo_mhc;
 pub mod quality_explorer;
 pub mod qwen4_canonical_ple;
+pub mod qwen4_compute_reflex_lora;
 pub mod thought_boundary_drafter;
 pub mod ttl_ontology_engram;
 pub mod virtual_python_vm;
