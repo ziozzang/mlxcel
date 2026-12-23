@@ -2023,12 +2023,56 @@ impl Qwen35Model {
             };
             h = layer.forward(&h, mask, &mut caches[i], None);
         }
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                self.layers.len(),
+                &h,
+            )
+        {
+            h = port_h;
+        }
         self.norm.forward(&h)
     }
 
     /// Projects normalized `[1, N_sup, H]` hidden rows through `lm_head` (or tied embeddings).
     pub fn logits_from_normed(&self, normed_h: &MlxArray) -> UniquePtr<MlxArray> {
         self.project(normed_h)
+    }
+
+    /// Extracts unit-RMS pre-`final_norm` readout columns (`[H, |sub_ids|]`) incorporating `self.norm`
+    /// in bounded `128`-row chunks (`< 40 MB` transient RAM on `5120H x 248,320V` `Qwen3.8-27B`).
+    pub fn build_prenorm_subvocab_readout_t(&self, sub_ids: &[i32]) -> UniquePtr<MlxArray> {
+        let h_dim = self.config.hidden_size as i32;
+        let ids_arr = mlxcel_core::from_slice_i32(sub_ids, &[sub_ids.len() as i32]);
+        let mut chunks: Vec<UniquePtr<MlxArray>> = Vec::new();
+        let step = 128i32;
+        let mut row0 = 0i32;
+        while row0 < h_dim {
+            let row1 = (row0 + step).min(h_dim);
+            let rows = row1 - row0;
+            let mut basis = vec![0.0f32; (rows * h_dim) as usize];
+            for r in 0..rows {
+                basis[(r * h_dim + (row0 + r)) as usize] = 1.0;
+            }
+            let b_arr = mlxcel_core::from_slice_f32(&basis, &[1, rows, h_dim]);
+            let normed = self.norm.forward(&b_arr);
+            let lg = mlxcel_core::astype(&self.project(&normed), dtype::FLOAT32);
+            let sub = mlxcel_core::reshape(
+                &mlxcel_core::take(&lg, &ids_arr, 2),
+                &[rows, sub_ids.len() as i32],
+            );
+            mlxcel_core::eval(&sub);
+            chunks.push(sub);
+            row0 = row1;
+        }
+        let refs: Vec<&MlxArray> = chunks.iter().map(|c| &**c).collect();
+        let scaled = mlxcel_core::concatenate_many(&refs, 0);
+        let ms = mlxcel_core::mean_axis(&mlxcel_core::square(&scaled), 0, true);
+        let eps = mlxcel_core::from_slice_f32(&[1e-8], &[1]);
+        let u = mlxcel_core::divide(&scaled, &mlxcel_core::sqrt(&mlxcel_core::add(&ms, &eps)));
+        mlxcel_core::eval(&u);
+        mlxcel_core::memory::clear_cache();
+        u
     }
 
     /// Builds `[H, |sub_ids|]` float32 sub-vocabulary readout matrix in bounded `128`-row chunks
@@ -4171,6 +4215,17 @@ impl Qwen35Model {
                 out
             },
         );
+
+        let h = if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                self.layers.len(),
+                &h,
+            )
+        {
+            port_h
+        } else {
+            h
+        };
 
         let h = match last_pos {
             Some(pos) => mlxcel_core::generate::logits_at_position(&h, pos),

@@ -5221,6 +5221,7 @@ impl Gemma4TextModel {
                 !is_looped
                     && !kv_shared_tail_trim_disabled()
                     && !crate::special::layer_embed::is_active()
+                    && !crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active()
             })
             .filter(|&p| {
                 self.config.num_kv_shared_layers > 0
@@ -5423,6 +5424,7 @@ impl Gemma4TextModel {
                     mhc_state.is_none()
                         && !crate::special::layer_embed::is_active()
                         && !crate::special::external_engram::is_external_engram_active()
+                        && !crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active()
                 })
                 .and_then(|next_idx| {
                     let next = self.layers.get(next_idx)?;
@@ -5527,6 +5529,12 @@ impl Gemma4TextModel {
             }
 
             pipeline_hint(&h, visit_idx, total_visits);
+        }
+
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(n_layers, &h)
+        {
+            h = port_h;
         }
 
         // Final hidden capture (`return_hidden=True` without
@@ -5882,6 +5890,11 @@ impl Gemma4TextModel {
                 local_shared_kv.insert(i, (keys, values));
             }
         }
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(n_layers, &h)
+        {
+            h = port_h;
+        }
         h
     }
 
@@ -5906,21 +5919,42 @@ impl Gemma4TextModel {
         w_sub_t
     }
 
-    /// Extracts unit-RMS pre-`final_norm` readout columns `diag(gamma_final) @ W_head[:, ids]` (`[H, V_sub]`).
+    /// Extracts Tikhonov-regularized Gauss-Newton right-inverse pre-`final_norm` readout columns
+    /// `diag(gamma_reg)^{-1} @ W_head[:, ids]` (`[H, V_sub]`), canceling `Gemma-4` `12B/26B/31B`'s
+    /// `80x` `final_norm.weight` outlier anisotropy (`p50 ~ 7.4` vs `max ~ 604`, preventing `6,400x`
+    /// `gamma^2` high-frequency stopword collapse when injected prior to `self.norm`)!
     pub(crate) fn build_prenorm_subvocab_readout_t(
         &self,
         subvocab_ids: &[i32],
     ) -> UniquePtr<MlxArray> {
-        let w_sub_t = mlxcel_core::astype(&self.build_subvocab_head_weight_t(subvocab_ids), mlxcel_core::dtype::FLOAT32);
-        let h_dim = mlxcel_core::array_shape(&w_sub_t)[0];
-        let nw = mlxcel_core::reshape(
-            &mlxcel_core::astype(&self.norm.weight, mlxcel_core::dtype::FLOAT32),
-            &[h_dim, 1],
+        let w_sub_t = mlxcel_core::astype(
+            &self.build_subvocab_head_weight_t(subvocab_ids),
+            mlxcel_core::dtype::FLOAT32,
         );
-        let scaled = mlxcel_core::multiply(&nw, &w_sub_t);
-        let ms = mlxcel_core::mean_axis(&mlxcel_core::square(&scaled), 0, true);
+        let h_dim = mlxcel_core::array_shape(&w_sub_t)[0];
+        let nw_arr = mlxcel_core::astype(&self.norm.weight, mlxcel_core::dtype::FLOAT32);
+        mlxcel_core::eval(&nw_arr);
+        let nw_vec = mlxcel_core::utils::array_to_vec_f32(&nw_arr);
+        let mut abs_sorted: Vec<f32> = nw_vec.iter().map(|x| x.abs()).collect();
+        abs_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med_abs = abs_sorted
+            .get(abs_sorted.len() / 2)
+            .copied()
+            .unwrap_or(1.0)
+            .max(1e-3);
+        let floor = 0.35 * med_abs;
+        let inv_vec: Vec<f32> = nw_vec
+            .iter()
+            .map(|&g| {
+                let sgn = if g < 0.0 { -1.0f32 } else { 1.0f32 };
+                1.0 / (sgn * g.abs().max(floor))
+            })
+            .collect();
+        let inv_nw = mlxcel_core::from_slice_f32(&inv_vec, &[h_dim, 1]);
+        let precond = mlxcel_core::multiply(&inv_nw, &w_sub_t);
+        let ms = mlxcel_core::mean_axis(&mlxcel_core::square(&precond), 0, true);
         let eps = mlxcel_core::from_slice_f32(&[1e-8], &[1]);
-        let u = mlxcel_core::divide(&scaled, &mlxcel_core::sqrt(&mlxcel_core::add(&ms, &eps)));
+        let u = mlxcel_core::divide(&precond, &mlxcel_core::sqrt(&mlxcel_core::add(&ms, &eps)));
         mlxcel_core::eval(&u);
         u
     }

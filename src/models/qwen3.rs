@@ -919,6 +919,12 @@ impl Qwen3Model {
             }
         }
 
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(n, &h)
+        {
+            h = port_h;
+        }
+
         // Final norm
         let out = self.norm.forward(&h);
         crate::special::layer_embed::record_final_norm(&out);
@@ -981,6 +987,14 @@ impl Qwen3Model {
                 h = port_h;
             }
             h = self.layers[i].forward(&h, &mut caches[i], None);
+        }
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                self.layers.len(),
+                &h,
+            )
+        {
+            h = port_h;
         }
         self.norm.forward(&h)
     }

@@ -2490,6 +2490,38 @@ pub fn candidate_pinpoint_layers_for_model(
         }
         return set.into_iter().collect();
     }
+    if model_type.contains("gemma4") {
+        let mut set = std::collections::BTreeSet::new();
+        // Top-quarter Global Full-Attention Hubs (`[35, 41, 47]` on `48L 12B`, `[23, 29]` on `30L 26B-A4B`)
+        // plus top-4 decision layers `[L-4..L-1]` so `Top-12` projections concentrate in the late decision zone!
+        let stride = if num_phys_layers == 35 { 5usize } else { 6usize };
+        let mut g = stride - 1;
+        while g < num_phys_layers {
+            if g * 4 >= num_phys_layers * 3 {
+                set.insert(g);
+            }
+            g += stride;
+        }
+        for idx in num_phys_layers.saturating_sub(4)..num_phys_layers {
+            set.insert(idx);
+        }
+        return set.into_iter().collect();
+    }
+    if model_type.contains("kanana2_o") || model_type.contains("muse_glimmer") {
+        let mut set = std::collections::BTreeSet::new();
+        // 3:1 SWA + Global Full-Attention Hubs (`3, 7, 11, 15, ...`)
+        let mut g = 3usize;
+        while g < num_phys_layers {
+            if g * 3 >= num_phys_layers {
+                set.insert(g);
+            }
+            g += 4;
+        }
+        for idx in num_phys_layers.saturating_sub(4)..num_phys_layers {
+            set.insert(idx);
+        }
+        return set.into_iter().collect();
+    }
     let mut set = std::collections::BTreeSet::new();
     for pct in [22usize, 42, 58, 75] {
         let idx = ((num_phys_layers * pct) / 100).min(num_phys_layers.saturating_sub(1));

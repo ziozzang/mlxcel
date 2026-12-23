@@ -152,6 +152,11 @@ impl MuseGlimmerTextModel {
                 break;
             }
         }
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(n_layers, &h)
+        {
+            h = port_h;
+        }
         h = mlxcel_core::generate::select_row(h, row);
         h = self.norm.forward(&h);
         crate::special::layer_embed::record_final_norm(&h);
@@ -255,6 +260,14 @@ impl MuseGlimmerTextModel {
             }
             h = self.layers[i].forward(&h, &mut caches[i], None);
         }
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                self.layers.len(),
+                &h,
+            )
+        {
+            h = port_h;
+        }
         self.norm.forward(&h)
     }
 
@@ -268,21 +281,76 @@ impl MuseGlimmerTextModel {
         )
     }
 
-    /// Extracts a compact `[H, V_sub]` float32 readout matrix for active sub-vocabulary VJP.
+    /// Projects normalized `[1, N_sup, H]` hidden rows through `lm_head` WITHOUT softcap (for pre-softcap crowding probes).
+    pub fn raw_logits_from_normed(&self, normed_h: &MlxArray) -> UniquePtr<MlxArray> {
+        self.lm_head.forward(normed_h)
+    }
+
+    /// Extracts a compact `[H, V_sub]` float32 readout matrix in bounded `256`-row chunks (`< 50 MB` transient RAM).
     pub fn build_subvocab_head_weight_t(&self, subvocab_ids: &[i32]) -> UniquePtr<MlxArray> {
         let h_dim = self.hidden_size as i32;
-        let eye = mlxcel_core::eye(h_dim, h_dim, 0, mlxcel_core::dtype::FLOAT32);
-        let eye_3d = mlxcel_core::reshape(&eye, &[1, h_dim, h_dim]);
-        let full_t = mlxcel_core::astype(&self.lm_head.forward(&eye_3d), mlxcel_core::dtype::FLOAT32);
         let ids_arr = mlxcel_core::from_slice_i32(subvocab_ids, &[subvocab_ids.len() as i32]);
-        let sub_3d = mlxcel_core::take(&full_t, &ids_arr, 2);
-        let w_sub_t = mlxcel_core::reshape(&sub_3d, &[h_dim, subvocab_ids.len() as i32]);
+        let n_sub = subvocab_ids.len() as i32;
+        let step = 256i32;
+        let mut chunks: Vec<UniquePtr<MlxArray>> = Vec::new();
+        let mut row0 = 0i32;
+        while row0 < h_dim {
+            let row1 = (row0 + step).min(h_dim);
+            let rows = row1 - row0;
+            let mut basis = vec![0.0f32; (rows * h_dim) as usize];
+            for r in 0..rows {
+                basis[(r * h_dim + (row0 + r)) as usize] = 1.0;
+            }
+            let b_arr = mlxcel_core::from_slice_f32(&basis, &[1, rows, h_dim]);
+            let lg = mlxcel_core::astype(&self.lm_head.forward(&b_arr), mlxcel_core::dtype::FLOAT32);
+            let sub = mlxcel_core::reshape(&mlxcel_core::take(&lg, &ids_arr, 2), &[rows, n_sub]);
+            mlxcel_core::eval(&sub);
+            chunks.push(sub);
+            row0 = row1;
+        }
+        let refs: Vec<&MlxArray> = chunks.iter().map(|c| &**c).collect();
+        let w_sub_t = mlxcel_core::concatenate_many(&refs, 0);
         mlxcel_core::eval(&w_sub_t);
+        mlxcel_core::memory::clear_cache();
         w_sub_t
     }
 
-    /// Extracts unit-RMS pre-`final_norm` readout columns (`[H, V_sub]`) in bounded `256`-row chunks (`< 50 MB` transient RAM).
+    /// Extracts Tikhonov-regularized Gauss-Newton right-inverse pre-`final_norm` readout columns (`[H, V_sub]`)
+    /// so `self.norm.forward(u)` recovers exact isotropic `W_head[:, subvocab_ids]` without `(1 + w)^2` anisotropy!
     pub fn build_prenorm_subvocab_readout_t(&self, subvocab_ids: &[i32]) -> UniquePtr<MlxArray> {
+        let h_dim = self.hidden_size as i32;
+        let w_sub_t = self.build_subvocab_head_weight_t(subvocab_ids);
+        let ones = mlxcel_core::full_f32(&[1, 1, h_dim], 1.0, mlxcel_core::dtype::FLOAT32);
+        let eff_gain_arr = mlxcel_core::astype(&self.norm.forward(&ones), mlxcel_core::dtype::FLOAT32);
+        mlxcel_core::eval(&eff_gain_arr);
+        let nw_vec = mlxcel_core::utils::array_to_vec_f32(&eff_gain_arr);
+        let mut abs_sorted: Vec<f32> = nw_vec.iter().map(|x| x.abs()).collect();
+        abs_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med_abs = abs_sorted
+            .get(abs_sorted.len() / 2)
+            .copied()
+            .unwrap_or(1.0)
+            .max(1e-3);
+        let floor = 0.35 * med_abs;
+        let inv_vec: Vec<f32> = nw_vec
+            .iter()
+            .map(|&g| {
+                let sgn = if g < 0.0 { -1.0f32 } else { 1.0f32 };
+                1.0 / (sgn * g.abs().max(floor))
+            })
+            .collect();
+        let inv_nw = mlxcel_core::from_slice_f32(&inv_vec, &[h_dim, 1]);
+        let precond = mlxcel_core::multiply(&inv_nw, &w_sub_t);
+        let ms = mlxcel_core::mean_axis(&mlxcel_core::square(&precond), 0, true);
+        let eps = mlxcel_core::from_slice_f32(&[1e-8], &[1]);
+        let u = mlxcel_core::divide(&precond, &mlxcel_core::sqrt(&mlxcel_core::add(&ms, &eps)));
+        mlxcel_core::eval(&u);
+        mlxcel_core::memory::clear_cache();
+        u
+    }
+
+    #[allow(dead_code)]
+    fn _legacy_chunked_prenorm_unused(&self, subvocab_ids: &[i32]) -> UniquePtr<MlxArray> {
         let h_dim = self.hidden_size as i32;
         let ids_arr = mlxcel_core::from_slice_i32(subvocab_ids, &[subvocab_ids.len() as i32]);
         let n_sub = subvocab_ids.len() as i32;

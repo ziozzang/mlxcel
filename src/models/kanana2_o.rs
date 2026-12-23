@@ -611,6 +611,11 @@ impl Kanana2OTextModel {
         if input_embeddings.is_none() && crate::special::external_engram::is_external_engram_active() {
             crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
         }
+        if input_embeddings.is_none()
+            && crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active()
+        {
+            crate::special::gemma4_12b_ngram_lora_port::observe_gemma4_port_tokens(input_ids);
+        }
         let mut h = match input_embeddings {
             Some(embeds) => mlxcel_core::copy(embeds),
             None => self.embed_tokens.forward(input_ids),
@@ -635,6 +640,11 @@ impl Kanana2OTextModel {
             if let Some(ext_h) = crate::special::external_engram::maybe_apply_residual_hook(phys_idx, &h) {
                 h = ext_h;
             }
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(phys_idx, &h)
+            {
+                h = port_h;
+            }
             h = self.layers[phys_idx].forward(&h, &mut caches[visit_idx], mask);
             if let Some(ref mut mhc) = mhc_state {
                 h = mhc.after_visit(visit_idx, h);
@@ -642,6 +652,11 @@ impl Kanana2OTextModel {
             if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
                 break;
             }
+        }
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(n_layers, &h)
+        {
+            h = port_h;
         }
         h = mlxcel_core::generate::select_row(h, row);
         h = self.norm.forward(&h);
@@ -682,7 +697,20 @@ impl Kanana2OTextModel {
         let mut caches = Kanana2OTextWrapper::build_layer_state(self);
         let mut h = mlxcel_core::copy(h_prefix);
         for i in start..self.layers.len() {
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(i, &h)
+            {
+                h = port_h;
+            }
             h = self.layers[i].forward(&h, &mut caches[i], None);
+        }
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                self.layers.len(),
+                &h,
+            )
+        {
+            h = port_h;
         }
         self.norm.forward(&h)
     }
@@ -690,6 +718,42 @@ impl Kanana2OTextModel {
     /// Projects normalized `[1, N_sup, H]` hidden rows to vocabulary logits.
     pub fn logits_from_normed(&self, normed_h: &MlxArray) -> UniquePtr<MlxArray> {
         self.lm_head.forward(normed_h)
+    }
+
+    /// Extracts unit-RMS pre-`final_norm` readout columns (`[H, V_sub]`) incorporating `self.norm`.
+    pub fn build_prenorm_subvocab_readout_t(&self, subvocab_ids: &[i32]) -> UniquePtr<MlxArray> {
+        let z_in = mlxcel_core::from_slice_i32(&[0], &[1, 1]);
+        let h_dim = mlxcel_core::array_shape(&self.embed_tokens.forward(&z_in))[2];
+        let ids_arr = mlxcel_core::from_slice_i32(subvocab_ids, &[subvocab_ids.len() as i32]);
+        let mut chunks: Vec<UniquePtr<MlxArray>> = Vec::new();
+        let step = 256i32;
+        let mut row0 = 0i32;
+        while row0 < h_dim {
+            let row1 = (row0 + step).min(h_dim);
+            let rows = row1 - row0;
+            let mut basis = vec![0.0f32; (rows * h_dim) as usize];
+            for r in 0..rows {
+                basis[(r * h_dim + (row0 + r)) as usize] = 1.0;
+            }
+            let b_arr = mlxcel_core::from_slice_f32(&basis, &[1, rows, h_dim]);
+            let normed = self.norm.forward(&b_arr);
+            let lg = mlxcel_core::astype(&self.lm_head.forward(&normed), mlxcel_core::dtype::FLOAT32);
+            let sub = mlxcel_core::reshape(
+                &mlxcel_core::take(&lg, &ids_arr, 2),
+                &[rows, subvocab_ids.len() as i32],
+            );
+            mlxcel_core::eval(&sub);
+            chunks.push(sub);
+            row0 = row1;
+        }
+        let refs: Vec<&MlxArray> = chunks.iter().map(|c| &**c).collect();
+        let scaled = mlxcel_core::concatenate_many(&refs, 0);
+        let ms = mlxcel_core::mean_axis(&mlxcel_core::square(&scaled), 0, true);
+        let eps = mlxcel_core::from_slice_f32(&[1e-8], &[1]);
+        let u = mlxcel_core::divide(&scaled, &mlxcel_core::sqrt(&mlxcel_core::add(&ms, &eps)));
+        mlxcel_core::eval(&u);
+        mlxcel_core::memory::clear_cache();
+        u
     }
 
     pub fn capture_selected_kv_layers_unrotated(

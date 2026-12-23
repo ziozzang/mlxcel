@@ -520,7 +520,11 @@ impl DecoderLayer {
                     &b,
                 )
             {
-                mlxcel_core::add(&b, &port_delta)
+                let sum_f32 = mlxcel_core::add(
+                    &mlxcel_core::astype(&b, mlxcel_core::dtype::FLOAT32),
+                    &mlxcel_core::astype(&port_delta, mlxcel_core::dtype::FLOAT32),
+                );
+                mlxcel_core::astype(&sum_f32, mlxcel_core::array_dtype(&b))
             } else {
                 b
             }
@@ -661,6 +665,10 @@ pub struct Qwen4ExpModel {
 }
 
 impl Qwen4ExpModel {
+    pub(crate) fn num_hyper_streams(&self) -> usize {
+        self.config.raw.hc_count
+    }
+
     /// Build from sanitized text weights (see [`sanitize_weights`]).
     pub fn from_weights(
         weights: &WeightMap,
@@ -1153,9 +1161,39 @@ impl Qwen4ExpModel {
         streams: &MlxArray,
         decode_equivalent: bool,
     ) -> UniquePtr<MlxArray> {
+        let patched_streams =
+            if crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active() {
+                let sh = mlxcel_core::array_shape(streams);
+                let hc = self.config.raw.hc_count as i32;
+                let h_dim = self.config.raw.hidden_size as i32;
+                if sh.len() == 3 && sh[2] == hc * h_dim {
+                    let s4 = mlxcel_core::reshape(streams, &[sh[0], sh[1], hc, h_dim]);
+                    let s_mean = mlxcel_core::mean_axis(&s4, 2, false);
+                    crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port_delta_with_scale_ref(
+                        self.layers.len(),
+                        &s_mean,
+                        &s_mean,
+                    )
+                    .map(|delta| {
+                        let tiled = mlxcel_core::tile(
+                            &mlxcel_core::astype(&delta, mlxcel_core::dtype::FLOAT32),
+                            &[1, 1, hc],
+                        );
+                        let sum_f32 = mlxcel_core::add(
+                            &mlxcel_core::astype(streams, mlxcel_core::dtype::FLOAT32),
+                            &tiled,
+                        );
+                        mlxcel_core::astype(&sum_f32, mlxcel_core::array_dtype(streams))
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
         let collapsed = self
             .hyper_connection_mixer
-            .collapse(streams, decode_equivalent);
+            .collapse(patched_streams.as_deref().unwrap_or(streams), decode_equivalent);
         crate::special::layer_embed::record_final_norm(&collapsed);
         crate::special::persona_cartridge::evaluate_active_persona_gate(&collapsed);
         collapsed

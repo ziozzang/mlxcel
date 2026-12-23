@@ -13,7 +13,7 @@
 // Evaluates a complete 5-Phase Multi-Session Lifelong Memory Lifecycle (`L0..L4`) with `100%`
 // KV-cache destruction between EVERY turn/session (`0` KV context tokens carried across turns).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -84,28 +84,64 @@ const ALTM_MODELS: &[AltmModelCfg] = &[
         slug: "qwen3_0_6b_4bit",
         lab: "Alibaba",
         arch_desc: "28L Dense GQA Pre-Norm + QK-Norm, 1024H 4-bit",
-        dir: "/Users/a405394/models/mlx-community_Qwen3-0.6B-4bit",
+        dir: "~/models/mlx-community_Qwen3-0.6B-4bit",
         protocol: ReflexBoundaryProtocol::QwenKananaThink,
         hidden_size: 1024,
-        kill_3tap: [15, 21, 27],
+        kill_3tap: [15, 21, 28],
     },
     AltmModelCfg {
-        slug: "qwen4_35b_a3b_4bit",
-        lab: "Alibaba",
-        arch_desc: "40L Hybrid 30-GDN + 10-QSA + 256E Top-8+1 MoE + 4-Stream mHC, 2048H 4-bit",
-        dir: "/Users/a405394/models/lmstudio-community_Qwen4-35B-A3B-MLX-4bit",
+        slug: "kanana2_o_1_3b",
+        lab: "Kakao",
+        arch_desc: "32L Hybrid 24 SWA + 8 YaRN Full-Attn Omni Pre-Norm, 1280H BF16",
+        dir: "~/models/kakaocorp_kanana-2-o-1.3b",
         protocol: ReflexBoundaryProtocol::QwenKananaThink,
-        hidden_size: 2048,
-        kill_3tap: [15, 27, 39],
+        hidden_size: 1280,
+        kill_3tap: [19, 27, 32],
+    },
+    AltmModelCfg {
+        slug: "gemma4_e2b_it",
+        lab: "Google",
+        arch_desc: "35L Native PLE (256D) + 20 KV-Shared Hybrid SWA/Global Post-Norm, 1536H BF16",
+        dir: "~/models/google_gemma-4-E2B-it",
+        protocol: ReflexBoundaryProtocol::Gemma4Channel,
+        hidden_size: 1536,
+        kill_3tap: [19, 29, 35],
     },
     AltmModelCfg {
         slug: "gemma4_12b_it",
         lab: "Google",
         arch_desc: "48L Hybrid 5:1 SWA + 8 Global Full-Attn Post-Norm + layer_scalar, 3840H BF16",
-        dir: "/Users/a405394/models/google_gemma-4-12B-it",
+        dir: "~/models/google_gemma-4-12B-it",
         protocol: ReflexBoundaryProtocol::Gemma4Channel,
         hidden_size: 3840,
-        kill_3tap: [29, 41, 47],
+        kill_3tap: [29, 41, 48],
+    },
+    AltmModelCfg {
+        slug: "gemma4_26b_a4b_it",
+        lab: "Google",
+        arch_desc: "30L Hybrid SWA/Global + 128E Top-8 Sparse MoE Post-Norm, 2816H BF16",
+        dir: "~/models/google_gemma-4-26B-A4B-it",
+        protocol: ReflexBoundaryProtocol::Gemma4Channel,
+        hidden_size: 2816,
+        kill_3tap: [17, 23, 30],
+    },
+    AltmModelCfg {
+        slug: "muse_glimmer_1_5_30b",
+        lab: "Meta",
+        arch_desc: "52L Hybrid 39 SWA + 13 Global NoPE Positionless Full-Attn Dense, 6656H BF16",
+        dir: "~/models/meta-models_Muse-Glimmer-1.5-30B",
+        protocol: ReflexBoundaryProtocol::Muse15Recipient,
+        hidden_size: 6656,
+        kill_3tap: [31, 43, 52],
+    },
+    AltmModelCfg {
+        slug: "qwen4_35b_a3b_4bit",
+        lab: "Alibaba",
+        arch_desc: "40L Hybrid 30-GDN + 10-QSA + 256E Top-8+1 MoE + 4-Stream mHC, 2048H 4-bit",
+        dir: "~/models/lmstudio-community_Qwen4-35B-A3B-MLX-4bit",
+        protocol: ReflexBoundaryProtocol::QwenKananaThink,
+        hidden_size: 2048,
+        kill_3tap: [19, 31, 40],
     },
 ];
 
@@ -1184,7 +1220,13 @@ fn run_altm_benchmark(cfg: &AltmModelCfg) -> Result<AltmLifecycleReport> {
     mlxcel_core::memory::set_memory_limit(MEM_HARD_LIMIT_BYTES);
     mlxcel_core::memory::reset_peak_memory();
 
-    let model_dir = Path::new(cfg.dir);
+    let model_dir_buf = if let Some(rest) = cfg.dir.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home).join(rest)
+    } else {
+        PathBuf::from(cfg.dir)
+    };
+    let model_dir = model_dir_buf.as_path();
     if !model_dir.exists() {
         bail!("Missing checkpoint {}", cfg.dir);
     }
