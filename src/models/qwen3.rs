@@ -860,6 +860,11 @@ impl Qwen3Model {
         if input_embeddings.is_none() && crate::special::external_engram::is_external_engram_active() {
             crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
         }
+        if input_embeddings.is_none()
+            && crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active()
+        {
+            crate::special::gemma4_12b_ngram_lora_port::observe_gemma4_port_tokens(input_ids);
+        }
         let mut h = if let Some(embeddings) = input_embeddings {
             mlxcel_core::copy(embeddings)
         } else {
@@ -880,6 +885,11 @@ impl Qwen3Model {
                 if let Some(ext_h) = crate::special::external_engram::maybe_apply_residual_hook(phys_idx, &h) {
                     h = ext_h;
                 }
+                if let Some(port_h) =
+                    crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(phys_idx, &h)
+                {
+                    h = port_h;
+                }
                 h = self.layers[phys_idx].forward_traced(phys_idx, &h, &mut caches[visit_idx], mask);
                 if let Some(ref mut mhc) = mhc_state {
                     h = mhc.after_visit(visit_idx, h);
@@ -894,6 +904,11 @@ impl Qwen3Model {
                 let _layer_guard = crate::special::rank2_adapter::enter_layer(i);
                 if let Some(ext_h) = crate::special::external_engram::maybe_apply_residual_hook(i, &h) {
                     h = ext_h;
+                }
+                if let Some(port_h) =
+                    crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(i, &h)
+                {
+                    h = port_h;
                 }
                 h = layer.forward_traced(i, &h, &mut caches[i], mask);
                 crate::models::dense_speculative::capture_layer(i, &h, capture_layer_ids, captured);
@@ -960,6 +975,11 @@ impl Qwen3Model {
         let mut caches = self.make_caches();
         let mut h = mlxcel_core::copy(h_prefix);
         for i in start..self.layers.len() {
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(i, &h)
+            {
+                h = port_h;
+            }
             h = self.layers[i].forward(&h, &mut caches[i], None);
         }
         self.norm.forward(&h)
@@ -968,6 +988,26 @@ impl Qwen3Model {
     /// Projects normalized `[1, N_sup, H]` hidden rows to vocabulary logits.
     pub fn logits_from_normed(&self, normed_h: &MlxArray) -> UniquePtr<MlxArray> {
         self.logits_from_hidden(normed_h)
+    }
+
+    /// Extracts unit-RMS pre-`final_norm` readout columns (`[H, V_sub]`) incorporating `self.norm`.
+    pub fn build_prenorm_subvocab_readout_t(&self, subvocab_ids: &[i32]) -> UniquePtr<MlxArray> {
+        let z_in = mlxcel_core::from_slice_i32(&[0], &[1, 1]);
+        let h_dim = mlxcel_core::array_shape(&self.embed_tokens.forward(&z_in))[2];
+        let eye = mlxcel_core::eye(h_dim, h_dim, 0, mlxcel_core::dtype::FLOAT32);
+        let eye_3d = mlxcel_core::reshape(&eye, &[1, h_dim, h_dim]);
+        let normed_eye = self.norm.forward(&eye_3d);
+        let full_t = mlxcel_core::astype(&self.logits_from_hidden(&normed_eye), mlxcel_core::dtype::FLOAT32);
+        let ids_arr = mlxcel_core::from_slice_i32(subvocab_ids, &[subvocab_ids.len() as i32]);
+        let sub_3d = mlxcel_core::take(&full_t, &ids_arr, 2);
+        let scaled = mlxcel_core::reshape(&sub_3d, &[h_dim, subvocab_ids.len() as i32]);
+        let ms = mlxcel_core::mean_axis(&mlxcel_core::square(&scaled), 0, true);
+        let eps = mlxcel_core::from_slice_f32(&[1e-8], &[1]);
+        let u = mlxcel_core::divide(&scaled, &mlxcel_core::sqrt(&mlxcel_core::add(&ms, &eps)));
+        mlxcel_core::eval(&u);
+        drop(full_t);
+        mlxcel_core::memory::clear_cache();
+        u
     }
 
     /// Forward with optional pre-computed embeddings (for VLM prefill).

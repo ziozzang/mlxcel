@@ -42,6 +42,7 @@ pub mod qwen4_compute_reflex_lora;
 pub mod thought_boundary_drafter;
 pub mod ttl_ontology_engram;
 pub mod universal_reflex_lora;
+pub mod universal_zero_retrain_ngram_port;
 pub mod virtual_python_vm;
 pub mod rank2_adapter;
 pub mod registry;

@@ -47,6 +47,7 @@ static NGRAM_LORA_PORT_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[inline]
 pub fn is_ngram_lora_port_active() -> bool {
     NGRAM_LORA_PORT_ACTIVE.load(Ordering::Relaxed)
+        || super::universal_zero_retrain_ngram_port::is_universal_zero_retrain_port_active()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +140,7 @@ impl CanonicalNgramSlotIndex {
             "temperature quench current valve group legacy ignore unlike distinct setting aside",
             "calculus fundamental theorem fibonacci python rust ownership borrowing south korea seoul",
             "사양 코드 수치 식별자 정확히 알려주세요 답하세요 무엇입니까 설명하세요 제2법칙 열역학",
+            "반도체 CMOS 공정에서 게이트 산화막 두께 감소가 누설 전류에 미치는 영향을 설명하세요 운영체제 가상 메모리 페이지 테이블 TLB",
         ];
         let total_docs = num_slots + distractors.len() + BACKGROUND_STOP_TEXTS.len();
         let mut key_doc_df: HashMap<i64, HashSet<usize>> = HashMap::new();
@@ -272,6 +274,13 @@ impl CanonicalNgramSlotIndex {
 
     pub fn clear_erased(&self) {
         self.erased_slots.write().expect("erased lock").clear();
+    }
+
+    pub fn is_slot_erased(&self, slot: usize) -> bool {
+        self.erased_slots
+            .read()
+            .map(|s| s.contains(&slot))
+            .unwrap_or(false)
     }
 
     /// Computes causal `[T, S]` N-gram activation weights `(flat_t_by_s, has_any_nonzero)` for `tokens`.
@@ -638,6 +647,7 @@ pub unsafe fn enter_inference_port_scope(
 }
 
 pub fn reset_inference_port_turn() {
+    super::universal_zero_retrain_ngram_port::reset_universal_zero_retrain_turn();
     PORT_CTX.with(|c| {
         if let Some(ctx) = c.borrow_mut().as_mut() {
             ctx.rolling_turn_tokens.clear();
@@ -650,6 +660,9 @@ pub fn reset_inference_port_turn() {
 
 /// Called at the top of `Gemma4TextModel` / `MuseGlimmerTextModel` / `Qwen35Model` during live prefill / decode.
 pub fn observe_gemma4_port_tokens(input_ids: &MlxArray) {
+    if super::universal_zero_retrain_ngram_port::is_universal_zero_retrain_port_active() {
+        super::universal_zero_retrain_ngram_port::observe_universal_port_tokens(input_ids);
+    }
     PORT_CTX.with(|c| {
         let mut borrow = c.borrow_mut();
         let Some(ctx) = borrow.as_mut() else {
@@ -717,7 +730,33 @@ pub fn observe_gemma4_port_tokens(input_ids: &MlxArray) {
 
 /// Applies the Fixed-Length N-Gram Port at `layer_idx` (`0` GPU ops & bit-exact `None` when `alpha == 0`!).
 pub fn maybe_apply_ngram_lora_port(layer_idx: usize, h: &MlxArray) -> Option<UniquePtr<MlxArray>> {
-    if !is_ngram_lora_port_active() {
+    let delta = maybe_apply_ngram_lora_port_delta_with_scale_ref(layer_idx, h, h)?;
+    let sum = mlxcel_core::add(
+        &mlxcel_core::astype(h, dtype::FLOAT32),
+        &mlxcel_core::astype(&delta, dtype::FLOAT32),
+    );
+    Some(mlxcel_core::astype(&sum, mlxcel_core::array_dtype(h)))
+}
+
+/// Computes the additive residual delta `Delta h_{l,t}` (`[B, T, H]`, cast to `scale_ref` dtype)
+/// using `h` as query/context input and `RMS(scale_ref)` as detached amplitude reference
+/// (allowing `Qwen4-Exp` `4`-stream `mHC` to pass `mixed` as `h` and `mlp_branch` as `scale_ref`).
+pub fn maybe_apply_ngram_lora_port_delta_with_scale_ref(
+    layer_idx: usize,
+    h: &MlxArray,
+    scale_ref: &MlxArray,
+) -> Option<UniquePtr<MlxArray>> {
+    if super::universal_zero_retrain_ngram_port::is_universal_zero_retrain_port_active() {
+        if let Some(d) = super::universal_zero_retrain_ngram_port::maybe_apply_universal_zero_retrain_port_delta(
+            layer_idx, h, scale_ref,
+        ) {
+            return Some(d);
+        }
+        if !NGRAM_LORA_PORT_ACTIVE.load(Ordering::Relaxed) {
+            return None;
+        }
+    }
+    if !NGRAM_LORA_PORT_ACTIVE.load(Ordering::Relaxed) {
         return None;
     }
     PORT_CTX.with(|c| {
@@ -777,12 +816,15 @@ pub fn maybe_apply_ngram_lora_port(layer_idx: usize, h: &MlxArray) -> Option<Uni
         let h_ms = mlxcel_core::mean_axis(&mlxcel_core::square(&h_f32), -1, true);
         let h_eps = mlxcel_core::from_slice_f32(&[1e-5], &[1]);
         let h_rms = mlxcel_core::sqrt(&mlxcel_core::add(&h_ms, &h_eps));
-        // Scale delta proportional to detached residual RMS (`port_scale * stop_grad(h_rms)`)
+
+        let s_f32 = mlxcel_core::astype(scale_ref, dtype::FLOAT32);
+        let s_ms = mlxcel_core::mean_axis(&mlxcel_core::square(&s_f32), -1, true);
+        let s_rms = mlxcel_core::sqrt(&mlxcel_core::add(&s_ms, &h_eps));
+        // Scale delta proportional to detached reference RMS (`port_scale * stop_grad(s_rms)`)
         let eff_scale =
-            mlxcel_core::multiply_scalar(&mlxcel_core::stop_gradient(&h_rms), ctx.layout.port_scale);
+            mlxcel_core::multiply_scalar(&mlxcel_core::stop_gradient(&s_rms), ctx.layout.port_scale);
 
         if ctx.layout.mode == NgramPortModulationMode::DeepSeekQwen4HeavyNormSignedSqrtGate {
-            // 1. Exact token-level active mask (`0.0` before entity N-gram fires, `1.0` from hit onward)
             let a_sum = mlxcel_core::sum_axis(&mlxcel_core::abs(alpha_arr), -1, true);
             let one_s = mlxcel_core::from_slice_f32(&[1.0], &[1]);
             let active_mask = mlxcel_core::stop_gradient(&mlxcel_core::minimum(
@@ -790,10 +832,6 @@ pub fn maybe_apply_ngram_lora_port(layer_idx: usize, h: &MlxArray) -> Option<Uni
                 &one_s,
             ));
 
-            // 2. Dual Local + Turn-Accumulated N-Gram Vector (`e_acc + softplus(gamma_loc_l) * J(e_loc)`),
-            // where `J([e_lo, e_hi]) = [e_hi, -e_lo]` is an exact norm-preserving orthogonal twin so
-            // short-window entity boundary hits (`alpha_loc`) remain distinguishable from persistent `alpha_acc`
-            // after unit-RMS hyperspherical projection!
             let e_acc = mlxcel_core::matmul(alpha_arr, &table_layer);
             let scalars = mlxcel_core::slice(
                 theta,
@@ -823,15 +861,12 @@ pub fn maybe_apply_ngram_lora_port(layer_idx: usize, h: &MlxArray) -> Option<Uni
                 e_acc
             };
 
-            // Norm #1: Hyperspherical Unit-RMS N-Gram Embedding (`||e_hat||_RMS == 1.0`)
             let e_rms = mlxcel_core::sqrt(&mlxcel_core::add(
                 &mlxcel_core::mean_axis(&mlxcel_core::square(&e_mix), -1, true),
                 &h_eps,
             ));
             let e_hat = mlxcel_core::divide(&e_mix, &e_rms);
 
-            // Norm #2 & #3: Residual Unit-RMS (`h_unit`) + Gate-Query Unit-RMS (`q_hat`) inside
-            // DeepSeek-V4.1 Smooth C^inf Signed-Sqrt Key-Query Resonance Gate
             let h_unit = mlxcel_core::divide(&h_f32, &h_rms);
             let q_gate_mat = mlxcel_core::reshape(
                 &mlxcel_core::slice(
@@ -859,9 +894,6 @@ pub fn maybe_apply_ngram_lora_port(layer_idx: usize, h: &MlxArray) -> Option<Uni
             let signed_sqrt = mlxcel_core::divide(&dot, &denom4);
             let gate = mlxcel_core::sigmoid(&mlxcel_core::add(&signed_sqrt, &b_gate));
 
-            // Token-Selective Bilinear Context Modulation (`SiLU(h_unit U_l) * e_hat`)
-            // preserving zero-suppression amplitude freedom across decode steps while keeping
-            // strict scale-invariance w.r.t. both `||h||` and `||e_ngram||` (Lean 4 Theorem 6)!
             let u_mat = mlxcel_core::reshape(
                 &mlxcel_core::slice(
                     theta,
@@ -878,8 +910,7 @@ pub fn maybe_apply_ngram_lora_port(layer_idx: usize, h: &MlxArray) -> Option<Uni
             let gated_out =
                 mlxcel_core::multiply(&raw_out, &mlxcel_core::multiply(&gate, &active_mask));
             let delta = mlxcel_core::multiply(&gated_out, &eff_scale);
-            let out_f32 = mlxcel_core::add(&h_f32, &delta);
-            return Some(mlxcel_core::astype(&out_f32, mlxcel_core::array_dtype(h)));
+            return Some(mlxcel_core::astype(&delta, mlxcel_core::array_dtype(scale_ref)));
         }
 
         let e_raw = mlxcel_core::matmul(alpha_arr, &table_layer);
@@ -906,8 +937,7 @@ pub fn maybe_apply_ngram_lora_port(layer_idx: usize, h: &MlxArray) -> Option<Uni
 
         let raw_out = mlxcel_core::matmul(&modulated, &v_mat);
         let delta = mlxcel_core::multiply(&raw_out, &eff_scale);
-        let out_f32 = mlxcel_core::add(&h_f32, &delta);
-        Some(mlxcel_core::astype(&out_f32, mlxcel_core::array_dtype(h)))
+        Some(mlxcel_core::astype(&delta, mlxcel_core::array_dtype(scale_ref)))
     })
 }
 
@@ -1613,11 +1643,24 @@ pub fn train_universal_ngram_lora_port(
         }
         _ => {}
     }
-    let q35 = match model {
-        LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => m,
-        LoadedModel::Qwen35VLM(v) | LoadedModel::Qwen35MoeVLM(v) => &v.text_model,
+    enum QwenFamilyBackend<'a> {
+        Qwen3(&'a crate::models::qwen3::Qwen3Model),
+        Qwen35(&'a crate::models::qwen3_5::Qwen35Model),
+        Qwen4Exp(&'a crate::models::qwen4_exp::Qwen4ExpModel),
+    }
+    enum QwenPrefixSnap {
+        Dense(UniquePtr<MlxArray>),
+        Qwen4Streams(UniquePtr<MlxArray>, Option<Vec<Vec<i64>>>),
+    }
+    let q_backend = match model {
+        LoadedModel::Qwen3(q3) => QwenFamilyBackend::Qwen3(q3),
+        LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => QwenFamilyBackend::Qwen35(m),
+        LoadedModel::Qwen35VLM(v) | LoadedModel::Qwen35MoeVLM(v) => {
+            QwenFamilyBackend::Qwen35(&v.text_model)
+        }
+        LoadedModel::Qwen4ExpVLM(v) => QwenFamilyBackend::Qwen4Exp(&v.text_model),
         _ => bail!(
-            "train_universal_ngram_lora_port supports Gemma-4, Muse-Glimmer, and Qwen3.5/Qwen3.8 families"
+            "train_universal_ngram_lora_port supports Gemma-4, Muse-Glimmer, Qwen3, Qwen3.5/3.8, and Qwen4 families"
         ),
     };
     let split_layer = layout
@@ -1625,7 +1668,7 @@ pub fn train_universal_ngram_lora_port(
         .iter()
         .map(|l| l.layer_idx)
         .min()
-        .unwrap_or(56);
+        .unwrap_or(15);
 
     struct EncItem {
         token_ids: Vec<i32>,
@@ -1653,7 +1696,7 @@ pub fn train_universal_ngram_lora_port(
             .map(|u| u as i32)
             .collect();
         if f_ids.len() <= p_ids.len() {
-            bail!("empty answer tokens in NgramQaExample for Qwen35");
+            bail!("empty answer tokens in NgramQaExample for Qwen family");
         }
         let mut sup_pos = Vec::new();
         let mut tgt_raw = Vec::new();
@@ -1688,8 +1731,19 @@ pub fn train_universal_ngram_lora_port(
     let mut tgt_raw_arrs = Vec::with_capacity(enc_items.len());
     for it in &enc_items {
         let in_arr = mlxcel_core::from_slice_i32(&it.token_ids, &[1, it.token_ids.len() as i32]);
-        let hp = q35.forward_prefix_frozen(&in_arr, split_layer);
-        h_prefixes.push(hp);
+        let snap = match q_backend {
+            QwenFamilyBackend::Qwen3(q3) => {
+                QwenPrefixSnap::Dense(q3.forward_prefix_frozen(&in_arr, split_layer))
+            }
+            QwenFamilyBackend::Qwen35(q35) => {
+                QwenPrefixSnap::Dense(q35.forward_prefix_frozen(&in_arr, split_layer))
+            }
+            QwenFamilyBackend::Qwen4Exp(q4) => {
+                let (streams, host_toks) = q4.forward_prefix_streams_frozen(&in_arr, split_layer);
+                QwenPrefixSnap::Qwen4Streams(streams, host_toks)
+            }
+        };
+        h_prefixes.push(snap);
         let n_s = it.sup_pos.len() as i32;
         let sa = mlxcel_core::from_slice_i32(&it.sup_pos, &[n_s]);
         let ta = mlxcel_core::from_slice_i32(&it.tgt_raw_ids, &[n_s, 1]);
@@ -1700,7 +1754,15 @@ pub fn train_universal_ngram_lora_port(
     }
     let trunk_cache_sec = t_cache.elapsed().as_secs_f64();
     let z_probe = mlxcel_core::zeros(&[1, 1, layout.hidden_size as i32], dtype::FLOAT32);
-    let full_vocab_size = mlxcel_core::array_shape(&q35.logits_from_normed(&z_probe))[2] as usize;
+    let full_vocab_size = match q_backend {
+        QwenFamilyBackend::Qwen3(q3) => {
+            mlxcel_core::array_shape(&q3.logits_from_normed(&z_probe))[2] as usize
+        }
+        QwenFamilyBackend::Qwen35(q35) => {
+            mlxcel_core::array_shape(&q35.logits_from_normed(&z_probe))[2] as usize
+        }
+        QwenFamilyBackend::Qwen4Exp(q4) => mlxcel_core::array_shape(&q4.logits(&z_probe))[2] as usize,
+    };
 
     let mut theta = init_theta.to_vec();
     let total_len = theta.len();
@@ -1781,15 +1843,50 @@ pub fn train_universal_ngram_lora_port(
                         )
                     }
                 };
-                let normed = q35.forward_suffix_normed(&h_prefixes[bi], split_layer);
-                let s = mlxcel_core::array_shape(&normed);
-                let flat = mlxcel_core::reshape(&normed, &[s[1], s[2]]);
+                let lg = match (&q_backend, &h_prefixes[bi]) {
+                    (QwenFamilyBackend::Qwen3(q3), QwenPrefixSnap::Dense(hp)) => {
+                        let normed = q3.forward_suffix_normed(hp, split_layer);
+                        let s = mlxcel_core::array_shape(&normed);
+                        let flat = mlxcel_core::reshape(&normed, &[s[1], s[2]]);
+                        let n_s = enc_items[bi].sup_pos.len() as i32;
+                        let g = mlxcel_core::reshape(
+                            &mlxcel_core::take(&flat, &sup_arrs[bi], 0),
+                            &[1, n_s, s[2]],
+                        );
+                        mlxcel_core::astype(&q3.logits_from_normed(&g), dtype::FLOAT32)
+                    }
+                    (QwenFamilyBackend::Qwen35(q35), QwenPrefixSnap::Dense(hp)) => {
+                        let normed = q35.forward_suffix_normed(hp, split_layer);
+                        let s = mlxcel_core::array_shape(&normed);
+                        let flat = mlxcel_core::reshape(&normed, &[s[1], s[2]]);
+                        let n_s = enc_items[bi].sup_pos.len() as i32;
+                        let g = mlxcel_core::reshape(
+                            &mlxcel_core::take(&flat, &sup_arrs[bi], 0),
+                            &[1, n_s, s[2]],
+                        );
+                        mlxcel_core::astype(&q35.logits_from_normed(&g), dtype::FLOAT32)
+                    }
+                    (
+                        QwenFamilyBackend::Qwen4Exp(q4),
+                        QwenPrefixSnap::Qwen4Streams(streams, host_toks),
+                    ) => {
+                        let hidden = q4.forward_suffix_hidden_from_streams(
+                            streams,
+                            host_toks.as_deref(),
+                            split_layer,
+                        );
+                        let s = mlxcel_core::array_shape(&hidden);
+                        let flat = mlxcel_core::reshape(&hidden, &[s[1], s[2]]);
+                        let n_s = enc_items[bi].sup_pos.len() as i32;
+                        let g = mlxcel_core::reshape(
+                            &mlxcel_core::take(&flat, &sup_arrs[bi], 0),
+                            &[1, n_s, s[2]],
+                        );
+                        mlxcel_core::astype(&q4.logits(&g), dtype::FLOAT32)
+                    }
+                    _ => unreachable!("matched QwenFamilyBackend and QwenPrefixSnap"),
+                };
                 let n_s = enc_items[bi].sup_pos.len() as i32;
-                let g = mlxcel_core::reshape(
-                    &mlxcel_core::take(&flat, &sup_arrs[bi], 0),
-                    &[1, n_s, s[2]],
-                );
-                let lg = mlxcel_core::astype(&q35.logits_from_normed(&g), dtype::FLOAT32);
                 let v_tot = *mlxcel_core::array_shape(&lg)
                     .last()
                     .unwrap_or(&(full_vocab_size as i32));

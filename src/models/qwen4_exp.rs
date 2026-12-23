@@ -508,11 +508,22 @@ impl DecoderLayer {
         trace::record("mlp mixed", &mixed);
         let branch = self.mlp.forward(&mixed, exact);
         let branch = if self.is_trunk {
-            crate::special::rank2_adapter::apply_active_rank2_site(
+            let b = crate::special::rank2_adapter::apply_active_rank2_site(
                 self.layer_idx,
                 crate::special::rank2_adapter::BranchSite::Mlp,
                 branch,
-            )
+            );
+            if let Some(port_delta) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port_delta_with_scale_ref(
+                    self.layer_idx,
+                    &mixed,
+                    &b,
+                )
+            {
+                mlxcel_core::add(&b, &port_delta)
+            } else {
+                b
+            }
         } else {
             branch
         };
@@ -1017,6 +1028,11 @@ impl Qwen4ExpModel {
         {
             crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
         }
+        if input_embeddings.is_none()
+            && crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active()
+        {
+            crate::special::gemma4_12b_ngram_lora_port::observe_gemma4_port_tokens(input_ids);
+        }
         let embeddings = match input_embeddings {
             Some(embeddings) => mlxcel_core::copy(embeddings),
             None => self.embed_tokens.forward(input_ids),
@@ -1153,6 +1169,30 @@ impl Qwen4ExpModel {
             Some(lm_head) => lm_head.forward(hidden),
             None => self.embed_tokens.as_linear(hidden),
         }
+    }
+
+    /// Extracts unit-RMS pre-collapse readout columns (`[H, V_sub]`) incorporating `hyper_connection_mixer` + `lm_head`.
+    pub(crate) fn build_prenorm_subvocab_readout_t(
+        &self,
+        subvocab_ids: &[i32],
+    ) -> UniquePtr<MlxArray> {
+        let h_dim = self.config.raw.hidden_size as i32;
+        let hc = self.config.raw.hc_count as i32;
+        let eye = mlxcel_core::eye(h_dim, h_dim, 0, mlxcel_core::dtype::FLOAT32);
+        let eye_3d = mlxcel_core::reshape(&eye, &[1, h_dim, h_dim]);
+        let tiled = mlxcel_core::tile(&eye_3d, &[1, 1, hc]);
+        let collapsed = self.hyper_connection_mixer.collapse(&tiled, false);
+        let full_t = mlxcel_core::astype(&self.logits(&collapsed), mlxcel_core::dtype::FLOAT32);
+        let ids_arr = mlxcel_core::from_slice_i32(subvocab_ids, &[subvocab_ids.len() as i32]);
+        let sub_3d = mlxcel_core::take(&full_t, &ids_arr, 2);
+        let scaled = mlxcel_core::reshape(&sub_3d, &[h_dim, subvocab_ids.len() as i32]);
+        let ms = mlxcel_core::mean_axis(&mlxcel_core::square(&scaled), 0, true);
+        let eps = mlxcel_core::from_slice_f32(&[1e-8], &[1]);
+        let u = mlxcel_core::divide(&scaled, &mlxcel_core::sqrt(&mlxcel_core::add(&ms, &eps)));
+        mlxcel_core::eval(&u);
+        drop(full_t);
+        mlxcel_core::memory::clear_cache();
+        u
     }
 
     /// Hash `tokens` through the model's PLE N-gram hasher, returning

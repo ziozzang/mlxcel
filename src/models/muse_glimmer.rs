@@ -281,6 +281,45 @@ impl MuseGlimmerTextModel {
         w_sub_t
     }
 
+    /// Extracts unit-RMS pre-`final_norm` readout columns (`[H, V_sub]`) in bounded `256`-row chunks (`< 50 MB` transient RAM).
+    pub fn build_prenorm_subvocab_readout_t(&self, subvocab_ids: &[i32]) -> UniquePtr<MlxArray> {
+        let h_dim = self.hidden_size as i32;
+        let ids_arr = mlxcel_core::from_slice_i32(subvocab_ids, &[subvocab_ids.len() as i32]);
+        let n_sub = subvocab_ids.len() as i32;
+        let step = 256i32;
+        let mut acc_opt: Option<UniquePtr<MlxArray>> = None;
+        let mut row0 = 0i32;
+        while row0 < h_dim {
+            let row1 = (row0 + step).min(h_dim);
+            let rows = row1 - row0;
+            let mut basis = vec![0.0f32; (rows * h_dim) as usize];
+            for r in 0..rows {
+                basis[(r * h_dim + (row0 + r)) as usize] = 1.0;
+            }
+            let b_arr = mlxcel_core::from_slice_f32(&basis, &[1, rows, h_dim]);
+            let normed_b = self.norm.forward(&b_arr);
+            let lg = mlxcel_core::astype(&self.lm_head.forward(&normed_b), mlxcel_core::dtype::FLOAT32);
+            let sub = mlxcel_core::reshape(&mlxcel_core::take(&lg, &ids_arr, 2), &[rows, n_sub]);
+            mlxcel_core::eval(&sub);
+            acc_opt = Some(match acc_opt {
+                None => sub,
+                Some(prev) => {
+                    let cat = mlxcel_core::concatenate(&prev, &sub, 0);
+                    mlxcel_core::eval(&cat);
+                    cat
+                }
+            });
+            mlxcel_core::memory::clear_cache();
+            row0 = row1;
+        }
+        let scaled = acc_opt.expect("non-empty hidden_size");
+        let ms = mlxcel_core::mean_axis(&mlxcel_core::square(&scaled), 0, true);
+        let eps = mlxcel_core::from_slice_f32(&[1e-8], &[1]);
+        let u = mlxcel_core::divide(&scaled, &mlxcel_core::sqrt(&mlxcel_core::add(&ms, &eps)));
+        mlxcel_core::eval(&u);
+        u
+    }
+
     /// Differentiable `[N_sup, V_sub]` sub-vocabulary logits with `Muse` multiplier + `tanh` softcap.
     pub fn subvocab_logits_from_normed(
         &self,

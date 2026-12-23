@@ -5906,6 +5906,25 @@ impl Gemma4TextModel {
         w_sub_t
     }
 
+    /// Extracts unit-RMS pre-`final_norm` readout columns `diag(gamma_final) @ W_head[:, ids]` (`[H, V_sub]`).
+    pub(crate) fn build_prenorm_subvocab_readout_t(
+        &self,
+        subvocab_ids: &[i32],
+    ) -> UniquePtr<MlxArray> {
+        let w_sub_t = mlxcel_core::astype(&self.build_subvocab_head_weight_t(subvocab_ids), mlxcel_core::dtype::FLOAT32);
+        let h_dim = mlxcel_core::array_shape(&w_sub_t)[0];
+        let nw = mlxcel_core::reshape(
+            &mlxcel_core::astype(&self.norm.weight, mlxcel_core::dtype::FLOAT32),
+            &[h_dim, 1],
+        );
+        let scaled = mlxcel_core::multiply(&nw, &w_sub_t);
+        let ms = mlxcel_core::mean_axis(&mlxcel_core::square(&scaled), 0, true);
+        let eps = mlxcel_core::from_slice_f32(&[1e-8], &[1]);
+        let u = mlxcel_core::divide(&scaled, &mlxcel_core::sqrt(&mlxcel_core::add(&ms, &eps)));
+        mlxcel_core::eval(&u);
+        u
+    }
+
     /// Differentiable final `RMSNorm` + compact `[H, V_sub]` sub-vocabulary LM head + softcap.
     pub(crate) fn differentiable_norm_and_subvocab_head(
         &self,
