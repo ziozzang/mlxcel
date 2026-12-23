@@ -196,13 +196,14 @@ impl Inkling2Moe {
         };
         let dormant_active = crate::special::moe_dormant_expert_lora::is_dormant_moe_active();
         let raw_logits = if dormant_active {
-            crate::special::moe_dormant_expert_lora::apply_router_delta_and_record(
+            crate::special::moe_dormant_expert_lora::apply_router_delta_and_record_with_bias(
                 self.layer_idx,
                 x,
                 raw_logits,
                 n_experts,
                 self.top_k as usize,
                 true,
+                Some(&self.bias),
             )
         } else {
             raw_logits

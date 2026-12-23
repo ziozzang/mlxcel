@@ -1933,6 +1933,11 @@ impl Qwen35Model {
         {
             crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
         }
+        if input_embeddings.is_none()
+            && crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active()
+        {
+            crate::special::gemma4_12b_ngram_lora_port::observe_gemma4_port_tokens(input_ids);
+        }
         let h = match input_embeddings {
             Some(embeds) => mlxcel_core::copy(embeds),
             None => self.embed_tokens.forward(input_ids),
@@ -1951,6 +1956,110 @@ impl Qwen35Model {
 
     pub fn num_physical_layers(&self) -> usize {
         self.layers.len()
+    }
+
+    /// Runs frozen prefix layers `0..end_layer` (`GatedDeltaNet` + `FullAttention`) for CachedTrunk LoRA VJP.
+    pub fn forward_prefix_frozen(
+        &self,
+        input_ids: &MlxArray,
+        end_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let end = end_layer.min(self.layers.len());
+        let mut h = self.embed_tokens.forward(input_ids);
+        let shape = mlxcel_core::array_shape(&h);
+        let seq_len = shape[1];
+        let mut caches = self.make_internal_caches();
+        let fa_mask = if seq_len > 1 {
+            full_attention_geometry(&self.layers).and_then(|attention| {
+                let dtype = mlxcel_core::array_dtype(&h);
+                prefill_causal_mask(seq_len, 0, shape[0], attention, dtype)
+            })
+        } else {
+            None
+        };
+        for i in 0..end {
+            let layer = &self.layers[i];
+            let mask = if layer.is_linear {
+                None
+            } else {
+                fa_mask.as_deref()
+            };
+            h = layer.forward(&h, mask, &mut caches[i], None);
+        }
+        mlxcel_core::eval(&h);
+        h
+    }
+
+    /// Differentiable tail `start_layer..num_layers` + final `RMSNorm` (`GatedDeltaNet` + `FullAttention`).
+    pub fn forward_suffix_normed(
+        &self,
+        h_prefix: &MlxArray,
+        start_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let start = start_layer.min(self.layers.len());
+        let mut h = mlxcel_core::copy(h_prefix);
+        let shape = mlxcel_core::array_shape(&h);
+        let seq_len = shape[1];
+        let mut caches = self.make_internal_caches();
+        let fa_mask = if seq_len > 1 {
+            full_attention_geometry(&self.layers).and_then(|attention| {
+                let dtype = mlxcel_core::array_dtype(&h);
+                prefill_causal_mask(seq_len, 0, shape[0], attention, dtype)
+            })
+        } else {
+            None
+        };
+        for i in start..self.layers.len() {
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(i, &h)
+            {
+                h = port_h;
+            }
+            let layer = &self.layers[i];
+            let mask = if layer.is_linear {
+                None
+            } else {
+                fa_mask.as_deref()
+            };
+            h = layer.forward(&h, mask, &mut caches[i], None);
+        }
+        self.norm.forward(&h)
+    }
+
+    /// Projects normalized `[1, N_sup, H]` hidden rows through `lm_head` (or tied embeddings).
+    pub fn logits_from_normed(&self, normed_h: &MlxArray) -> UniquePtr<MlxArray> {
+        self.project(normed_h)
+    }
+
+    /// Builds `[H, |sub_ids|]` float32 sub-vocabulary readout matrix in bounded `128`-row chunks
+    /// so wide `5120H x 248,320V` checkpoints (`Qwen3.8-27B`) use `< 40 MB` transient memory.
+    pub fn build_subvocab_head_weight_t(&self, sub_ids: &[i32]) -> UniquePtr<MlxArray> {
+        let h_dim = self.config.hidden_size as i32;
+        let ids_arr = mlxcel_core::from_slice_i32(sub_ids, &[sub_ids.len() as i32]);
+        let mut chunks: Vec<UniquePtr<MlxArray>> = Vec::new();
+        let step = 128i32;
+        let mut row0 = 0i32;
+        while row0 < h_dim {
+            let row1 = (row0 + step).min(h_dim);
+            let rows = row1 - row0;
+            let mut basis = vec![0.0f32; (rows * h_dim) as usize];
+            for r in 0..rows {
+                basis[(r * h_dim + (row0 + r)) as usize] = 1.0;
+            }
+            let b_arr = mlxcel_core::from_slice_f32(&basis, &[1, rows, h_dim]);
+            let lg = mlxcel_core::astype(&self.project(&b_arr), dtype::FLOAT32);
+            let sub = mlxcel_core::reshape(
+                &mlxcel_core::take(&lg, &ids_arr, 2),
+                &[rows, sub_ids.len() as i32],
+            );
+            mlxcel_core::eval(&sub);
+            chunks.push(sub);
+            row0 = row1;
+        }
+        let refs: Vec<&MlxArray> = chunks.iter().map(|c| &**c).collect();
+        let wt = mlxcel_core::concatenate_many(&refs, 0);
+        mlxcel_core::eval(&wt);
+        wt
     }
 
     /// 1-pass forward capture (`0` backprop) of selected `FullAttention` layers `(K_raw, R(-M) K, V_raw)`
@@ -4045,12 +4154,17 @@ impl Qwen35Model {
             caches.len(),
             || vec![start],
             |visit, layer, h| {
+                let phys_idx = self.execution_plan.get(visit).copied().unwrap_or(visit);
+                let h_in = crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                    phys_idx, h,
+                );
+                let h_ref = h_in.as_deref().unwrap_or(h);
                 let mask = if layer.is_linear {
                     None
                 } else {
                     fa_mask.as_deref()
                 };
-                let out = layer.forward(h, mask, &mut caches[visit], position_ids);
+                let out = layer.forward(h_ref, mask, &mut caches[visit], position_ids);
                 if let Some(taps) = &mut taps {
                     taps.record(visit, &out);
                 }

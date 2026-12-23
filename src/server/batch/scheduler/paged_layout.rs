@@ -35,13 +35,17 @@ impl BatchScheduler {
             .filter(|p| p.has_layer_loops())
             .and_then(|p| p.expand_layer_schedule(self.engine.model().num_layers()));
         if virtual_schedule.is_none() {
-            return match self.open_sequence_state() {
+            let prev_profile = crate::special::current_profile();
+            crate::special::set_active_profile(None);
+            let res = match self.open_sequence_state() {
                 Err(EngineError::Open(_)) if !self.decode_pad_rows.is_empty() => {
                     self.release_decode_pad_rows();
                     self.open_sequence_state()
                 }
                 opened => opened,
             };
+            crate::special::set_active_profile(prev_profile);
+            return res;
         }
         let open_looped = |sched: &mut Self, schedule: Vec<usize>| -> Result<SequenceId, EngineError> {
             let seq_id = sched.engine.open(mlxcel_core::engine::SequenceSpec {

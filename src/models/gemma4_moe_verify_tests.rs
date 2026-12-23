@@ -38,6 +38,7 @@ fn experts() -> Experts {
     let mut weights = WeightMap::new();
     insert_honest_affine_swiglu_experts(&mut weights, "experts.switch_glu", EXPERTS, HIDDEN, DFF);
     Experts {
+        layer_idx: 0,
         switch_geglu: SwitchGeGLU::from_weights(
             &weights,
             "experts.switch_glu",

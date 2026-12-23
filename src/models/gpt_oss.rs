@@ -329,7 +329,7 @@ impl GptOssSwitchGLU {
         let n_tokens = indices_shape[0];
         let top_k = indices_shape[1];
         let total = n_tokens * top_k;
-        let do_sort = total >= 64;
+        let do_sort = total >= 64 && !crate::special::ple_trainer::is_autograd_active();
         let hidden_size = mlxcel_core::array_shape(x)[1];
 
         // Python writes this as `mx.expand_dims(x, (-2, -3))`, producing
@@ -403,6 +403,7 @@ fn scatter_unsort(x: &MlxArray, inv_order: &MlxArray, orig_shape: &[i32]) -> Uni
 
 // MoE MLP Block.
 struct MLPBlock {
+    layer_idx: usize,
     router: UnifiedLinear,
     experts: GptOssSwitchGLU,
     num_experts_per_tok: usize,
@@ -423,29 +424,81 @@ impl MLPBlock {
 
         // Router logits
         let logits = self.router.forward(&x_flat);
+        let n_experts = mlxcel_core::array_shape(&logits)[1];
+        let moe_hook = crate::special::moe_router::is_moe_hook_active();
+        let logits = if moe_hook {
+            crate::special::moe_router::apply_pre_router_overrides(logits, n_experts as usize)
+        } else {
+            logits
+        };
+        let dormant_active = crate::special::moe_dormant_expert_lora::is_dormant_moe_active();
+        let logits = if dormant_active {
+            crate::special::moe_dormant_expert_lora::apply_router_delta_and_record(
+                self.layer_idx,
+                &x_flat,
+                logits,
+                n_experts as usize,
+                self.num_experts_per_tok,
+                false,
+            )
+        } else {
+            logits
+        };
 
         // Top-k selection using argpartition (emulates torch.topk)
         let k = self.num_experts_per_tok as i32;
-        let n_experts = mlxcel_core::array_shape(&logits)[1];
         let kth = n_experts - k;
 
         let indices = mlxcel_core::argpartition(&logits, kth, -1);
         let indices_shape = mlxcel_core::array_shape(&indices);
         let topk_indices =
             mlxcel_core::slice(&indices, &[0, kth], &[indices_shape[0], indices_shape[1]]);
+        if dormant_active {
+            crate::special::moe_dormant_expert_lora::observe_selected_topk(
+                self.layer_idx,
+                &topk_indices,
+                n_experts as usize,
+            );
+        }
 
         // Softmax over top-k logits
         let topk_logits = mlxcel_core::take_along_axis(&logits, &topk_indices, -1);
-        let scores = mlxcel_core::softmax_precise(&topk_logits, -1);
+        let mut scores = mlxcel_core::softmax_precise(&topk_logits, -1);
+        if moe_hook {
+            let full_probs = mlxcel_core::softmax_precise(&logits, -1);
+            crate::special::moe_router::observe_router_probabilities(
+                &full_probs,
+                self.num_experts_per_tok,
+                true,
+                None,
+            );
+            scores = crate::special::moe_router::apply_post_topk_overrides(
+                &topk_indices,
+                scores,
+                n_experts as usize,
+            );
+        }
 
         // Apply experts -> [n_tokens, k, hidden]
         let expert_out = self.experts.forward(&x_flat, &topk_indices);
 
-        let result = crate::models::switch_layers::moe_weighted_sum(
+        let mut result = crate::models::switch_layers::moe_weighted_sum(
             &expert_out,
             &scores,
             mlxcel_core::array_dtype(&x_flat),
         );
+        if dormant_active {
+            let scores_exp = mlxcel_core::expand_dims(&scores, -1);
+            result = crate::special::moe_dormant_expert_lora::apply_single_expert_routed_delta(
+                self.layer_idx,
+                &x_flat,
+                &topk_indices,
+                &scores_exp,
+                &logits,
+                self.num_experts_per_tok,
+                result,
+            );
+        }
 
         // Reshape back
         if orig_shape.len() > 2 {
@@ -455,7 +508,12 @@ impl MLPBlock {
         }
     }
 
-    fn from_weights(weights: &WeightMap, args: &ModelArgs, prefix: &str) -> Result<Self, String> {
+    fn from_weights(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        layer_idx: usize,
+        prefix: &str,
+    ) -> Result<Self, String> {
         // Router has its own quantization params (typically group_size=64, bits=8)
         let router_prefix = format!("{}.router", prefix);
         let (r_gs, r_bits, r_mode) = args.quant_for(&router_prefix);
@@ -495,6 +553,7 @@ impl MLPBlock {
         )?;
 
         Ok(Self {
+            layer_idx,
             router,
             experts,
             num_experts_per_tok: args.num_experts_per_tok,
@@ -869,11 +928,19 @@ impl TransformerBlock {
         let residual = mlxcel_core::copy(x);
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward(layer_idx, &normed, cache, mask);
+        let attn_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Attn,
+            attn_out,
+        );
         let h = mlxcel_core::add(&residual, &attn_out);
 
         let residual = mlxcel_core::copy(&h);
         let normed = self.post_attention_layernorm.forward(&h);
         let moe_out = self.mlp.forward(&normed);
+        let moe_out = crate::special::rank2_adapter::apply_active_rank2_current_layer(
+            crate::special::rank2_adapter::BranchSite::Mlp,
+            moe_out,
+        );
         mlxcel_core::add(&residual, &moe_out)
     }
 
@@ -902,7 +969,7 @@ impl TransformerBlock {
         if !full {
             self_attn.window = args.validated_sliding_window()?;
         }
-        let mlp = MLPBlock::from_weights(weights, args, &format!("{}.mlp", prefix))?;
+        let mlp = MLPBlock::from_weights(weights, args, layer_idx, &format!("{}.mlp", prefix))?;
 
         let input_norm_weight =
             get_weight_copy(weights, &format!("{}.input_layernorm.weight", prefix))?;
@@ -1050,67 +1117,134 @@ impl GptOssModel {
         let seq_len = shape[1];
 
         let mut h = self.embed_tokens.forward(input_ids);
+        let n_layers = self.layers.len();
+        let active_schedule = crate::special::active_layer_schedule(n_layers);
+        let is_looped = active_schedule.is_some();
+        let visits: Vec<usize> = active_schedule.unwrap_or_else(|| (0..n_layers).collect());
+        let mut mhc_state = if is_looped {
+            crate::special::pseudo_mhc::PseudoMhcState::from_active(n_layers)
+        } else {
+            None
+        };
+        crate::special::layer_embed::record_embed_input(&h);
 
-        // Find indices for full and sliding attention layers
-        let full_idx = self
-            .layer_types
+        // Find first visit indices for full and sliding attention layers
+        let full_visit_pos = visits
             .iter()
-            .position(|t| t == "full_attention")
-            .unwrap_or(1);
-        let swa_idx = self
-            .layer_types
+            .position(|&li| self.layer_types[li] == "full_attention");
+        let swa_visit_pos = visits
             .iter()
-            .position(|t| t == "sliding_attention")
-            .unwrap_or(0);
+            .position(|&li| self.layer_types[li] == "sliding_attention");
 
         // Python create_attention_mask returns None for single-token input (N=1)
         // Only create masks for multi-token prefill
         if seq_len > 1 {
             let batch = shape[0];
             let activation_dtype = mlxcel_core::array_dtype(&h);
-            // `None` leaves a mask to MLX's causal mode (full layers) or its
-            // causal mode and `window_size` (sliding layers), with the sinks;
-            // the shared array stays where MLX would not fuse that (#3098).
-            let global_offset = caches[full_idx].offset();
-            let full_mask = prefill_causal_mask(
-                seq_len,
-                global_offset,
-                batch,
-                self.layers[full_idx].self_attn.prefill_attention(),
-                activation_dtype,
-            );
+            let full_mask = full_visit_pos.and_then(|vp| {
+                let phys = visits[vp];
+                let global_offset = caches[vp].offset();
+                prefill_causal_mask(
+                    seq_len,
+                    global_offset,
+                    batch,
+                    self.layers[phys].self_attn.prefill_attention(),
+                    activation_dtype,
+                )
+            });
 
-            // The band sized to the keys the rotating cache returns: full
-            // width for a fresh single-pass prefill that exceeds the window,
-            // clamped otherwise. See issue #408.
-            let sliding_offset = caches[swa_idx].offset();
-            let sliding_mask = prefill_sliding_window_mask(
-                seq_len,
-                sliding_offset,
-                self.sliding_window,
-                batch,
-                self.layers[swa_idx].self_attn.prefill_attention(),
-                activation_dtype,
-                SlidingPrefillKeys::Rotating,
-            );
+            let sliding_mask = swa_visit_pos.and_then(|vp| {
+                let phys = visits[vp];
+                let sliding_offset = caches[vp].offset();
+                prefill_sliding_window_mask(
+                    seq_len,
+                    sliding_offset,
+                    self.sliding_window,
+                    batch,
+                    self.layers[phys].self_attn.prefill_attention(),
+                    activation_dtype,
+                    SlidingPrefillKeys::Rotating,
+                )
+            });
 
-            for (i, layer) in self.layers.iter().enumerate() {
+            for (visit_idx, &i) in visits.iter().enumerate() {
+                let _layer_guard =
+                    crate::special::rank2_adapter::enter_layer_visit(visit_idx, i, n_layers);
+                if let Some(ext_h) =
+                    crate::special::external_engram::maybe_apply_residual_hook(i, &h)
+                {
+                    h = ext_h;
+                }
+                if let Some(port_h) =
+                    crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(i, &h)
+                {
+                    h = port_h;
+                }
                 let mask = if self.layer_types[i] == "full_attention" {
                     full_mask.as_deref()
                 } else {
                     sliding_mask.as_deref()
                 };
-                h = layer.forward_at_layer(Some(i), &h, layer_state_as_interface(&mut caches[i]), mask);
+                h = self.layers[i].forward_at_layer(
+                    Some(i),
+                    &h,
+                    layer_state_as_interface(&mut caches[visit_idx]),
+                    mask,
+                );
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
+                if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                    break;
+                }
             }
         } else {
             // Single token: no mask needed (Python returns None for N=1)
-            for (i, layer) in self.layers.iter().enumerate() {
-                h = layer.forward_at_layer(Some(i), &h, layer_state_as_interface(&mut caches[i]), None);
+            for (visit_idx, &i) in visits.iter().enumerate() {
+                let _layer_guard =
+                    crate::special::rank2_adapter::enter_layer_visit(visit_idx, i, n_layers);
+                if let Some(ext_h) =
+                    crate::special::external_engram::maybe_apply_residual_hook(i, &h)
+                {
+                    h = ext_h;
+                }
+                if let Some(port_h) =
+                    crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(i, &h)
+                {
+                    h = port_h;
+                }
+                h = self.layers[i].forward_at_layer(
+                    Some(i),
+                    &h,
+                    layer_state_as_interface(&mut caches[visit_idx]),
+                    None,
+                );
+                if let Some(ref mut mhc) = mhc_state {
+                    h = mhc.after_visit(visit_idx, h);
+                }
+                if crate::special::layer_embed::after_layer_visit(visit_idx, &h) {
+                    break;
+                }
             }
+        }
+
+        if crate::special::layer_embed::is_active() {
+            let norm_all = self.norm.forward(&h);
+            crate::special::layer_embed::record_final_norm(&norm_all);
+            if crate::special::layer_embed::should_skip_lm_head() {
+                return mlxcel_core::zeros(&[shape[0], 1, 1], mlxcel_core::dtype::FLOAT32);
+            }
+            let h_sel = mlxcel_core::generate::select_row(norm_all, row);
+            return if let Some(ref head) = self.lm_head {
+                head.forward(&h_sel)
+            } else {
+                self.embed_tokens.as_linear(&h_sel)
+            };
         }
 
         let h = mlxcel_core::generate::select_row(h, row);
         let h = self.norm.forward(&h);
+        crate::special::layer_embed::record_final_norm(&h);
 
         if let Some(ref head) = self.lm_head {
             head.forward(&h)
@@ -1489,12 +1623,24 @@ impl GptOssWrapper {
     }
 
     fn build_layer_state(&self) -> Vec<LayerState> {
-        self.kv_cache_layer_modes
-            .build_layer_state(&self.model.layer_kinds())
+        let kinds = self.model.layer_kinds();
+        self.kv_cache_layer_modes.build_layer_state(&kinds)
+    }
+
+    fn build_fallback_layer_state(&self) -> Vec<LayerState> {
+        let kinds = self.model.layer_kinds();
+        if let Some(sched) = crate::special::active_layer_schedule(kinds.len()) {
+            let selected: Vec<LayerStateKind> = sched
+                .into_iter()
+                .filter_map(|idx| kinds.get(idx).cloned())
+                .collect();
+            return self.kv_cache_layer_modes.build_layer_state(&selected);
+        }
+        self.kv_cache_layer_modes.build_layer_state(&kinds)
     }
 
     fn reset_caches(&self) {
-        *self.fallback.borrow_mut() = self.build_layer_state();
+        *self.fallback.borrow_mut() = self.build_fallback_layer_state();
     }
 }
 
@@ -1505,7 +1651,13 @@ impl mlxcel_core::generate::LanguageModel for GptOssWrapper {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        let n_layers = self.model.layers.len();
+        let expected =
+            crate::special::active_layer_schedule(n_layers).map_or(n_layers, |s| s.len());
         let mut state = self.fallback.borrow_mut();
+        if state.len() != expected {
+            *state = self.build_fallback_layer_state();
+        }
         self.model.forward_with_state(input_ids, &mut state)
     }
 
@@ -1526,8 +1678,21 @@ impl mlxcel_core::generate::LanguageModel for GptOssWrapper {
         Some(self.build_layer_state())
     }
 
+    fn make_layer_state_for_schedule(&self, layer_indices: &[usize]) -> Option<Vec<LayerState>> {
+        let kinds = self.model.layer_kinds();
+        let mut selected = Vec::with_capacity(layer_indices.len());
+        for &phys_idx in layer_indices {
+            selected.push(kinds.get(phys_idx)?.clone());
+        }
+        Some(self.kv_cache_layer_modes.build_layer_state(&selected))
+    }
+
     fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
         Some(GPT_OSS_LAYER_STATE_SNAPSHOT)
+    }
+
+    fn can_snapshot_sequence(&self, _seq_id: SequenceId) -> bool {
+        crate::special::active_layer_schedule(self.model.layers.len()).is_none()
     }
 
     fn forward_layer_state(
@@ -1535,8 +1700,11 @@ impl mlxcel_core::generate::LanguageModel for GptOssWrapper {
         request: &LayerStateForward<'_>,
         rows: &mut [&mut [LayerState]],
     ) -> Result<UniquePtr<MlxArray>, String> {
+        let n_layers = self.model.layers.len();
+        let active_sched = crate::special::active_layer_schedule(n_layers);
+        let expected_visits = active_sched.as_ref().map_or(n_layers, |s| s.len());
         let shape =
-            validate_layer_state_forward("GPT-OSS", self.model.layers.len(), request, rows)?;
+            validate_layer_state_forward("GPT-OSS", expected_visits, request, rows)?;
         if let [state] = rows {
             return Ok(self.model.forward_rows_with_state(
                 request.input_ids,
@@ -1544,7 +1712,7 @@ impl mlxcel_core::generate::LanguageModel for GptOssWrapper {
                 request.last_pos,
             ));
         }
-        if shape[1] != 1 || request.mask.is_some() {
+        if shape[1] != 1 || request.mask.is_some() || active_sched.is_some() {
             if request.input_embeddings.is_some() || request.last_pos.is_some() {
                 return Err(
                     "GPT-OSS forward: a multi-row batch takes token ids and returns every position"
@@ -1637,7 +1805,13 @@ impl mlxcel_core::generate::LanguageModel for GptOssWrapper {
         if let Some(seq_id) = seq_id {
             refuse_scheduler_owned_sequence_id("GPT-OSS", seq_id);
         }
+        let n_layers = self.model.layers.len();
+        let expected =
+            crate::special::active_layer_schedule(n_layers).map_or(n_layers, |s| s.len());
         let mut state = self.fallback.borrow_mut();
+        if state.len() != expected {
+            *state = self.build_fallback_layer_state();
+        }
         self.model.forward_with_state(input_ids, &mut state)
     }
 
@@ -1657,7 +1831,13 @@ impl mlxcel_core::generate::LanguageModel for GptOssWrapper {
         if input_embeddings.is_some() {
             return None;
         }
+        let n_layers = self.model.layers.len();
+        let expected =
+            crate::special::active_layer_schedule(n_layers).map_or(n_layers, |s| s.len());
         let mut state = self.fallback.borrow_mut();
+        if state.len() != expected {
+            *state = self.build_layer_state();
+        }
         Some(
             self.model
                 .forward_rows_with_state(input_ids, &mut state, Some(last_pos)),

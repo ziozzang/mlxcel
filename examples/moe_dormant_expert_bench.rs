@@ -499,6 +499,7 @@ fn main() -> Result<()> {
             neg_margin_tau: 0.0,
             warm_bridge_max_alpha: 0.0,
             warm_bridge_steps: 0,
+            use_post_bias_sigmoid_margin: false,
         };
         let (_th1, arr1, m1) = train_dormant_moe_specialist(
             &model,
@@ -538,6 +539,7 @@ fn main() -> Result<()> {
             neg_margin_tau: 0.0,
             warm_bridge_max_alpha: 0.20,
             warm_bridge_steps: 12,
+            use_post_bias_sigmoid_margin: false,
         };
         let (_th2, arr2, m2) = train_dormant_moe_specialist(
             &model,
@@ -576,6 +578,7 @@ fn main() -> Result<()> {
             neg_margin_tau: 0.0,
             warm_bridge_max_alpha: 0.15,
             warm_bridge_steps: 10,
+            use_post_bias_sigmoid_margin: false,
         };
         let (_th3, arr3, m3) = train_dormant_moe_specialist(
             &model,
@@ -614,6 +617,7 @@ fn main() -> Result<()> {
             neg_margin_tau: 1.6,
             warm_bridge_max_alpha: 0.20,
             warm_bridge_steps: 12,
+            use_post_bias_sigmoid_margin: false,
         };
         let (th4, arr4, m4) = train_dormant_moe_specialist(
             &model,

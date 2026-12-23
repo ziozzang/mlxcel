@@ -69,6 +69,7 @@ pub struct SingleExpertLayerSpec {
     pub layer_idx: usize,
     pub num_experts: usize,
     pub target_expert_id: usize,
+    pub domain_slot: usize,
     pub w_route_offset: usize, // `[H, 1]`
     pub b_route_offset: usize, // `[1]`
     pub a_gate_offset: usize,  // `[H, r]`
@@ -81,6 +82,8 @@ pub struct DormantMoeLayout {
     pub hidden_size: usize,
     pub expert_rank: usize,
     pub expert_scale: f32,
+    pub is_geglu: bool,
+    pub num_domain_slots: usize,
     pub layers: Vec<SingleExpertLayerSpec>,
     pub total_params: usize,
 }
@@ -92,10 +95,41 @@ impl DormantMoeLayout {
         expert_scale: f32,
         layer_targets: &[(usize, usize, usize)], // `(layer_idx, num_experts, target_expert_id)`
     ) -> Self {
+        let multi: Vec<(usize, usize, usize, usize)> = layer_targets
+            .iter()
+            .map(|&(l, ne, te)| (l, ne, te, 0usize))
+            .collect();
+        Self::new_multi_specialist(hidden_size, expert_rank, expert_scale, false, &multi)
+    }
+
+    pub fn new_geglu(
+        hidden_size: usize,
+        expert_rank: usize,
+        expert_scale: f32,
+        layer_targets: &[(usize, usize, usize)],
+    ) -> Self {
+        let multi: Vec<(usize, usize, usize, usize)> = layer_targets
+            .iter()
+            .map(|&(l, ne, te)| (l, ne, te, 0usize))
+            .collect();
+        Self::new_multi_specialist(hidden_size, expert_rank, expert_scale, true, &multi)
+    }
+
+    /// Supports co-hosting `1, 2, ...` orthogonal dormant specialists simultaneously in the same MoE layers!
+    /// Each tuple is `(layer_idx, num_experts, target_expert_id, domain_slot)`.
+    pub fn new_multi_specialist(
+        hidden_size: usize,
+        expert_rank: usize,
+        expert_scale: f32,
+        is_geglu: bool,
+        specs: &[(usize, usize, usize, usize)],
+    ) -> Self {
         let mut off = 0usize;
-        let mut layers = Vec::with_capacity(layer_targets.len());
+        let mut layers = Vec::with_capacity(specs.len());
         let hr = hidden_size * expert_rank;
-        for &(layer_idx, num_experts, target_expert_id) in layer_targets {
+        let mut max_slot = 0usize;
+        for &(layer_idx, num_experts, target_expert_id, domain_slot) in specs {
+            max_slot = max_slot.max(domain_slot);
             let w_route_offset = off;
             off += hidden_size;
             let b_route_offset = off;
@@ -110,6 +144,7 @@ impl DormantMoeLayout {
                 layer_idx,
                 num_experts,
                 target_expert_id,
+                domain_slot,
                 w_route_offset,
                 b_route_offset,
                 a_gate_offset,
@@ -121,6 +156,8 @@ impl DormantMoeLayout {
             hidden_size,
             expert_rank,
             expert_scale,
+            is_geglu,
+            num_domain_slots: if specs.is_empty() { 0 } else { max_slot + 1 },
             layers,
             total_params: off,
         }
@@ -169,6 +206,33 @@ pub struct RouterTuningHyperparams {
     pub neg_margin_tau: f32,
     pub warm_bridge_max_alpha: f32,
     pub warm_bridge_steps: usize,
+    /// When `true` on bias-balanced sigmoid routers (`Inkling-2-Mini` / `DeepSeek-V3`),
+    /// evaluates contrastive margins in post-bias sigmoid selection space
+    /// `(sigmoid(z_target) + bias_target) - (sigmoid(z_base) + bias)_{(K)}` (`Theorem 16A.3`)!
+    pub use_post_bias_sigmoid_margin: bool,
+}
+
+impl RouterTuningHyperparams {
+    pub const fn standard(
+        freeze_router: bool,
+        pos_margin_weight: f32,
+        neg_margin_weight: f32,
+        pos_margin_tau: f32,
+        neg_margin_tau: f32,
+        warm_bridge_max_alpha: f32,
+        warm_bridge_steps: usize,
+    ) -> Self {
+        Self {
+            freeze_router,
+            pos_margin_weight,
+            neg_margin_weight,
+            pos_margin_tau,
+            neg_margin_tau,
+            warm_bridge_max_alpha,
+            warm_bridge_steps,
+            use_post_bias_sigmoid_margin: false,
+        }
+    }
 }
 
 enum DormantMoeMode {
@@ -181,11 +245,11 @@ enum DormantMoeMode {
         layout: DormantMoeLayout,
         freeze_router: bool,
         warm_bridge_alpha: f32,
-        /// Optional margin loss accumulator during VJP: `(is_domain_example, pos_w, neg_w, pos_tau, neg_tau, acc_terms)`
-        vjp_margin_cfg: Option<(bool, f32, f32, f32, f32)>,
+        /// Optional margin loss accumulator during VJP: `(active_domain_slot, pos_w, neg_w, pos_tau, neg_tau, use_post_bias)`
+        vjp_margin_cfg: Option<(Option<usize>, f32, f32, f32, f32, bool)>,
         vjp_margin_terms: Vec<UniquePtr<MlxArray>>,
-        /// Live audit counters for target expert routing hits: `(total_tokens, target_selected_tokens)`
-        target_route_audit: BTreeMap<usize, (usize, usize)>,
+        /// Live audit counters per `(domain_slot, layer_idx)`: `(total_tokens, target_selected_tokens)`
+        target_route_audit: BTreeMap<(usize, usize), (usize, usize)>,
         record_audit: bool,
     },
 }
@@ -296,35 +360,49 @@ pub unsafe fn enter_dormant_moe_inference(
 }
 
 pub fn read_and_reset_target_route_rate_pct() -> f64 {
+    let slots = read_and_reset_per_slot_route_rates_pct();
+    slots.first().copied().unwrap_or(0.0)
+}
+
+pub fn read_and_reset_per_slot_route_rates_pct() -> Vec<f64> {
     MOE_MODE.with(|c| {
         let mut borrow = c.borrow_mut();
         let Some(DormantMoeMode::ActiveAdapter {
-            target_route_audit, ..
+            layout,
+            target_route_audit,
+            ..
         }) = borrow.as_mut()
         else {
-            return 0.0;
+            return Vec::new();
         };
-        let mut tot = 0usize;
-        let mut hits = 0usize;
-        for &(t, h) in target_route_audit.values() {
-            tot += t;
-            hits += h;
+        let n_slots = layout.num_domain_slots.max(1);
+        let mut out = vec![0.0f64; n_slots];
+        for slot in 0..n_slots {
+            let mut tot = 0usize;
+            let mut hits = 0usize;
+            for (&(s, _), &(t, h)) in target_route_audit.iter() {
+                if s == slot {
+                    tot += t;
+                    hits += h;
+                }
+            }
+            out[slot] = if tot == 0 {
+                0.0
+            } else {
+                100.0 * (hits as f64) / (tot as f64)
+            };
         }
         target_route_audit.clear();
-        if tot == 0 {
-            0.0
-        } else {
-            100.0 * (hits as f64) / (tot as f64)
-        }
+        out
     })
 }
 
-unsafe fn enter_dormant_moe_vjp_example(
+unsafe fn enter_dormant_moe_vjp_example_slot(
     traced_theta: &MlxArray,
     layout: &DormantMoeLayout,
     freeze_router: bool,
     warm_bridge_alpha: f32,
-    is_domain_example: bool,
+    active_domain_slot: Option<usize>,
     hp: &RouterTuningHyperparams,
 ) -> DormantMoeGuard {
     let prev = DORMANT_MOE_ACTIVE.swap(true, Ordering::Relaxed);
@@ -335,11 +413,12 @@ unsafe fn enter_dormant_moe_vjp_example(
             freeze_router,
             warm_bridge_alpha,
             vjp_margin_cfg: Some((
-                is_domain_example,
+                active_domain_slot,
                 hp.pos_margin_weight,
                 hp.neg_margin_weight,
                 hp.pos_margin_tau,
                 hp.neg_margin_tau,
+                hp.use_post_bias_sigmoid_margin,
             )),
             vjp_margin_terms: Vec::new(),
             target_route_audit: BTreeMap::new(),
@@ -410,9 +489,15 @@ pub fn observe_selected_topk(layer_idx: usize, topk_indices: &MlxArray, n_expert
                 record_audit,
                 ..
             }) if *record_audit => {
-                let Some(spec) = layout.layers.iter().find(|l| l.layer_idx == layer_idx) else {
+                let specs: Vec<(usize, usize)> = layout
+                    .layers
+                    .iter()
+                    .filter(|l| l.layer_idx == layer_idx)
+                    .map(|l| (l.domain_slot, l.target_expert_id))
+                    .collect();
+                if specs.is_empty() {
                     return;
-                };
+                }
                 let i32_arr = mlxcel_core::astype(topk_indices, dtype::INT32);
                 mlxcel_core::eval(&i32_arr);
                 let sh = mlxcel_core::array_shape(&i32_arr);
@@ -422,42 +507,70 @@ pub fn observe_selected_topk(layer_idx: usize, topk_indices: &MlxArray, n_expert
                 let n_tok = sh[0] as usize;
                 let k_cols = sh[1] as usize;
                 let raw = mlxcel_core::array_to_raw_bytes(&i32_arr);
-                let mut hit_toks = 0usize;
-                for row in 0..n_tok {
-                    let mut hit = false;
-                    for col in 0..k_cols {
-                        let off = (row * k_cols + col) * 4;
-                        let eid =
-                            i32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
-                                as usize;
-                        if eid == spec.target_expert_id {
-                            hit = true;
-                            break;
+                for (dom_slot, tgt_eid) in specs {
+                    let mut hit_toks = 0usize;
+                    for row in 0..n_tok {
+                        let mut hit = false;
+                        for col in 0..k_cols {
+                            let off = (row * k_cols + col) * 4;
+                            let eid = i32::from_le_bytes([
+                                raw[off],
+                                raw[off + 1],
+                                raw[off + 2],
+                                raw[off + 3],
+                            ]) as usize;
+                            if eid == tgt_eid {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if hit {
+                            hit_toks += 1;
                         }
                     }
-                    if hit {
-                        hit_toks += 1;
-                    }
+                    let ent = target_route_audit
+                        .entry((dom_slot, layer_idx))
+                        .or_insert((0, 0));
+                    ent.0 += n_tok;
+                    ent.1 += hit_toks;
                 }
-                let ent = target_route_audit.entry(layer_idx).or_insert((0, 0));
-                ent.0 += n_tok;
-                ent.1 += hit_toks;
             }
             _ => {}
         }
     });
 }
 
-/// Hook 2: Adds differentiable single-column router delta `x_flat @ w_route + b_route` ONLY to
-/// column `target_expert_id` (all `E - 1` sibling router columns stay bit-identical!) and
-/// records optional Contrastive Top-K Margin Loss terms during VJP.
 pub fn apply_router_delta_and_record(
     layer_idx: usize,
     x_flat: &MlxArray,
     logits: UniquePtr<MlxArray>,
     n_experts: usize,
     top_k: usize,
-    _is_sigmoid_router: bool,
+    is_sigmoid_router: bool,
+) -> UniquePtr<MlxArray> {
+    apply_router_delta_and_record_with_bias(
+        layer_idx,
+        x_flat,
+        logits,
+        n_experts,
+        top_k,
+        is_sigmoid_router,
+        None,
+    )
+}
+
+/// Adds differentiable single-column router deltas `x_flat @ w_route + b_route` ONLY to the
+/// claimed dormant specialist column(s) at `layer_idx` (all `E - m` sibling router columns stay
+/// bit-identical!) and records Contrastive Top-K Margin Loss terms during VJP (including
+/// post-bias sigmoid selection margin for `Inkling-2-Mini` and mutual repulsion for co-hosted specialists).
+pub fn apply_router_delta_and_record_with_bias(
+    layer_idx: usize,
+    x_flat: &MlxArray,
+    logits: UniquePtr<MlxArray>,
+    n_experts: usize,
+    top_k: usize,
+    is_sigmoid_router: bool,
+    selection_bias: Option<&MlxArray>,
 ) -> UniquePtr<MlxArray> {
     if !is_dormant_moe_active() {
         return logits;
@@ -475,10 +588,13 @@ pub fn apply_router_delta_and_record(
         else {
             return logits;
         };
-        let Some(spec) = layout.layers.iter().find(|l| l.layer_idx == layer_idx) else {
-            return logits;
-        };
-        if *freeze_router {
+        let specs: Vec<SingleExpertLayerSpec> = layout
+            .layers
+            .iter()
+            .filter(|l| l.layer_idx == layer_idx)
+            .cloned()
+            .collect();
+        if specs.is_empty() || *freeze_router {
             return logits;
         }
         let theta = unsafe { &**theta_ptr };
@@ -486,67 +602,109 @@ pub fn apply_router_delta_and_record(
         let tokens = mlxcel_core::array_shape(x_flat)[0];
         let x_f32 = mlxcel_core::astype(x_flat, dtype::FLOAT32);
 
-        let w_col = mlxcel_core::reshape(
-            &mlxcel_core::slice(
-                theta,
-                &[spec.w_route_offset as i32],
-                &[(spec.w_route_offset + layout.hidden_size) as i32],
-            ),
-            &[h_dim, 1],
-        );
-        let b_sc = mlxcel_core::slice(
-            theta,
-            &[spec.b_route_offset as i32],
-            &[(spec.b_route_offset + 1) as i32],
-        );
-        // `delta_col: [tokens, 1]`
-        let delta_col = mlxcel_core::add(&mlxcel_core::matmul(&x_f32, &w_col), &b_sc);
-
-        let mut one_hot = vec![0.0f32; n_experts];
-        if spec.target_expert_id < n_experts {
-            one_hot[spec.target_expert_id] = 1.0;
-        }
-        let oh_arr = mlxcel_core::from_slice_f32(&one_hot, &[1, n_experts as i32]);
-        let delta_full = mlxcel_core::multiply(&delta_col, &oh_arr);
-
         let base_f32 = mlxcel_core::astype(&logits, dtype::FLOAT32);
-        let updated_f32 = mlxcel_core::add(&base_f32, &delta_full);
+        let mut updated_f32 = mlxcel_core::copy(&base_f32);
 
-        // Optional Contrastive Top-K Margin Loss against frozen `K`-th largest sibling threshold!
-        if let Some((is_dom, pos_w, neg_w, pos_tau, neg_tau)) = *vjp_margin_cfg {
-            let active_w = if is_dom { pos_w } else { neg_w };
-            if active_w > 0.0 && spec.target_expert_id < n_experts && top_k >= 1 && top_k < n_experts {
-                // Compute detached `K`-th largest base logit `z_{(K)}: [tokens, 1]`
-                let base_det = mlxcel_core::stop_gradient(&base_f32);
-                let neg_b = mlxcel_core::negative(&base_det);
-                let ord = mlxcel_core::argpartition(&neg_b, (top_k - 1) as i32, -1);
-                let kth_idx = mlxcel_core::slice(
-                    &ord,
-                    &[0, (top_k - 1) as i32],
-                    &[tokens, top_k as i32],
+        for spec in &specs {
+            let w_col = mlxcel_core::reshape(
+                &mlxcel_core::slice(
+                    theta,
+                    &[spec.w_route_offset as i32],
+                    &[(spec.w_route_offset + layout.hidden_size) as i32],
+                ),
+                &[h_dim, 1],
+            );
+            let b_sc = mlxcel_core::slice(
+                theta,
+                &[spec.b_route_offset as i32],
+                &[(spec.b_route_offset + 1) as i32],
+            );
+            let delta_col = mlxcel_core::add(&mlxcel_core::matmul(&x_f32, &w_col), &b_sc);
+            let mut one_hot = vec![0.0f32; n_experts];
+            if spec.target_expert_id < n_experts {
+                one_hot[spec.target_expert_id] = 1.0;
+            }
+            let oh_arr = mlxcel_core::from_slice_f32(&one_hot, &[1, n_experts as i32]);
+            let delta_full = mlxcel_core::multiply(&delta_col, &oh_arr);
+            updated_f32 = mlxcel_core::add(&updated_f32, &delta_full);
+        }
+
+        if let Some((active_dom_opt, pos_w, neg_w, pos_tau, neg_tau, use_post_bias)) =
+            *vjp_margin_cfg
+            && top_k >= 1
+            && top_k < n_experts
+        {
+            let base_det = mlxcel_core::stop_gradient(&base_f32);
+            let post_bias_mode = is_sigmoid_router && use_post_bias && selection_bias.is_some();
+
+            // Compute detached `K`-th largest threshold either in post-bias sigmoid selection space
+            // (`sigmoid(z_base) + bias`) or raw logit space (`z_base`)!
+            let (sel_kth_det, bias_f32_opt) = if post_bias_mode {
+                let b_f32 = mlxcel_core::stop_gradient(&mlxcel_core::reshape(
+                    &mlxcel_core::astype(selection_bias.unwrap(), dtype::FLOAT32),
+                    &[1, n_experts as i32],
+                ));
+                let base_sel = mlxcel_core::add(&mlxcel_core::sigmoid(&base_det), &b_f32);
+                let ord = mlxcel_core::argpartition(
+                    &mlxcel_core::negative(&base_sel),
+                    (top_k - 1) as i32,
+                    -1,
                 );
-                let z_kth = mlxcel_core::stop_gradient(&mlxcel_core::take_along_axis(
+                let kth_idx =
+                    mlxcel_core::slice(&ord, &[0, (top_k - 1) as i32], &[tokens, top_k as i32]);
+                let kth = mlxcel_core::stop_gradient(&mlxcel_core::take_along_axis(
+                    &base_sel, &kth_idx, -1,
+                ));
+                (kth, Some(b_f32))
+            } else {
+                let ord = mlxcel_core::argpartition(
+                    &mlxcel_core::negative(&base_det),
+                    (top_k - 1) as i32,
+                    -1,
+                );
+                let kth_idx =
+                    mlxcel_core::slice(&ord, &[0, (top_k - 1) as i32], &[tokens, top_k as i32]);
+                let kth = mlxcel_core::stop_gradient(&mlxcel_core::take_along_axis(
                     &base_det, &kth_idx, -1,
                 ));
+                (kth, None)
+            };
+
+            let zero = mlxcel_core::from_slice_f32(&[0.0], &[1]);
+            let one = mlxcel_core::from_slice_f32(&[1.0], &[1]);
+            for spec in &specs {
+                if spec.target_expert_id >= n_experts {
+                    continue;
+                }
+                let is_pos_for_spec = active_dom_opt == Some(spec.domain_slot);
+                let active_w = if is_pos_for_spec { pos_w } else { neg_w };
+                if active_w <= 0.0 {
+                    continue;
+                }
                 let z_target = mlxcel_core::slice(
                     &updated_f32,
                     &[0, spec.target_expert_id as i32],
                     &[tokens, (spec.target_expert_id + 1) as i32],
                 );
-                // `gap = z_target - z_kth`
-                let gap = mlxcel_core::subtract(&z_target, &z_kth);
-                let arg = if is_dom {
-                    // `pos_tau - gap`: wants `gap > pos_tau`
-                    let tau_arr = mlxcel_core::from_slice_f32(&[pos_tau], &[1]);
-                    mlxcel_core::subtract(&tau_arr, &gap)
+                let (gap, scale_mult) = if let Some(ref b_f32) = bias_f32_opt {
+                    let b_tgt = mlxcel_core::slice(
+                        b_f32,
+                        &[0, spec.target_expert_id as i32],
+                        &[1, (spec.target_expert_id + 1) as i32],
+                    );
+                    let sel_tgt = mlxcel_core::add(&mlxcel_core::sigmoid(&z_target), &b_tgt);
+                    // Scale probability-space margin (`~0.08`) to O(1) softplus range (`x 10.0`)
+                    (mlxcel_core::subtract(&sel_tgt, &sel_kth_det), 10.0f32)
                 } else {
-                    // `gap + neg_tau`: wants `gap < -neg_tau` (`e*` strictly outside Top-K!)
-                    let tau_arr = mlxcel_core::from_slice_f32(&[neg_tau], &[1]);
-                    mlxcel_core::add(&gap, &tau_arr)
+                    (mlxcel_core::subtract(&z_target, &sel_kth_det), 1.0f32)
                 };
-                // Numerically stable `softplus(arg) = max(arg, 0) + log(1 + exp(-|arg|))`
-                let zero = mlxcel_core::from_slice_f32(&[0.0], &[1]);
-                let one = mlxcel_core::from_slice_f32(&[1.0], &[1]);
+                let arg = if is_pos_for_spec {
+                    let tau_arr = mlxcel_core::from_slice_f32(&[pos_tau], &[1]);
+                    mlxcel_core::multiply_scalar(&mlxcel_core::subtract(&tau_arr, &gap), scale_mult)
+                } else {
+                    let tau_arr = mlxcel_core::from_slice_f32(&[neg_tau], &[1]);
+                    mlxcel_core::multiply_scalar(&mlxcel_core::add(&gap, &tau_arr), scale_mult)
+                };
                 let relu = mlxcel_core::maximum(&arg, &zero);
                 let abs_a = mlxcel_core::abs(&arg);
                 let sp = mlxcel_core::add(
@@ -591,97 +749,134 @@ pub fn apply_single_expert_routed_delta(
         else {
             return routed_out;
         };
-        let Some(spec) = layout.layers.iter().find(|l| l.layer_idx == layer_idx) else {
+        let specs: Vec<SingleExpertLayerSpec> = layout
+            .layers
+            .iter()
+            .filter(|l| l.layer_idx == layer_idx)
+            .cloned()
+            .collect();
+        if specs.is_empty() {
             return routed_out;
-        };
+        }
 
         let tokens = mlxcel_core::array_shape(x_flat)[0];
         let topk_i32 = mlxcel_core::astype(topk_indices, dtype::INT32);
-        let target_sc = mlxcel_core::from_slice_i32(&[spec.target_expert_id as i32], &[1, 1]);
-        let eq_mask_2d = mlxcel_core::astype(&mlxcel_core::equal(&topk_i32, &target_sc), dtype::FLOAT32);
-
-        // At pure discrete Top-K inference (`warm_bridge_alpha == 0.0` and not inside VJP),
-        // fast-skip the specialist MLP completely (`0` FLOPs!) if no token routed to `target_expert_id`!
-        if *warm_bridge_alpha <= 0.0 && !super::ple_trainer::is_autograd_active() {
-            let sum_hits = mlxcel_core::sum_axis(&mlxcel_core::reshape(&eq_mask_2d, &[tokens * (top_k as i32)]), 0, false);
-            mlxcel_core::eval(&sum_hits);
-            if mlxcel_core::item_f32(&sum_hits) == 0.0 {
-                return routed_out;
-            }
-        }
-
-        let eq_mask_3d = mlxcel_core::expand_dims(&eq_mask_2d, -1);
         let scores_f32 = mlxcel_core::astype(scores_3d, dtype::FLOAT32);
-        // `matched_gate: [tokens, 1]`
-        let matched_gate = mlxcel_core::reshape(
-            &mlxcel_core::sum_axis(&mlxcel_core::multiply(&eq_mask_3d, &scores_f32), 1, false),
-            &[tokens, 1],
-        );
-
-        let eff_gate = if *warm_bridge_alpha > 0.0 && spec.target_expert_id < spec.num_experts {
-            let lg_f32 = mlxcel_core::astype(updated_logits, dtype::FLOAT32);
-            let det = mlxcel_core::stop_gradient(&lg_f32);
-            let ord = mlxcel_core::argpartition(&mlxcel_core::negative(&det), (top_k - 1) as i32, -1);
-            let kth_idx = mlxcel_core::slice(&ord, &[0, (top_k - 1) as i32], &[tokens, top_k as i32]);
-            let z_kth = mlxcel_core::stop_gradient(&mlxcel_core::take_along_axis(&det, &kth_idx, -1));
-            let z_tgt = mlxcel_core::slice(
-                &lg_f32,
-                &[0, spec.target_expert_id as i32],
-                &[tokens, (spec.target_expert_id + 1) as i32],
-            );
-            let soft_bridge = mlxcel_core::multiply_scalar(
-                &mlxcel_core::sigmoid(&mlxcel_core::subtract(&z_tgt, &z_kth)),
-                *warm_bridge_alpha,
-            );
-            mlxcel_core::add(&matched_gate, &soft_bridge)
-        } else {
-            matched_gate
-        };
-
         let theta = unsafe { &**theta_ptr };
         let h_dim = layout.hidden_size as i32;
         let r_dim = layout.expert_rank as i32;
         let hr = layout.hidden_size * layout.expert_rank;
-
-        let a_gate = mlxcel_core::reshape(
-            &mlxcel_core::slice(
-                theta,
-                &[spec.a_gate_offset as i32],
-                &[(spec.a_gate_offset + hr) as i32],
-            ),
-            &[h_dim, r_dim],
-        );
-        let a_up = mlxcel_core::reshape(
-            &mlxcel_core::slice(
-                theta,
-                &[spec.a_up_offset as i32],
-                &[(spec.a_up_offset + hr) as i32],
-            ),
-            &[h_dim, r_dim],
-        );
-        let b_down = mlxcel_core::reshape(
-            &mlxcel_core::slice(
-                theta,
-                &[spec.b_down_offset as i32],
-                &[(spec.b_down_offset + hr) as i32],
-            ),
-            &[r_dim, h_dim],
-        );
-
-        let x_f32 = mlxcel_core::astype(x_flat, dtype::FLOAT32);
-        let g_proj = mlxcel_core::matmul(&x_f32, &a_gate);
-        let silu_g = mlxcel_core::multiply(&g_proj, &mlxcel_core::sigmoid(&g_proj));
-        let u_proj = mlxcel_core::matmul(&x_f32, &a_up);
-        let swiglu = mlxcel_core::multiply(&silu_g, &u_proj);
-        let exp_delta = mlxcel_core::multiply_scalar(
-            &mlxcel_core::matmul(&swiglu, &b_down),
-            layout.expert_scale,
-        );
-        let gated_delta = mlxcel_core::multiply(&eff_gate, &exp_delta);
-
         let out_dtype = mlxcel_core::array_dtype(&routed_out);
-        let sum_f32 = mlxcel_core::add(&mlxcel_core::astype(&routed_out, dtype::FLOAT32), &gated_delta);
-        mlxcel_core::astype(&sum_f32, out_dtype)
+        let mut acc_f32 = mlxcel_core::astype(&routed_out, dtype::FLOAT32);
+        let x_f32 = mlxcel_core::astype(x_flat, dtype::FLOAT32);
+        let in_vjp = super::ple_trainer::is_autograd_active();
+
+        for spec in &specs {
+            let target_sc = mlxcel_core::from_slice_i32(&[spec.target_expert_id as i32], &[1, 1]);
+            let eq_mask_2d =
+                mlxcel_core::astype(&mlxcel_core::equal(&topk_i32, &target_sc), dtype::FLOAT32);
+
+            if *warm_bridge_alpha <= 0.0 && !in_vjp {
+                let sum_hits = mlxcel_core::sum_axis(
+                    &mlxcel_core::reshape(&eq_mask_2d, &[tokens * (top_k as i32)]),
+                    0,
+                    false,
+                );
+                mlxcel_core::eval(&sum_hits);
+                if mlxcel_core::item_f32(&sum_hits) == 0.0 {
+                    continue;
+                }
+            }
+
+            let eq_mask_3d = mlxcel_core::expand_dims(&eq_mask_2d, -1);
+            let matched_gate = mlxcel_core::reshape(
+                &mlxcel_core::sum_axis(&mlxcel_core::multiply(&eq_mask_3d, &scores_f32), 1, false),
+                &[tokens, 1],
+            );
+
+            let eff_gate =
+                if *warm_bridge_alpha > 0.0 && spec.target_expert_id < spec.num_experts {
+                    let lg_f32 = mlxcel_core::astype(updated_logits, dtype::FLOAT32);
+                    let det = mlxcel_core::stop_gradient(&lg_f32);
+                    let ord = mlxcel_core::argpartition(
+                        &mlxcel_core::negative(&det),
+                        (top_k - 1) as i32,
+                        -1,
+                    );
+                    let kth_idx =
+                        mlxcel_core::slice(&ord, &[0, (top_k - 1) as i32], &[tokens, top_k as i32]);
+                    let z_kth = mlxcel_core::stop_gradient(&mlxcel_core::take_along_axis(
+                        &det, &kth_idx, -1,
+                    ));
+                    let z_tgt = mlxcel_core::slice(
+                        &lg_f32,
+                        &[0, spec.target_expert_id as i32],
+                        &[tokens, (spec.target_expert_id + 1) as i32],
+                    );
+                    let soft_bridge = mlxcel_core::multiply_scalar(
+                        &mlxcel_core::sigmoid(&mlxcel_core::subtract(&z_tgt, &z_kth)),
+                        *warm_bridge_alpha,
+                    );
+                    mlxcel_core::add(&matched_gate, &soft_bridge)
+                } else {
+                    matched_gate
+                };
+
+            let a_gate = mlxcel_core::reshape(
+                &mlxcel_core::slice(
+                    theta,
+                    &[spec.a_gate_offset as i32],
+                    &[(spec.a_gate_offset + hr) as i32],
+                ),
+                &[h_dim, r_dim],
+            );
+            let a_up = mlxcel_core::reshape(
+                &mlxcel_core::slice(
+                    theta,
+                    &[spec.a_up_offset as i32],
+                    &[(spec.a_up_offset + hr) as i32],
+                ),
+                &[h_dim, r_dim],
+            );
+            let b_down = mlxcel_core::reshape(
+                &mlxcel_core::slice(
+                    theta,
+                    &[spec.b_down_offset as i32],
+                    &[(spec.b_down_offset + hr) as i32],
+                ),
+                &[r_dim, h_dim],
+            );
+
+            let g_proj = mlxcel_core::matmul(&x_f32, &a_gate);
+            let u_proj = mlxcel_core::matmul(&x_f32, &a_up);
+            let gated_hidden = if layout.is_geglu {
+                let lo = mlxcel_core::from_slice_f32(&[-12.0], &[1]);
+                let hi = mlxcel_core::from_slice_f32(&[12.0], &[1]);
+                let gc = mlxcel_core::minimum(&mlxcel_core::maximum(&g_proj, &lo), &hi);
+                let g3 = mlxcel_core::multiply(&mlxcel_core::multiply(&gc, &gc), &gc);
+                let inner = mlxcel_core::multiply_scalar(
+                    &mlxcel_core::add(&gc, &mlxcel_core::multiply_scalar(&g3, 0.044715)),
+                    0.797_884_6,
+                );
+                let one = mlxcel_core::from_slice_f32(&[1.0], &[1]);
+                let gelu = mlxcel_core::multiply_scalar(
+                    &mlxcel_core::multiply(&g_proj, &mlxcel_core::add(&one, &mlxcel_core::tanh(&inner))),
+                    0.5,
+                );
+                mlxcel_core::multiply(&gelu, &u_proj)
+            } else {
+                let silu_g = mlxcel_core::multiply(&g_proj, &mlxcel_core::sigmoid(&g_proj));
+                mlxcel_core::multiply(&silu_g, &u_proj)
+            };
+            let exp_delta = mlxcel_core::multiply_scalar(
+                &mlxcel_core::matmul(&gated_hidden, &b_down),
+                layout.expert_scale,
+            );
+            let gated_delta = mlxcel_core::multiply(&eff_gate, &exp_delta);
+            acc_f32 = mlxcel_core::add(&acc_f32, &gated_delta);
+        }
+
+        mlxcel_core::astype(&acc_f32, out_dtype)
     })
 }
 
@@ -715,24 +910,53 @@ enum CachedMoePrefix {
         streams: UniquePtr<MlxArray>,
         host_tokens: Option<Vec<Vec<i64>>>,
     },
+    Gemma4(crate::models::gemma4::Gemma4CachedTrunk),
 }
 
 struct CachedMoeItem {
-    is_domain: bool,
+    active_domain_slot: Option<usize>,
     prefix: CachedMoePrefix,
     sup_pos_arr: UniquePtr<MlxArray>,
     tgt_col_arr: UniquePtr<MlxArray>,
     n_sup: i32,
 }
 
-/// Trains a single-expert specialist + single-column domain router on `Inkling-2-Mini` (`128E`)
-/// or `Qwen4-35B-A3B` (`256E`) using pre-cached frozen lower prefix trunks!
 pub fn train_dormant_moe_specialist(
     model: &LoadedModel,
     regime_name: &str,
     layout: &DormantMoeLayout,
     hp: &RouterTuningHyperparams,
     domain_trajs: &[EncodedTrajectory],
+    general_retain_trajs: &[EncodedTrajectory],
+    steps: usize,
+    batch_size: usize,
+    lr_router: f32,
+    lr_expert: f32,
+    seed: u64,
+) -> Result<(Vec<f32>, UniquePtr<MlxArray>, DormantMoeTrainMetrics)> {
+    train_multi_domain_dormant_moe_specialists(
+        model,
+        regime_name,
+        layout,
+        hp,
+        &[domain_trajs],
+        general_retain_trajs,
+        steps,
+        batch_size,
+        lr_router,
+        lr_expert,
+        seed,
+    )
+}
+
+/// Trains `1, 2, ...` orthogonal dormant specialists + their router columns across `Inkling-2-Mini` (`128E`),
+/// `Qwen4-35B-A3B` (`256E`), and `Gemma-4-26B-A4B-it` / `MedGemma-2-26B-A4B-it` (`128E`)!
+pub fn train_multi_domain_dormant_moe_specialists(
+    model: &LoadedModel,
+    regime_name: &str,
+    layout: &DormantMoeLayout,
+    hp: &RouterTuningHyperparams,
+    domain_traj_sets: &[&[EncodedTrajectory]],
     general_retain_trajs: &[EncodedTrajectory],
     steps: usize,
     batch_size: usize,
@@ -749,82 +973,114 @@ pub fn train_dormant_moe_specialist(
 
     DORMANT_MOE_ACTIVE.store(false, Ordering::Relaxed);
     let t_pre = Instant::now();
-    let mut items = Vec::with_capacity(domain_trajs.len() + general_retain_trajs.len());
+    let total_dom_ex: usize = domain_traj_sets.iter().map(|s| s.len()).sum();
+    let mut items = Vec::with_capacity(total_dom_ex + general_retain_trajs.len());
 
-    let cache_one = |ex: &EncodedTrajectory, is_domain: bool| -> Result<CachedMoeItem> {
-        let in_arr = mlxcel_core::from_slice_i32(&ex.token_ids, &[1, ex.token_ids.len() as i32]);
-        let prefix = match model {
-            LoadedModel::Inkling2VLM(vlm) => {
-                let split_visit = 42 + min_layer.saturating_sub(18);
-                let (xp, blks) = vlm.text.forward_postlude_prefix_frozen(&in_arr, split_visit);
-                CachedMoePrefix::Inkling2 {
-                    split_visit,
-                    x_prefix: xp,
-                    blocks_prefix: blks,
+    let cache_one =
+        |ex: &EncodedTrajectory, active_domain_slot: Option<usize>| -> Result<CachedMoeItem> {
+            let in_arr =
+                mlxcel_core::from_slice_i32(&ex.token_ids, &[1, ex.token_ids.len() as i32]);
+            let prefix = match model {
+                LoadedModel::Inkling2VLM(vlm) => {
+                    let split_visit = 42 + min_layer.saturating_sub(18);
+                    let (xp, blks) = vlm
+                        .text
+                        .forward_postlude_prefix_frozen(&in_arr, split_visit);
+                    CachedMoePrefix::Inkling2 {
+                        split_visit,
+                        x_prefix: xp,
+                        blocks_prefix: blks,
+                    }
                 }
-            }
-            LoadedModel::Qwen4ExpVLM(vlm) => {
-                let (streams, host_tokens) = vlm
-                    .text_model
-                    .forward_prefix_streams_frozen(&in_arr, min_layer);
-                CachedMoePrefix::Qwen4 {
-                    split_layer: min_layer,
-                    streams,
-                    host_tokens,
+                LoadedModel::Qwen4ExpVLM(vlm) => {
+                    let (streams, host_tokens) = vlm
+                        .text_model
+                        .forward_prefix_streams_frozen(&in_arr, min_layer);
+                    CachedMoePrefix::Qwen4 {
+                        split_layer: min_layer,
+                        streams,
+                        host_tokens,
+                    }
                 }
-            }
-            _ => bail!("train_dormant_moe_specialist supports Inkling2VLM and Qwen4ExpVLM"),
+                LoadedModel::Gemma4(_) | LoadedModel::Gemma4VLM(_) | LoadedModel::Gemma4Unified(_) => {
+                    let w = super::gemma4_ngram_ple::extract_gemma4_wrapper(model)
+                        .ok_or_else(|| anyhow::anyhow!("not Gemma4"))?;
+                    CachedMoePrefix::Gemma4(
+                        w.inner_text_model()
+                            .precompute_trunk_for_ngram_graft(&in_arr, min_layer),
+                    )
+                }
+                _ => bail!(
+                    "train_multi_domain_dormant_moe_specialists supports Inkling2, Qwen4, and Gemma4 MoE"
+                ),
+            };
+            let sup_i32: Vec<i32> = ex.sup_input_positions.iter().map(|&p| p as i32).collect();
+            let tgt_i32: Vec<i32> = ex
+                .sup_input_positions
+                .iter()
+                .map(|&p| ex.token_ids[p + 1])
+                .collect();
+            let n_sup = sup_i32.len() as i32;
+            let sup_pos_arr = mlxcel_core::from_slice_i32(&sup_i32, &[n_sup]);
+            let tgt_col_arr = mlxcel_core::from_slice_i32(&tgt_i32, &[n_sup, 1]);
+            mlxcel_core::eval(&sup_pos_arr);
+            mlxcel_core::eval(&tgt_col_arr);
+            Ok(CachedMoeItem {
+                active_domain_slot,
+                prefix,
+                sup_pos_arr,
+                tgt_col_arr,
+                n_sup,
+            })
         };
-        let sup_i32: Vec<i32> = ex.sup_input_positions.iter().map(|&p| p as i32).collect();
-        let tgt_i32: Vec<i32> = ex
-            .sup_input_positions
-            .iter()
-            .map(|&p| ex.token_ids[p + 1])
-            .collect();
-        let n_sup = sup_i32.len() as i32;
-        let sup_pos_arr = mlxcel_core::from_slice_i32(&sup_i32, &[n_sup]);
-        let tgt_col_arr = mlxcel_core::from_slice_i32(&tgt_i32, &[n_sup, 1]);
-        mlxcel_core::eval(&sup_pos_arr);
-        mlxcel_core::eval(&tgt_col_arr);
-        Ok(CachedMoeItem {
-            is_domain,
-            prefix,
-            sup_pos_arr,
-            tgt_col_arr,
-            n_sup,
-        })
-    };
 
-    // Interleave `3` domain examples + `1` general retain example per batch of `4`!
-    let mut d_i = 0usize;
+    // Interleave round-robin across `domain_traj_sets` + `1` general retain example per cycle!
+    let mut dom_cursors = vec![0usize; domain_traj_sets.len()];
     let mut g_i = 0usize;
-    while d_i < domain_trajs.len() || g_i < general_retain_trajs.len() {
-        for _ in 0..3 {
-            if d_i < domain_trajs.len() {
-                items.push(cache_one(&domain_trajs[d_i], true)?);
-                d_i += 1;
+    while dom_cursors
+        .iter()
+        .enumerate()
+        .any(|(si, &c)| c < domain_traj_sets[si].len())
+        || g_i < general_retain_trajs.len()
+    {
+        for si in 0..domain_traj_sets.len() {
+            let reps = if domain_traj_sets.len() == 1 { 3 } else { 2 };
+            for _ in 0..reps {
+                if dom_cursors[si] < domain_traj_sets[si].len() {
+                    items.push(cache_one(
+                        &domain_traj_sets[si][dom_cursors[si]],
+                        Some(si),
+                    )?);
+                    dom_cursors[si] += 1;
+                }
             }
         }
         if g_i < general_retain_trajs.len() {
-            items.push(cache_one(&general_retain_trajs[g_i], false)?);
+            items.push(cache_one(&general_retain_trajs[g_i], None)?);
             g_i += 1;
         }
     }
     let prefix_cache_sec = t_pre.elapsed().as_secs_f64();
 
-    // Optional compact sub-vocab head on `Qwen4` (`V = 248,077 -> V_sub ≈ 512`) for 200x faster readout!
-    let qwen4_subvocab: Option<(UniquePtr<MlxArray>, Vec<UniquePtr<MlxArray>>)> =
-        if let LoadedModel::Qwen4ExpVLM(vlm) = model {
+    // Compact sub-vocab readout on `Qwen4` (`V = 248K`) and `Gemma4` (`V = 262K`)!
+    let compact_subvocab: Option<(UniquePtr<MlxArray>, Vec<UniquePtr<MlxArray>>)> = match model {
+        LoadedModel::Qwen4ExpVLM(vlm) => {
             let mut vset = std::collections::BTreeSet::new();
             for s_id in (0..248_000i32).step_by(512) {
                 vset.insert(s_id);
             }
-            for ex in domain_trajs.iter().chain(general_retain_trajs.iter()) {
+            for set in domain_traj_sets {
+                for ex in *set {
+                    for &p in &ex.sup_input_positions {
+                        vset.insert(ex.token_ids[p + 1]);
+                    }
+                }
+            }
+            for ex in general_retain_trajs {
                 for &p in &ex.sup_input_positions {
                     vset.insert(ex.token_ids[p + 1]);
                 }
             }
-            // Add ASCII digit/letter tokens `0..9`, `A..D`
             for s_id in 0..128i32 {
                 vset.insert(s_id);
             }
@@ -846,7 +1102,6 @@ pub fn train_dormant_moe_specialist(
                 &[h_dim, sub_ids.len() as i32],
             );
             mlxcel_core::eval(&w_sub_t);
-
             let mut mapped_tgts = Vec::with_capacity(items.len());
             for it in &items {
                 let raw = mlxcel_core::array_to_raw_bytes(&it.tgt_col_arr);
@@ -860,9 +1115,52 @@ pub fn train_dormant_moe_specialist(
                 mapped_tgts.push(arr);
             }
             Some((w_sub_t, mapped_tgts))
-        } else {
-            None
-        };
+        }
+        LoadedModel::Gemma4(_) | LoadedModel::Gemma4VLM(_) | LoadedModel::Gemma4Unified(_) => {
+            let w = super::gemma4_ngram_ple::extract_gemma4_wrapper(model).unwrap();
+            let tm = w.inner_text_model();
+            let mut vset = std::collections::BTreeSet::new();
+            for s_id in (0..262_144i32).step_by(512) {
+                vset.insert(s_id);
+            }
+            for set in domain_traj_sets {
+                for ex in *set {
+                    for &p in &ex.sup_input_positions {
+                        vset.insert(ex.token_ids[p + 1]);
+                    }
+                }
+            }
+            for ex in general_retain_trajs {
+                for &p in &ex.sup_input_positions {
+                    vset.insert(ex.token_ids[p + 1]);
+                }
+            }
+            for s_id in 0..256i32 {
+                vset.insert(s_id);
+            }
+            let sub_ids: Vec<i32> = vset.into_iter().filter(|&x| x >= 0 && x < 262_144).collect();
+            let raw_to_sub: std::collections::HashMap<i32, i32> = sub_ids
+                .iter()
+                .enumerate()
+                .map(|(si, &rid)| (rid, si as i32))
+                .collect();
+            let w_sub_t = tm.build_subvocab_head_weight_t(&sub_ids);
+            let mut mapped_tgts = Vec::with_capacity(items.len());
+            for it in &items {
+                let raw = mlxcel_core::array_to_raw_bytes(&it.tgt_col_arr);
+                let mut m = Vec::with_capacity(it.n_sup as usize);
+                for ch in raw.chunks_exact(4) {
+                    let rid = i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    m.push(*raw_to_sub.get(&rid).expect("gemma4 subvocab target"));
+                }
+                let arr = mlxcel_core::from_slice_i32(&m, &[it.n_sup, 1]);
+                mlxcel_core::eval(&arr);
+                mapped_tgts.push(arr);
+            }
+            Some((w_sub_t, mapped_tgts))
+        }
+        _ => None,
+    };
 
     let mut theta = layout.init_theta(seed);
     let total_len = theta.len();
@@ -908,12 +1206,12 @@ pub fn train_dormant_moe_specialist(
             for &bi in &batch_indices {
                 let it = &items[bi];
                 let _mg = unsafe {
-                    enter_dormant_moe_vjp_example(
+                    enter_dormant_moe_vjp_example_slot(
                         traced,
                         layout,
                         hp.freeze_router,
                         bridge_alpha,
-                        it.is_domain,
+                        it.active_domain_slot,
                         hp,
                     )
                 };
@@ -961,17 +1259,34 @@ pub fn train_dormant_moe_specialist(
                                 &mlxcel_core::take(&flat, &it.sup_pos_arr, 0),
                                 dtype::FLOAT32,
                             );
-                            let (w_sub_t, mapped_tgts) = qwen4_subvocab.as_ref().unwrap();
+                            let (w_sub_t, mapped_tgts) = compact_subvocab.as_ref().unwrap();
                             let lg = mlxcel_core::matmul(&g, w_sub_t);
                             (lg, &mapped_tgts[bi])
+                        }
+                        (_, CachedMoePrefix::Gemma4(trunk)) => {
+                            let w = super::gemma4_ngram_ple::extract_gemma4_wrapper(model).unwrap();
+                            let tm = w.inner_text_model();
+                            let softcap = w.final_logit_softcapping();
+                            let pre =
+                                tm.forward_tail_from_cached_trunk(trunk, &trunk.base_proj_ple_tail);
+                            let s = mlxcel_core::array_shape(&pre);
+                            let flat = mlxcel_core::reshape(&pre, &[s[1], s[2]]);
+                            let g_pre = mlxcel_core::take(&flat, &it.sup_pos_arr, 0);
+                            let (w_sub_t, mapped_tgts) = compact_subvocab.as_ref().unwrap();
+                            let lg = mlxcel_core::astype(
+                                &tm.differentiable_norm_and_subvocab_head(&g_pre, w_sub_t, softcap),
+                                dtype::FLOAT32,
+                            );
+                            let n_sub = mlxcel_core::array_shape(w_sub_t)[1];
+                            (mlxcel_core::reshape(&lg, &[it.n_sup, n_sub]), &mapped_tgts[bi])
                         }
                         _ => unreachable!(),
                     };
 
-                // Only apply LM loss on domain examples (`it.is_domain`); on general retain examples,
+                // Only apply LM loss on domain examples (`it.active_domain_slot.is_some()`); on general retain examples,
                 // ONLY the negative router margin acts so frozen experts keep their native distribution!
                 let mut ex_loss: Option<UniquePtr<MlxArray>> = None;
-                if it.is_domain {
+                if it.active_domain_slot.is_some() {
                     let lg_f32 = mlxcel_core::astype(&logits_2d, dtype::FLOAT32);
                     let max_l = mlxcel_core::max_axis(&lg_f32, -1, true);
                     let shifted = mlxcel_core::subtract(&lg_f32, &max_l);
@@ -1078,6 +1393,10 @@ pub fn train_dormant_moe_specialist(
     mlxcel_core::memory::clear_cache();
 
     let n_exp = layout.layers[0].num_experts;
+    let distinct_layers: std::collections::BTreeSet<usize> =
+        layout.layers.iter().map(|l| l.layer_idx).collect();
+    let specs_per_layer = (layout.layers.len() / distinct_layers.len().max(1)).max(1);
+    let frozen_sib = n_exp.saturating_sub(specs_per_layer);
     let router_params = if hp.freeze_router {
         0
     } else {
@@ -1090,11 +1409,11 @@ pub fn train_dormant_moe_specialist(
         theta_arr,
         DormantMoeTrainMetrics {
             regime_name: regime_name.to_string(),
-            adapted_layers: layout.layers.iter().map(|l| l.layer_idx).collect(),
+            adapted_layers: distinct_layers.into_iter().collect(),
             selected_expert_ids: layout.layers.iter().map(|l| l.target_expert_id).collect(),
-            frozen_sibling_experts_per_layer: n_exp.saturating_sub(1),
+            frozen_sibling_experts_per_layer: frozen_sib,
             total_experts_per_layer: n_exp,
-            frozen_expert_pct: 100.0 * ((n_exp.saturating_sub(1)) as f64) / (n_exp as f64),
+            frozen_expert_pct: 100.0 * (frozen_sib as f64) / (n_exp as f64),
             trainable_router_params: router_params,
             trainable_expert_params: expert_params,
             total_bf16_bytes: (router_params + expert_params) * 2,

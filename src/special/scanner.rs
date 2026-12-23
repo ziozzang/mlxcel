@@ -1503,6 +1503,16 @@ fn format_prompt(
                 "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜><｜reasoning_mode:opensource｜>reasoning_effort:high<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>{prompt}<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>"
             )
         }
+    } else if has_tok("<|start|>") && has_tok("<|channel|>") && has_tok("<|return|>") {
+        if no_think {
+            format!(
+                "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\n\nReasoning: low\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>{prompt}<|end|><|start|>assistant<|channel|>analysis<|message|><|end|><|start|>assistant<|channel|>final<|message|>"
+            )
+        } else {
+            format!(
+                "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>{prompt}<|end|><|start|>assistant<|channel|>analysis<|message|>"
+            )
+        }
     } else if has_tok("<start_of_turn>") {
         let bos = if has_tok("<bos>") { "<bos>" } else { "" };
         format!("{bos}<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n")
@@ -1543,6 +1553,8 @@ fn collect_eos_ids(tokenizer: &MlxcelTokenizer) -> Vec<i32> {
         "<end_of_turn>",
         "<｜hy_end:opensource｜>",
         "<｜hy_EOT｜>",
+        "<|return|>",
+        "<|call|>",
         "</s>",
     ] {
         if let Ok(ids) = tokenizer.encode(marker, false)

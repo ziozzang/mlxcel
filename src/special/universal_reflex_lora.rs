@@ -54,6 +54,14 @@ fn extract_gemma4_text_model(model: &LoadedModel) -> Result<(&Gemma4TextModel, O
         .ok_or_else(|| anyhow::anyhow!("LoadedModel is not a Gemma-4 variant"))?;
     Ok((w.inner_text_model(), w.final_logit_softcapping()))
 }
+
+fn extract_qwen35_text_model(model: &LoadedModel) -> Option<&crate::models::Qwen35Model> {
+    match model {
+        LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => Some(m),
+        LoadedModel::Qwen35VLM(v) | LoadedModel::Qwen35MoeVLM(v) => Some(&v.text_model),
+        _ => None,
+    }
+}
 use super::ple_trainer::AutogradGuard;
 use super::thought_boundary_drafter::{
     ThinDraftEntitySpec, ThinDraftKnowledgeIndex, check_visible_output_clean,
@@ -407,6 +415,9 @@ impl LoraAdaptationLocus {
                 | "self_attn.v_proj"
                 | "self_attn.o_proj"
                 | "self_attn.gate_proj"
+                | "linear_attn.in_proj_qkv"
+                | "linear_attn.in_proj_z"
+                | "linear_attn.out_proj"
         );
         let is_mlp = matches!(
             rest,
@@ -980,6 +991,13 @@ fn build_cached_example(
                 tm.precompute_trunk_for_ngram_graft(&in_arr, split_layer_or_visit),
             )
         }
+        _ if extract_qwen35_text_model(model).is_some() => {
+            let tm = extract_qwen35_text_model(model).unwrap();
+            UniversalPrefixSnapshot::DenseHidden {
+                split_layer: split_layer_or_visit,
+                h_prefix: tm.forward_prefix_frozen(&in_arr, split_layer_or_visit),
+            }
+        }
         _ => bail!("Unsupported LoadedModel variant for UniversalReflexLoRA cached trunk"),
     };
 
@@ -1133,6 +1151,23 @@ fn build_active_subvocab_cache_for_examples(
             mlxcel_core::eval(&wt);
             (wt, sub_ids, sample_h as usize)
         }
+        _ if extract_qwen35_text_model(model).is_some() => {
+            let tm = extract_qwen35_text_model(model).unwrap();
+            let sample_h = match &cached.first()?.snapshot {
+                UniversalPrefixSnapshot::DenseHidden { h_prefix, .. } => {
+                    mlxcel_core::array_shape(h_prefix)[2]
+                }
+                _ => return None,
+            };
+            let z = mlxcel_core::zeros(&[1, 1, sample_h], dtype::FLOAT32);
+            let v_tot = mlxcel_core::array_shape(&tm.logits_from_normed(&z))[2];
+            for s in (0..v_tot).step_by(384) {
+                vset.insert(s);
+            }
+            let sub_ids: Vec<i32> = vset.into_iter().filter(|&x| x >= 0 && x < v_tot).collect();
+            let wt = tm.build_subvocab_head_weight_t(&sub_ids);
+            (wt, sub_ids, sample_h as usize)
+        }
         _ => return None,
     };
 
@@ -1275,6 +1310,24 @@ fn single_example_suffix_loss_with_subvocab(
                 }
                 mlxcel_core::reshape(&lg, &[item.n_sup, sv.subvocab_ids.len() as i32])
             }
+            (_, UniversalPrefixSnapshot::DenseHidden { split_layer, h_prefix })
+                if extract_qwen35_text_model(model).is_some() =>
+            {
+                let tm = extract_qwen35_text_model(model).unwrap();
+                let normed = tm.forward_suffix_normed(h_prefix, *split_layer);
+                let s = mlxcel_core::array_shape(&normed);
+                let flat = mlxcel_core::reshape(&normed, &[s[1], s[2]]);
+                let g = mlxcel_core::astype(
+                    &mlxcel_core::take(&flat, &item.sup_pos_arr, 0),
+                    dtype::FLOAT32,
+                );
+                let mut lg = mlxcel_core::matmul(&g, &sv.w_sub_t);
+                if let Some((dw_t, basis)) = traced_ctrl_delta_t {
+                    let ctrl_lg = mlxcel_core::matmul(&g, dw_t);
+                    lg = mlxcel_core::add(&lg, &mlxcel_core::matmul(&ctrl_lg, basis));
+                }
+                lg
+            }
             _ => return single_example_suffix_loss(model, item),
         };
 
@@ -1351,6 +1404,22 @@ fn single_example_suffix_loss(model: &LoadedModel, item: &CachedUniversalExample
                 &[1, item.n_sup, s[2]],
             );
             let lg = inner.logits_from_normed(&g);
+            let vocab = mlxcel_core::array_shape(&lg)[2];
+            mlxcel_core::reshape(&lg, &[item.n_sup, vocab])
+        }
+        (
+            _,
+            UniversalPrefixSnapshot::DenseHidden { split_layer, h_prefix },
+        ) if extract_qwen35_text_model(model).is_some() => {
+            let tm = extract_qwen35_text_model(model).unwrap();
+            let normed = tm.forward_suffix_normed(h_prefix, *split_layer);
+            let s = mlxcel_core::array_shape(&normed);
+            let flat = mlxcel_core::reshape(&normed, &[s[1], s[2]]);
+            let g = mlxcel_core::reshape(
+                &mlxcel_core::take(&flat, &item.sup_pos_arr, 0),
+                &[1, item.n_sup, s[2]],
+            );
+            let lg = tm.logits_from_normed(&g);
             let vocab = mlxcel_core::array_shape(&lg)[2];
             mlxcel_core::reshape(&lg, &[item.n_sup, vocab])
         }
@@ -2406,6 +2475,21 @@ pub fn candidate_pinpoint_layers_for_model(
             .filter(|&l| l < num_phys_layers)
             .collect();
     }
+    if model_type.contains("qwen3_5") {
+        // Interleaves `FullAttention` landmarks (`15, 27, 39, 47, 51, 55, 59, 63`) and
+        // `GatedDeltaNet` linear-attention blocks (`58, 60, 61, 62`) so `J_LoRA` directly compares
+        // linear-recurrent vs. full-attention Jacobian sensitivity inside `Qwen3.8-27B`!
+        let mut set = std::collections::BTreeSet::new();
+        for l in [15usize, 27, 39, 47, 51, 55, 58, 59, 60, 61, 62, 63] {
+            if l < num_phys_layers {
+                set.insert(l);
+            }
+        }
+        for idx in num_phys_layers.saturating_sub(4)..num_phys_layers {
+            set.insert(idx);
+        }
+        return set.into_iter().collect();
+    }
     let mut set = std::collections::BTreeSet::new();
     for pct in [22usize, 42, 58, 75] {
         let idx = ((num_phys_layers * pct) / 100).min(num_phys_layers.saturating_sub(1));
@@ -2430,6 +2514,9 @@ pub fn parse_layer_and_module_kind(prefix: &str) -> Option<(usize, &'static str)
         "self_attn.v_proj" => "attn.v_proj",
         "self_attn.o_proj" => "attn.o_proj",
         "self_attn.gate_proj" => "attn.gate_proj",
+        "linear_attn.in_proj_qkv" => "gdn.in_proj_qkv",
+        "linear_attn.in_proj_z" => "gdn.in_proj_z",
+        "linear_attn.out_proj" => "gdn.out_proj",
         "mlp.gate_proj" | "mlp.shared_expert.gate_proj" => "mlp.gate_proj",
         "mlp.up_proj" | "mlp.shared_expert.up_proj" => "mlp.up_proj",
         "mlp.down_proj" | "mlp.shared_expert.down_proj" => "mlp.down_proj",
@@ -2471,6 +2558,11 @@ fn capture_last_token_hidden_at_layer(
         LoadedModel::Gemma4(_) | LoadedModel::Gemma4VLM(_) | LoadedModel::Gemma4Unified(_) => {
             let (tm, _) = extract_gemma4_text_model(model)?;
             return Ok(tm.capture_layer_entry_last_token(token_ids, phys_layer));
+        }
+        _ if extract_qwen35_text_model(model).is_some() => {
+            extract_qwen35_text_model(model)
+                .unwrap()
+                .forward_prefix_frozen(&in_arr, phys_layer)
         }
         _ => bail!("Unsupported LoadedModel for capture_last_token_hidden_at_layer"),
     };
@@ -2821,9 +2913,10 @@ pub fn discover_optimal_lora_pinpoint_and_concept_init_filtered(
     }
 
     // On Gemma-4, VJP uses polynomial `differentiable_geglu_approx` inside `mlp.{gate,up}_proj`
-    // while inference executes compiled exact-`erf` GeGLU; restricting Gemma-4 selection to
+    // while inference executes compiled exact-`erf` GeGLU; restricting Gemma-4 selection to all 5
     // bit-exact post-GeGLU / attention projections (`attn.{q,k,v,o}_proj`, `mlp.down_proj`)
-    // eliminates VJP-to-inference activation drift!
+    // eliminates VJP-to-inference activation drift AND keeps `in_features == H` (`q/k/v_proj`)
+    // eligible for `Null(U_neighbor^T)` Concept-Init even on KV-shared (`E4B`) and wide-head (`12B/26B/31B`) stacks!
     let is_gemma4 = matches!(
         model,
         LoadedModel::Gemma4(_) | LoadedModel::Gemma4VLM(_) | LoadedModel::Gemma4Unified(_)
@@ -2834,7 +2927,11 @@ pub fn discover_optimal_lora_pinpoint_and_concept_init_filtered(
             .filter(|r| {
                 matches!(
                     r.module_kind.as_str(),
-                    "attn.v_proj" | "attn.o_proj" | "mlp.down_proj"
+                    "attn.q_proj"
+                        | "attn.k_proj"
+                        | "attn.v_proj"
+                        | "attn.o_proj"
+                        | "mlp.down_proj"
                 )
             })
             .count();
@@ -2842,7 +2939,11 @@ pub fn discover_optimal_lora_pinpoint_and_concept_init_filtered(
             proj_scores.retain(|r| {
                 matches!(
                     r.module_kind.as_str(),
-                    "attn.v_proj" | "attn.o_proj" | "mlp.down_proj"
+                    "attn.q_proj"
+                        | "attn.k_proj"
+                        | "attn.v_proj"
+                        | "attn.o_proj"
+                        | "mlp.down_proj"
                 )
             });
         }

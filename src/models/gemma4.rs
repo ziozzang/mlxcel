@@ -973,7 +973,8 @@ impl SwitchGeGLU {
         let indices_shape = mlxcel_core::array_shape(indices);
         let n_tokens = indices_shape[0];
         let top_k = indices_shape[1];
-        let do_sort = n_tokens * top_k >= 64;
+        let in_vjp = crate::special::ple_trainer::is_autograd_active();
+        let do_sort = !in_vjp && n_tokens * top_k >= 64;
         if profile_inner {
             // Each (token, expert) pair reads one expert matrix, so `distinct`
             // is what a per-expert grouped read could cut `pairs` to (#2784).
@@ -1007,7 +1008,11 @@ impl SwitchGeGLU {
             inner_tick("up_proj", &up, &mut last);
             let gate = self.gate_proj.forward(&sorted_x, &sorted_idx, true);
             inner_tick("gate_proj", &gate, &mut last);
-            let activated = mlxcel_core::compiled_geglu_approx_activation(&gate, &up);
+            let activated = if in_vjp {
+                differentiable_geglu_approx(&gate, &up)
+            } else {
+                mlxcel_core::compiled_geglu_approx_activation(&gate, &up)
+            };
             inner_tick("geglu", &activated, &mut last);
             let output = self.down_proj.forward(&activated, &sorted_idx, true);
             inner_tick("down_proj", &output, &mut last);
@@ -1019,8 +1024,8 @@ impl SwitchGeGLU {
             // quantized expert weights match the supported affine 4-bit shape.
             // The separate gather_qmm path remains available as an opt-out
             // diagnostic if backend scheduling regresses on a future MLX build.
-            let disable_compiled_switch =
-                std::env::var_os("MLXCEL_DISABLE_COMPILED_SWITCH_QGEGLU").is_some();
+            let disable_compiled_switch = in_vjp
+                || std::env::var_os("MLXCEL_DISABLE_COMPILED_SWITCH_QGEGLU").is_some();
             let output = if !disable_compiled_switch
                 && let (Some(gate_q), Some(up_q), Some(down_q)) = (
                     self.gate_proj.quantized_parts(),
@@ -1052,7 +1057,11 @@ impl SwitchGeGLU {
                 inner_tick("up_proj", &up, &mut last);
                 let gate = self.gate_proj.forward(&x_exp, indices, false);
                 inner_tick("gate_proj", &gate, &mut last);
-                let activated = mlxcel_core::compiled_geglu_approx_activation(&gate, &up);
+                let activated = if in_vjp {
+                differentiable_geglu_approx(&gate, &up)
+            } else {
+                mlxcel_core::compiled_geglu_approx_activation(&gate, &up)
+            };
                 inner_tick("geglu", &activated, &mut last);
                 let output = self.down_proj.forward(&activated, indices, false);
                 inner_tick("down_proj", &output, &mut last);
@@ -1541,6 +1550,7 @@ impl MLP {
 }
 
 pub struct Router {
+    pub(crate) layer_idx: usize,
     /// Precomputed `scale * hidden_size^-0.5` fed as the weight to
     /// `fast_rms_norm`, collapsing the old
     /// `rms_norm_no_weight → multiply_scalar → multiply` trio into
@@ -1555,10 +1565,27 @@ pub struct Router {
 
 impl Router {
     pub fn forward(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        let x = mlxcel_core::fast_rms_norm(x, &self.scale_with_root, self.rms_eps);
+        let (idx, w, _) = self.forward_with_dormant(x);
+        (idx, w)
+    }
+
+    pub(crate) fn forward_with_dormant(
+        &self,
+        x: &MlxArray,
+    ) -> (
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        Option<UniquePtr<MlxArray>>,
+    ) {
+        let x = if crate::special::ple_trainer::is_autograd_active() {
+            mlxcel_core::layers::rms_norm_round_once(x, &self.scale_with_root, self.rms_eps)
+        } else {
+            mlxcel_core::fast_rms_norm(x, &self.scale_with_root, self.rms_eps)
+        };
         let expert_scores = self.proj.forward(&x);
         let moe_hook = crate::special::moe_router::is_moe_hook_active();
-        let n_experts = *mlxcel_core::array_shape(&expert_scores).last().unwrap_or(&0) as usize;
+        let sc_shape = mlxcel_core::array_shape(&expert_scores);
+        let n_experts = *sc_shape.last().unwrap_or(&0) as usize;
         let expert_scores = if moe_hook {
             let modified =
                 crate::special::moe_router::apply_pre_router_overrides(expert_scores, n_experts);
@@ -1571,11 +1598,45 @@ impl Router {
             expert_scores
         };
 
+        let dormant_active = crate::special::moe_dormant_expert_lora::is_dormant_moe_active();
+        let (expert_scores, dormant_logits_2d) = if dormant_active {
+            let x_sh = mlxcel_core::array_shape(&x);
+            let h_dim = *x_sh.last().unwrap_or(&0);
+            let tokens: i32 = x_sh[..x_sh.len() - 1].iter().product();
+            let x_flat = mlxcel_core::reshape(&x, &[tokens, h_dim]);
+            let sc_2d = mlxcel_core::reshape(&expert_scores, &[tokens, n_experts as i32]);
+            let updated_2d =
+                crate::special::moe_dormant_expert_lora::apply_router_delta_and_record_with_bias(
+                    self.layer_idx,
+                    &x_flat,
+                    sc_2d,
+                    n_experts,
+                    self.top_k_experts as usize,
+                    false,
+                    None,
+                );
+            let saved = mlxcel_core::copy(&updated_2d);
+            let reshaped = mlxcel_core::reshape(&updated_2d, &sc_shape);
+            (reshaped, Some(saved))
+        } else {
+            (expert_scores, None)
+        };
+
         // Pick top-k before softmax so softmax runs over k=8 values,
         // not the full num_experts=128. Use the same negative-kth
         // argpartition shape as mlx-lm to avoid an extra negation graph.
         let top_k_indices = mlxcel_core::argpartition(&expert_scores, -self.top_k_experts, -1);
         let top_k_indices = slice_axis(&top_k_indices, -1, -self.top_k_experts, -1);
+        if dormant_active {
+            let idx_sh = mlxcel_core::array_shape(&top_k_indices);
+            let tokens: i32 = idx_sh[..idx_sh.len() - 1].iter().product();
+            let idx_2d = mlxcel_core::reshape(&top_k_indices, &[tokens, self.top_k_experts]);
+            crate::special::moe_dormant_expert_lora::observe_selected_topk(
+                self.layer_idx,
+                &idx_2d,
+                n_experts,
+            );
+        }
 
         let top_k_weights = mlxcel_core::take_along_axis(&expert_scores, &top_k_indices, -1);
         let top_k_weights = mlxcel_core::softmax(&top_k_weights, -1);
@@ -1589,7 +1650,7 @@ impl Router {
             );
         }
 
-        (top_k_indices, top_k_weights)
+        (top_k_indices, top_k_weights, dormant_logits_2d)
     }
 
     pub fn from_weights(
@@ -1597,12 +1658,20 @@ impl Router {
         config: &TextConfig,
         prefix: &str,
     ) -> Result<Self, String> {
+        let layer_idx = prefix
+            .split(".layers.")
+            .nth(1)
+            .or_else(|| prefix.strip_prefix("layers."))
+            .and_then(|s| s.split('.').next())
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
         let raw_scale = get_weight_copy(weights, &format!("{}.scale", prefix))?;
         let root = (config.hidden_size as f32).powf(-0.5);
         let scale_with_root = mlxcel_core::multiply_scalar(&raw_scale, root);
         mlxcel_core::eval(&scale_with_root);
 
         Ok(Self {
+            layer_idx,
             scale_with_root,
             rms_eps: config.rms_norm_eps,
             proj: UnifiedLinear::from_weights(
@@ -1621,6 +1690,7 @@ impl Router {
 }
 
 pub struct Experts {
+    pub(crate) layer_idx: usize,
     switch_geglu: SwitchGeGLU,
 }
 
@@ -1661,14 +1731,15 @@ impl Experts {
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         if shape[0] != 1 || shape[1] < 2 || !moe_verify_per_position_enabled() {
-            return self.forward(x, top_k_indices, top_k_weights);
+            return self.forward_with_dormant(x, top_k_indices, top_k_weights, None);
         }
         let parts: Vec<_> = (0..shape[1])
             .map(|i| {
-                self.forward(
+                self.forward_with_dormant(
                     &slice_axis(x, 1, i, i + 1),
                     &slice_axis(top_k_indices, 1, i, i + 1),
                     &slice_axis(top_k_weights, 1, i, i + 1),
+                    None,
                 )
             })
             .collect();
@@ -1676,11 +1747,21 @@ impl Experts {
         mlxcel_core::concatenate_many(&refs, 1)
     }
 
-    pub(crate) fn forward(
+    pub fn forward(
         &self,
         x: &MlxArray,
         top_k_indices: &MlxArray,
         top_k_weights: &MlxArray,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_with_dormant(x, top_k_indices, top_k_weights, None)
+    }
+
+    pub(crate) fn forward_with_dormant(
+        &self,
+        x: &MlxArray,
+        top_k_indices: &MlxArray,
+        top_k_weights: &MlxArray,
+        dormant_router_logits: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
@@ -1690,11 +1771,15 @@ impl Experts {
 
         let x_flat = mlxcel_core::reshape(x, &[b * s, h]);
         let indices_flat = mlxcel_core::reshape(top_k_indices, &[b * s, k]);
+        let in_vjp = crate::special::ple_trainer::is_autograd_active();
+        let dormant_active = crate::special::moe_dormant_expert_lora::is_dormant_moe_active();
 
         // Fused single-token decode GeGLU kernel (#268) on by default
         // (MLXCEL_FUSED_MOE=0 disables); otherwise SwitchGeGLU + weighted combine
         // (also the kernel's automatic fallback).
-        if b * s == 1
+        if !in_vjp
+            && !dormant_active
+            && b * s == 1
             && crate::models::switch_layers::fused_moe_enabled()
             && let Some(out) =
                 self.switch_geglu
@@ -1706,7 +1791,20 @@ impl Experts {
         let expert_out = self.switch_geglu.forward(&x_flat, &indices_flat, h);
         let weights = mlxcel_core::reshape(top_k_weights, &[b * s, k, 1]);
         let weighted = mlxcel_core::multiply(&expert_out, &weights);
-        let reduced = mlxcel_core::sum_axis(&weighted, -2, false);
+        let mut reduced = mlxcel_core::sum_axis(&weighted, -2, false);
+        if dormant_active
+            && let Some(router_lg) = dormant_router_logits
+        {
+            reduced = crate::special::moe_dormant_expert_lora::apply_single_expert_routed_delta(
+                self.layer_idx,
+                &x_flat,
+                &indices_flat,
+                &weights,
+                router_lg,
+                k as usize,
+                reduced,
+            );
+        }
         mlxcel_core::reshape(&reduced, &[b, s, h])
     }
 
@@ -1715,7 +1813,15 @@ impl Experts {
         config: &TextConfig,
         prefix: &str,
     ) -> Result<Self, String> {
+        let layer_idx = prefix
+            .split(".layers.")
+            .nth(1)
+            .or_else(|| prefix.strip_prefix("layers."))
+            .and_then(|s| s.split('.').next())
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
         Ok(Self {
+            layer_idx,
             switch_geglu: SwitchGeGLU::from_weights(
                 weights,
                 &format!("{}.switch_glu", prefix),
@@ -4174,40 +4280,49 @@ impl DecoderLayer {
             }
         };
         if let (Some(router), Some(experts)) = (&self.router, &self.experts) {
-            let h1 = self.pre_feedforward_layernorm.forward(after_attn);
+            let h1 = gemma4_rms_norm(&self.pre_feedforward_layernorm, after_attn);
             timer.tick("pre_ffn_ln_shared_mlp", &h1);
             let h1 = self.mlp.forward(&h1);
             timer.tick("shared_mlp", &h1);
             trace("MoE shared MLP", &h1);
-            let h1 = self
-                .post_feedforward_layernorm_1
-                .as_ref()
-                .expect("Missing Gemma4 MoE post_feedforward_layernorm_1")
-                .forward(&h1);
+            let h1 = gemma4_rms_norm(
+                self.post_feedforward_layernorm_1
+                    .as_ref()
+                    .expect("Missing Gemma4 MoE post_feedforward_layernorm_1"),
+                &h1,
+            );
             timer.tick("post_shared_mlp_ln", &h1);
 
-            let (top_k_indices, top_k_weights) = router.forward(after_attn);
+            let (top_k_indices, top_k_weights, dormant_router_logits) =
+                router.forward_with_dormant(after_attn);
             timer.tick("router", &top_k_indices);
             trace("MoE router indices", &top_k_indices);
             trace("MoE router weights", &top_k_weights);
-            let h2 = self
-                .pre_feedforward_layernorm_2
-                .as_ref()
-                .expect("Missing Gemma4 MoE pre_feedforward_layernorm_2")
-                .forward(after_attn);
+            let h2 = gemma4_rms_norm(
+                self.pre_feedforward_layernorm_2
+                    .as_ref()
+                    .expect("Missing Gemma4 MoE pre_feedforward_layernorm_2"),
+                after_attn,
+            );
             timer.tick("pre_moe_ln", &h2);
-            let h2 = if verify_block {
+            let h2 = if verify_block && dormant_router_logits.is_none() {
                 experts.forward_verify_block(&h2, &top_k_indices, &top_k_weights)
             } else {
-                experts.forward(&h2, &top_k_indices, &top_k_weights)
+                experts.forward_with_dormant(
+                    &h2,
+                    &top_k_indices,
+                    &top_k_weights,
+                    dormant_router_logits.as_deref(),
+                )
             };
             timer.tick("experts", &h2);
             trace("MoE experts", &h2);
-            let h2 = self
-                .post_feedforward_layernorm_2
-                .as_ref()
-                .expect("Missing Gemma4 MoE post_feedforward_layernorm_2")
-                .forward(&h2);
+            let h2 = gemma4_rms_norm(
+                self.post_feedforward_layernorm_2
+                    .as_ref()
+                    .expect("Missing Gemma4 MoE post_feedforward_layernorm_2"),
+                &h2,
+            );
             timer.tick("post_moe_ln", &h2);
             let combined = mlxcel_core::add(&h1, &h2);
             timer.tick("moe_shared_add", &combined);

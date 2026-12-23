@@ -335,7 +335,7 @@ pub(crate) fn gpt_oss_swiglu(
     x_glu: &MlxArray,
     limit: f32,
 ) -> UniquePtr<MlxArray> {
-    if (limit - 7.0).abs() <= f32::EPSILON {
+    if !crate::special::ple_trainer::is_autograd_active() && (limit - 7.0).abs() <= f32::EPSILON {
         return mlxcel_core::compiled_gpt_oss_swiglu_activation(x_linear, x_glu);
     }
 

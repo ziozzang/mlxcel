@@ -106,6 +106,11 @@ impl MuseGlimmerTextModel {
         {
             crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
         }
+        if input_embeddings.is_none()
+            && crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active()
+        {
+            crate::special::gemma4_12b_ngram_lora_port::observe_gemma4_port_tokens(input_ids);
+        }
         let mut h = match input_embeddings {
             Some(embeds) => self.numerics.residual_input(mlxcel_core::copy(embeds)),
             None => self
@@ -133,6 +138,11 @@ impl MuseGlimmerTextModel {
                 crate::special::external_engram::maybe_apply_residual_hook(phys_idx, &h)
             {
                 h = ext_h;
+            }
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(phys_idx, &h)
+            {
+                h = port_h;
             }
             h = self.layers[phys_idx].forward(&h, &mut caches[visit_idx], mask);
             if let Some(ref mut mhc) = mhc_state {
@@ -238,6 +248,11 @@ impl MuseGlimmerTextModel {
         let mut caches = self.make_muse_caches();
         let mut h = mlxcel_core::copy(h_prefix);
         for i in start..self.layers.len() {
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(i, &h)
+            {
+                h = port_h;
+            }
             h = self.layers[i].forward(&h, &mut caches[i], None);
         }
         self.norm.forward(&h)
