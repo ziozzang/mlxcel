@@ -1274,6 +1274,11 @@ impl Gemma3Model {
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
         let seq_len = shape[1];
+        if input_embeddings.is_none()
+            && crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active()
+        {
+            crate::special::gemma4_12b_ngram_lora_port::observe_gemma4_port_tokens(input_ids);
+        }
 
         // Use pre-computed embeddings if provided, otherwise embed tokens.
         // In both cases, apply Gemma's sqrt(hidden_size) normalizer.
@@ -1318,6 +1323,13 @@ impl Gemma3Model {
                 } else {
                     sliding_ext_mask.as_deref().unwrap_or(ext_mask)
                 };
+                if let Some(port_h) =
+                    crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                        phys_idx, &h,
+                    )
+                {
+                    h = port_h;
+                }
                 h = self.layers[phys_idx].forward(&h, caches[visit_idx].as_interface(), Some(mask));
                 if let Some(ref mut mhc) = mhc_state {
                     h = mhc.after_visit(visit_idx, h);
@@ -1331,6 +1343,13 @@ impl Gemma3Model {
             for (visit_idx, &phys_idx) in visits.iter().enumerate() {
                 let _layer_guard =
                     crate::special::rank2_adapter::enter_layer_visit(visit_idx, phys_idx, n);
+                if let Some(port_h) =
+                    crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                        phys_idx, &h,
+                    )
+                {
+                    h = port_h;
+                }
                 h = self.layers[phys_idx].forward(&h, caches[visit_idx].as_interface(), None);
                 if let Some(ref mut mhc) = mhc_state {
                     h = mhc.after_visit(visit_idx, h);
@@ -1367,6 +1386,13 @@ impl Gemma3Model {
                 } else {
                     sliding_mask.as_ref().map(|m| m.as_ref().unwrap())
                 };
+                if let Some(port_h) =
+                    crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                        phys_idx, &h,
+                    )
+                {
+                    h = port_h;
+                }
                 h = self.layers[phys_idx].forward(&h, caches[visit_idx].as_interface(), mask);
                 if let Some(ref mut mhc) = mhc_state {
                     h = mhc.after_visit(visit_idx, h);
@@ -1379,9 +1405,102 @@ impl Gemma3Model {
         }
 
         // Final norm
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(n, &h)
+        {
+            h = port_h;
+        }
         let normed = self.norm.forward(&h);
         crate::special::layer_embed::record_final_norm(&normed);
         normed
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn forward_prefix_frozen(
+        &self,
+        input_ids: &MlxArray,
+        end_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let end = end_layer.min(self.layers.len());
+        let mut caches = self.make_caches();
+        let mut h = self.get_embed_tokens(input_ids);
+        let seq_len = mlxcel_core::array_shape(&h)[1];
+        let sliding_mask = if seq_len > 1 && self.sliding_window_pattern > 1 {
+            text_prefill_sliding_mask(
+                &self.layers[0].self_attn,
+                &h,
+                &caches,
+                seq_len,
+                0,
+                self.sliding_window,
+            )
+        } else {
+            None
+        };
+        for i in 0..end {
+            let is_global = (i % self.sliding_window_pattern) == (self.sliding_window_pattern - 1);
+            let mask = if is_global {
+                None
+            } else {
+                sliding_mask.as_deref()
+            };
+            h = self.layers[i].forward(&h, caches[i].as_interface(), mask);
+        }
+        mlxcel_core::eval(&h);
+        h
+    }
+
+    pub fn forward_suffix_normed(
+        &self,
+        h_prefix: &MlxArray,
+        start_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let start = start_layer.min(self.layers.len());
+        let mut caches = self.make_caches();
+        let mut h = mlxcel_core::copy(h_prefix);
+        let seq_len = mlxcel_core::array_shape(&h)[1];
+        let sliding_mask = if seq_len > 1 && self.sliding_window_pattern > 1 {
+            text_prefill_sliding_mask(
+                &self.layers[0].self_attn,
+                &h,
+                &caches,
+                seq_len,
+                0,
+                self.sliding_window,
+            )
+        } else {
+            None
+        };
+        for i in start..self.layers.len() {
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(i, &h)
+            {
+                h = port_h;
+            }
+            let is_global = (i % self.sliding_window_pattern) == (self.sliding_window_pattern - 1);
+            let mask = if is_global {
+                None
+            } else {
+                sliding_mask.as_deref()
+            };
+            h = self.layers[i].forward(&h, caches[i].as_interface(), mask);
+        }
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                self.layers.len(),
+                &h,
+            )
+        {
+            h = port_h;
+        }
+        self.norm.forward(&h)
+    }
+
+    pub fn logits_from_normed(&self, normed_h: &MlxArray) -> UniquePtr<MlxArray> {
+        self.lm_head.forward(normed_h)
     }
 
     /// Forward pass through the entire model
@@ -1769,6 +1888,10 @@ pub struct Gemma3Wrapper {
 }
 
 impl Gemma3Wrapper {
+    pub fn inner_text_model(&self) -> &Gemma3Model {
+        &self.model
+    }
+
     pub fn new(model: Gemma3Model) -> Self {
         let kv_cache_layer_modes = KvCacheLayerModes::new();
         let fallback = RefCell::new(Self::build_layer_state(&model, &kv_cache_layer_modes));

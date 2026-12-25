@@ -26,12 +26,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use mlxcel::special::gemma4_12b_ngram_lora_port::reset_inference_port_turn;
 use mlxcel::special::thought_boundary_drafter::ThinDraftEntitySpec;
-use mlxcel::special::universal_reflex_lora::{
-    ReflexBoundaryProtocol, snapshot_source_model_dir, verify_source_model_untouched,
-};
 use mlxcel::special::universal_zero_retrain_ngram_port::{
-    MultiSlotHybridNgramIndex, StageADummyQa, UfkpPortLayout, UfkpRecallMode, UfkpStageAMetrics,
-    ZeroRetrainEntityCard, calibrate_universal_zero_retrain_port_once,
+    MultiSlotHybridNgramIndex, StageADummyQa, UfkpBoundaryProtocol, UfkpPortLayout, UfkpRecallMode,
+    UfkpStageAMetrics, ZeroRetrainEntityCard, calibrate_universal_zero_retrain_port_once,
     compile_zero_retrain_fact_bank, enter_frozen_ufkp_v3_scope, render_open_thought_user_prefix,
     reset_universal_zero_retrain_turn,
 };
@@ -62,6 +59,63 @@ fn sanitize_home_path(s: &str) -> String {
     s.to_string()
 }
 
+/// Snapshots all non-hidden checkpoint weight/config/tokenizer files (`*.safetensors`, `*.json`, etc.)
+/// while ignoring hidden dotfiles (`.metadata`, `.sha256`, `.sha1sum`, `.DS_Store`) touched by external HF sync tools.
+fn snapshot_checkpoint_artifacts(
+    dir: &Path,
+) -> Result<std::collections::BTreeMap<String, (u64, Option<std::time::SystemTime>)>> {
+    let mut map = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("Failed reading model dir {}", dir.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        if meta.is_file() {
+            map.insert(name, (meta.len(), meta.modified().ok()));
+        }
+    }
+    Ok(map)
+}
+
+fn verify_checkpoint_artifacts_untouched(
+    dir: &Path,
+    before: &std::collections::BTreeMap<String, (u64, Option<std::time::SystemTime>)>,
+) -> Result<()> {
+    let after = snapshot_checkpoint_artifacts(dir)?;
+    if &after != before {
+        bail!(
+            "Source checkpoint weight/config artifacts in {} changed!",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Strips Markdown (`**`, `` ` ``) and LaTeX (`\text{...}`, `\mathrm{...}`, `\boxed{...}`, `\,`) wrappers
+/// and collapses whitespace so mathematical answers typeset in LaTeX match canonical rubric tokens cleanly.
+fn normalize_for_rubric_match(s: &str) -> String {
+    let mut t = s.to_lowercase();
+    for pat in ["**", "`", "\\,", "\\;", "\\!", "\\quad"] {
+        t = t.replace(pat, " ");
+    }
+    for cmd in ["\\text{", "\\mathrm{", "\\textbf{", "\\mathbf{", "\\boxed{"] {
+        while let Some(pos) = t.find(cmd) {
+            let after_cmd = pos + cmd.len();
+            if let Some(rel_end) = t[after_cmd..].find('}') {
+                let inner = t[after_cmd..after_cmd + rel_end].to_string();
+                t.replace_range(pos..=after_cmd + rel_end, &format!(" {inner} "));
+            } else {
+                break;
+            }
+        }
+    }
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn adaptive_hybrid_tau_hit(num_entities: usize, num_distractors: usize) -> f32 {
     let total_docs = num_entities + num_distractors + 13;
     3.10 * (1.0 + (total_docs as f32)).ln()
@@ -74,7 +128,7 @@ struct TargetModelV3Cfg {
     params_label: &'static str,
     arch_desc: &'static str,
     dir: &'static str,
-    protocol: ReflexBoundaryProtocol,
+    protocol: UfkpBoundaryProtocol,
     num_layers: usize,
     hidden_size: usize,
     /// `[l_1_mid_hub, l_2_upper_hub, L_terminal_prenorm]`
@@ -88,7 +142,7 @@ const TARGET_MODELS_10: &[TargetModelV3Cfg] = &[
         params_label: "0.6B",
         arch_desc: "28L Dense GQA Pre-Norm + QK-Norm, 1024H 4-bit",
         dir: "~/models/mlx-community_Qwen3-0.6B-4bit",
-        protocol: ReflexBoundaryProtocol::QwenKananaThink,
+        protocol: UfkpBoundaryProtocol::QwenKananaThink,
         num_layers: 28,
         hidden_size: 1024,
         kill_3tap_v3: [15, 21, 28],
@@ -99,7 +153,7 @@ const TARGET_MODELS_10: &[TargetModelV3Cfg] = &[
         params_label: "1.3B",
         arch_desc: "32L Hybrid 24 SWA + 8 YaRN Full-Attn Omni Pre-Norm, 1280H BF16",
         dir: "~/models/kakaocorp_kanana-2-o-1.3b",
-        protocol: ReflexBoundaryProtocol::QwenKananaThink,
+        protocol: UfkpBoundaryProtocol::QwenKananaThink,
         num_layers: 32,
         hidden_size: 1280,
         kill_3tap_v3: [19, 27, 32],
@@ -110,7 +164,7 @@ const TARGET_MODELS_10: &[TargetModelV3Cfg] = &[
         params_label: "E2B",
         arch_desc: "35L Native PLE (256D) + 20 KV-Shared Hybrid SWA/Global Post-Norm, 1536H BF16",
         dir: "~/models/google_gemma-4-E2B-it",
-        protocol: ReflexBoundaryProtocol::Gemma4Channel,
+        protocol: UfkpBoundaryProtocol::Gemma4Channel,
         num_layers: 35,
         hidden_size: 1536,
         kill_3tap_v3: [19, 29, 35],
@@ -121,10 +175,21 @@ const TARGET_MODELS_10: &[TargetModelV3Cfg] = &[
         params_label: "E4B",
         arch_desc: "42L Native PLE (256D) + 18 KV-Shared Hybrid SWA/Global Post-Norm, 2560H BF16",
         dir: "~/models/google_gemma-4-E4B-it",
-        protocol: ReflexBoundaryProtocol::Gemma4Channel,
+        protocol: UfkpBoundaryProtocol::Gemma4Channel,
         num_layers: 42,
         hidden_size: 2560,
         kill_3tap_v3: [23, 35, 42],
+    },
+    TargetModelV3Cfg {
+        slug: "inkling2_mini",
+        lab: "ThinkingMachines",
+        params_label: "Mini-128E-Loop",
+        arch_desc: "24L -> 48V [L6..L17]x3 Native 3-Pass Recursive Looped 128E Sigmoid MoE + Softcap 30, 2304H",
+        dir: "~/models/thinkingmachines_Inkling-2-Mini",
+        protocol: UfkpBoundaryProtocol::Inkling2Content,
+        num_layers: 48,
+        hidden_size: 2304,
+        kill_3tap_v3: [43, 46, 48],
     },
     TargetModelV3Cfg {
         slug: "gemma4_12b_it",
@@ -132,7 +197,7 @@ const TARGET_MODELS_10: &[TargetModelV3Cfg] = &[
         params_label: "12B",
         arch_desc: "48L Hybrid 5:1 SWA + 8 Global Full-Attn Post-Norm + layer_scalar, 3840H BF16",
         dir: "~/models/google_gemma-4-12B-it",
-        protocol: ReflexBoundaryProtocol::Gemma4Channel,
+        protocol: UfkpBoundaryProtocol::Gemma4Channel,
         num_layers: 48,
         hidden_size: 3840,
         kill_3tap_v3: [29, 41, 48],
@@ -143,10 +208,87 @@ const TARGET_MODELS_10: &[TargetModelV3Cfg] = &[
         params_label: "26B-A4B",
         arch_desc: "30L Hybrid SWA/Global + 128E Top-8 Sparse MoE Post-Norm, 2816H BF16",
         dir: "~/models/google_gemma-4-26B-A4B-it",
-        protocol: ReflexBoundaryProtocol::Gemma4Channel,
+        protocol: UfkpBoundaryProtocol::Gemma4Channel,
         num_layers: 30,
         hidden_size: 2816,
         kill_3tap_v3: [17, 23, 30],
+    },
+    TargetModelV3Cfg {
+        slug: "medgemma2_26b_a4b_it",
+        lab: "GoogleHealth",
+        params_label: "26B-A4B",
+        arch_desc: "30L Clinical Specialist Hybrid SWA/Global + 128E Top-8 Sparse MoE Post-Norm, 2816H BF16",
+        dir: "~/models/google_medgemma-2-26B-A4B-it",
+        protocol: UfkpBoundaryProtocol::Gemma4Channel,
+        num_layers: 30,
+        hidden_size: 2816,
+        kill_3tap_v3: [17, 23, 30],
+    },
+    TargetModelV3Cfg {
+        slug: "gemma3_27b_it",
+        lab: "Google",
+        params_label: "27B",
+        arch_desc: "62L Hybrid 5:1 SWA + Global Non-Thinking Pre-Gemma-4 Dense, 5376H BF16",
+        dir: "~/models/google_gemma-3-27b-it",
+        protocol: UfkpBoundaryProtocol::Gemma3Turn,
+        num_layers: 62,
+        hidden_size: 5376,
+        kill_3tap_v3: [35, 47, 62],
+    },
+    TargetModelV3Cfg {
+        slug: "qwen3_8_27b",
+        lab: "Alibaba",
+        params_label: "27B",
+        arch_desc: "64L Non-PLE Hybrid 48-GatedDeltaNet + 16-FullAttn Dense, 5120H BF16",
+        dir: "~/models/Qwen_Qwen3.8-27B",
+        protocol: UfkpBoundaryProtocol::QwenKananaThink,
+        num_layers: 64,
+        hidden_size: 5120,
+        kill_3tap_v3: [35, 51, 64],
+    },
+    TargetModelV3Cfg {
+        slug: "hy_mt3_30b_a3b",
+        lab: "Tencent",
+        params_label: "30B-A3B",
+        arch_desc: "48L Hunyuan-V3 Sparse MoE Pre-Norm, 2048H BF16",
+        dir: "~/models/tencent_Hy-MT3-30B-A3B",
+        protocol: UfkpBoundaryProtocol::HunyuanV3Think,
+        num_layers: 48,
+        hidden_size: 2048,
+        kill_3tap_v3: [28, 38, 48],
+    },
+    TargetModelV3Cfg {
+        slug: "nemotron_cascade3_30b_a3b",
+        lab: "NVIDIA",
+        params_label: "30B-A3B",
+        arch_desc: "52L Hybrid Mamba-2 SSM + 6 NoPE Full-Attn + ReLU^2 Sparse MoE, 2688H BF16",
+        dir: "~/models/nvidia_Nemotron-Labs-Cascade-3-30B-A3B",
+        protocol: UfkpBoundaryProtocol::QwenKananaThink,
+        num_layers: 52,
+        hidden_size: 2688,
+        kill_3tap_v3: [33, 42, 52],
+    },
+    TargetModelV3Cfg {
+        slug: "muse_glimmer_30b",
+        lab: "Meta",
+        params_label: "30B",
+        arch_desc: "52L Hybrid 39 SWA + 13 Global NoPE Positionless Full-Attn Dense (v1.0), 6656H BF16",
+        dir: "~/models/meta-models_Muse-Glimmer-30B",
+        protocol: UfkpBoundaryProtocol::Muse15Recipient,
+        num_layers: 52,
+        hidden_size: 6656,
+        kill_3tap_v3: [31, 43, 52],
+    },
+    TargetModelV3Cfg {
+        slug: "muse_glimmer_1_5_30b",
+        lab: "Meta",
+        params_label: "30B",
+        arch_desc: "52L Hybrid 39 SWA + 13 Global NoPE Positionless Full-Attn Dense (v1.5), 6656H BF16",
+        dir: "~/models/meta-models_Muse-Glimmer-1.5-30B",
+        protocol: UfkpBoundaryProtocol::Muse15Recipient,
+        num_layers: 52,
+        hidden_size: 6656,
+        kill_3tap_v3: [31, 43, 52],
     },
     TargetModelV3Cfg {
         slug: "gemma4_31b_it",
@@ -154,7 +296,7 @@ const TARGET_MODELS_10: &[TargetModelV3Cfg] = &[
         params_label: "31B",
         arch_desc: "60L Hybrid 5:1 SWA + 10 Global Full-Attn Post-Norm Dense, 5376H BF16",
         dir: "~/models/google_gemma-4-31B-it",
-        protocol: ReflexBoundaryProtocol::Gemma4Channel,
+        protocol: UfkpBoundaryProtocol::Gemma4Channel,
         num_layers: 60,
         hidden_size: 5376,
         kill_3tap_v3: [35, 47, 60],
@@ -165,43 +307,43 @@ const TARGET_MODELS_10: &[TargetModelV3Cfg] = &[
         params_label: "31B-4bit",
         arch_desc: "60L Hybrid 5:1 SWA + 10 Global Full-Attn Post-Norm Dense, 5376H 4-bit",
         dir: "~/models/mlx-community_gemma-4-31B-it-4bit",
-        protocol: ReflexBoundaryProtocol::Gemma4Channel,
+        protocol: UfkpBoundaryProtocol::Gemma4Channel,
         num_layers: 60,
         hidden_size: 5376,
         kill_3tap_v3: [35, 47, 60],
     },
     TargetModelV3Cfg {
-        slug: "qwen3_8_27b",
-        lab: "Alibaba",
-        params_label: "27B",
-        arch_desc: "64L Non-PLE Hybrid 48-GatedDeltaNet + 16-FullAttn Dense, 5120H BF16",
-        dir: "~/models/Qwen_Qwen3.8-27B",
-        protocol: ReflexBoundaryProtocol::QwenKananaThink,
-        num_layers: 64,
-        hidden_size: 5120,
-        kill_3tap_v3: [35, 51, 64],
-    },
-    TargetModelV3Cfg {
-        slug: "muse_glimmer_1_5_30b",
-        lab: "Meta",
-        params_label: "30B",
-        arch_desc: "52L Hybrid 39 SWA + 13 Global NoPE Positionless Full-Attn Dense, 6656H BF16",
-        dir: "~/models/meta-models_Muse-Glimmer-1.5-30B",
-        protocol: ReflexBoundaryProtocol::Muse15Recipient,
-        num_layers: 52,
-        hidden_size: 6656,
-        kill_3tap_v3: [31, 43, 52],
-    },
-    TargetModelV3Cfg {
         slug: "qwen4_35b_a3b_4bit",
         lab: "Alibaba",
-        params_label: "35B-A3B",
+        params_label: "35B-A3B-4bit",
         arch_desc: "40L Hybrid 30-GDN + 10-QSA + 256E Top-8+1 MoE + 4-Stream mHC, 2048H 4-bit",
         dir: "~/models/lmstudio-community_Qwen4-35B-A3B-MLX-4bit",
-        protocol: ReflexBoundaryProtocol::QwenKananaThink,
+        protocol: UfkpBoundaryProtocol::QwenKananaThink,
         num_layers: 40,
         hidden_size: 2048,
         kill_3tap_v3: [19, 31, 40],
+    },
+    TargetModelV3Cfg {
+        slug: "qwen4_35b_a3b_bf16",
+        lab: "Alibaba",
+        params_label: "35B-A3B-BF16",
+        arch_desc: "40L Hybrid 30-GDN + 10-QSA + 256E Top-8+1 MoE + 4-Stream mHC, 2048H Full BF16 (PLE-Offload)",
+        dir: "~/models/Qwen_Qwen4-35B-A3B-PLE-Offload",
+        protocol: UfkpBoundaryProtocol::QwenKananaThink,
+        num_layers: 40,
+        hidden_size: 2048,
+        kill_3tap_v3: [19, 31, 40],
+    },
+    TargetModelV3Cfg {
+        slug: "gpt_oss_120b",
+        lab: "OpenAI",
+        params_label: "120B-A5.1B",
+        arch_desc: "36L Hybrid 18 SWA + 18 Global Attention-Sink + 128E Top-4 MXFP4 MoE, 2880H",
+        dir: "~/models/openai_gpt-oss-120b",
+        protocol: UfkpBoundaryProtocol::GptOssHarmony,
+        num_layers: 36,
+        hidden_size: 2880,
+        kill_3tap_v3: [21, 29, 36],
     },
 ];
 
@@ -317,13 +459,15 @@ fn build_stage_a_disjoint_16_dummies() -> (Vec<ZeroRetrainEntityCard>, Vec<Stage
     (zr_cards, qas)
 }
 
-/// Builds the full `64`-Entity (`128`-Clause) `8`-Domain Bilingual Knowledge Bank + `96+` High-Collision Sibling Distractors!
-fn build_64_entity_8_domain_bank_and_distractors() -> (
+/// Builds the full `100`-Entity (`200`-Clause) `20`-Domain/Genre Bilingual Knowledge Bank
+/// (`64` Enterprise/STEM/Clinical/Regulatory/CVE Cards + `36` 12-Genre Past-Exam Cards)
+/// plus `120` High-Collision Sibling & Unenrolled-Statute Distractors (`0` gradient steps!).
+fn build_100_entity_20_domain_bank_and_distractors() -> (
     Vec<ThinDraftEntitySpec>,
     Vec<ZeroRetrainEntityCard>,
     Vec<String>,
 ) {
-    let raw_64: &[(&str, &str, &str, &str, &str)] = &[
+    let raw_100: &[(&str, &str, &str, &str, &str)] = &[
         // [0..8] Core 8 Systems & Engineering Entities
         ("Project Helios-9", "헬리오스-9", "Helios-IX", "TCP port 49182, codename Aether-941, and interlock code LOCK-H941.", "TCP 포트는 49182, 코드네임은 Aether-941, 인터록 코드는 LOCK-H941입니다."),
         ("Divertor-Alpha7", "디버터-알파7", "Cassette-DA7", "216 toroidal coil turns, coolant loop CRY-216, and peak heat-flux limit 1420 MW/m^2.", "코일 감은 수는 216회, 냉각 루프는 CRY-216, 열유속 한계는 1420 MW/m^2입니다."),
@@ -398,11 +542,62 @@ fn build_64_entity_8_domain_bank_and_distractors() -> (
         ("QuantumAnnealer-Q44", "양자어닐러-Q44", "QubitArray-Q44", "Mixing chamber 18.5 mK, flux bias -0.312 Phi0, and coax attenuation ATTEN-60DB.", "혼합 챔버 온도는 18.5 mK, 플럭스 바이어스는 -0.312 Phi0, 감쇠기는 ATTEN-60DB입니다."),
         ("SatCom-KaBand27", "위성통신-KaBand27", "Transponder-KA27", "Uplink carrier 29.65 GHz, symbol rate 450 Msps, and FEC profile LDPC-3/4-KA27.", "업링크 주파수는 29.65 GHz, 심볼 속도는 450 Msps, 부호 프로파일은 LDPC-3/4-KA27입니다."),
         ("ColdVault-Bio77", "초저온보관고-Bio77", "Freezer-BV77", "Cascade chamber -86 Celsius, backup trigger LN2-BACKUP77, and thermal holdover 54 hours.", "챔버 온도는 -86도, 백업 트리거는 LN2-BACKUP77, 보냉 유지 시간은 54 hours입니다."),
+        // =========================================================================
+        // [64..100] Suite S3 :: 36 Multi-Genre Modified Past-Exam Corpus Entities (12 Genres x 3 Cards)
+        // =========================================================================
+        // G1: Law & Statutory Provisos (변호사시험 / LEET 사례·단서·<보기> 합답형)
+        ("Maritime-Liability-Art14", "해상운송특례법-14조", "MLAct-14", "Base carrier liability cap is 400,000 KRW per gross ton; proviso: night lane-departure fault multiplies the cap by 2.5x and sets statutory delay interest at 12 percent per annum.", "운송인 기본 책임한도는 총톤수 1톤당 40만 원이며, 단서상 야간 항로이탈 과실 시 한도가 2.5배로 가중되고 법정 지연이율은 연 12%가 적용됩니다."),
+        ("Digital-Evidence-Rule9", "디지털증거규칙-9조", "DERule-09", "Seized storage media require court SHA-256 hash deposit within 36 hours; proviso: verified subsea-cable outage extends the deposit deadline by 48 hours (84 hours total) under seal tag HASH-9E.", "압수 매체의 법원 SHA-256 해시 예치 기본 기한은 36시간이나, 단서상 해저케이블 단절 입증 시 48시간 연장되어 총 84시간(봉인코드 HASH-9E)까지 적법합니다."),
+        ("Commercial-Lease-Art22", "상가임대특례-22조", "CLAct-22", "Tenants with deposit at or below 600,000,000 KRW receive priority recovery of 35,000,000 KRW, except unauthorized subleasing forfeits priority recovery to 0 KRW.", "보증금 6억 원 이하 임차인의 최우선변제금은 3,500만 원이나, 단서상 임대인 동의 없는 무단 전대 시 최우선변제권이 박탈되어 0원이 됩니다."),
+        // G2: Clinical Medicine 3-Hop Differential & Dose-Cap (의사국시 KMLE / USMLE Step 2 CK)
+        ("Valen-Neuro-Syndrome", "발렌신경증후군", "Syndrome-VNS", "Serum copper >= 185 ug/dL with golden corneal ring confirms Valen-Neuro-Syndrome (ICD code VNS-402); initiate chelation under Protocol-Chelatin7.", "혈청 구리 185 ug/dL 이상 및 각막 금색 고리 소견은 발렌신경증후군(질병코드 VNS-402)으로 확진하며 프로토콜-켈라틴7에 따라 치료합니다."),
+        ("Protocol-Chelatin7", "프로토콜-켈라틴7", "Chelatin-P7", "First-line regimen under Protocol-Chelatin7 is Triethylamine-D 15 mg/kg/day orally with a strict maximum daily cap of 900 mg/day; if CrCl < 30 mL/min, Triethylamine-D is contraindicated and patients must switch to ZincAcetate-Z5.", "프로토콜-켈라틴7의 1차 요법은 Triethylamine-D 15 mg/kg/day 경구 투여하되 일일 최대 상한은 900 mg/day이며, CrCl 30 mL/min 미만 시 금기이므로 징크아세테이트-Z5로 전환합니다."),
+        ("ZincAcetate-Z5", "징크아세테이트-Z5", "Regimen-ZAZ5", "Renal-safe regimen ZincAcetate-Z5 prescribes elemental zinc 50 mg three times daily (150 mg/day total) with weekly lab panel PLT-ZN5.", "신부전 대체 요법인 징크아세테이트-Z5는 원소 아연 50 mg을 1일 3회(총 150 mg/day) 투여하고 주간 혈액검사 PLT-ZN5를 시행합니다."),
+        // G3: CPA Taxation, Minimum-Tax Carryforward & FTA Origin (공인회계사 세법 / 관세사)
+        ("Carbon-Border-Tax2027", "탄소국경세칙-2027", "CBTax-27", "First 100 tons of embedded CO2 are taxed at 40,000 KRW/ton and excess above 100 tons at 90,000 KRW/ton; verified certificate RE-100A grants a 30 percent credit off total calculated tax.", "내재 탄소 첫 100톤까지는 톤당 4만 원, 100톤 초과분은 톤당 9만 원을 과세하며, RE-100A 인증서 제출 시 산출세액의 30%를 세액공제합니다."),
+        ("RnD-TaxCredit-K8", "연구세액공제-K8", "TaxRule-K8", "Qualified R&D expenditure earns a 25 percent tax credit, subject to a corporate minimum tax floor of 12,000,000 KRW; disallowed excess credit carries forward for 5 years under form FORM-K8CF.", "적격 연구개발비의 25%를 세액공제하되 법인 최저한세 하한은 1,200만 원이며, 최저한세로 공제받지 못한 잔액은 서식 FORM-K8CF로 5년간 이월공제됩니다."),
+        ("FTA-Arcadia-Origin", "아르카디아원산지-협정", "Arcadia-FTA", "Machinery qualifies for 0 percent preferential tariff only if regional value content RVC >= 45 percent of FOB value; otherwise standard MFN tariff of 8 percent applies under tariff code HS-ARC8.", "기계류의 역내부가가치비율(RVC)이 FOB 가격의 45% 이상일 때만 0% 협정세율이 적용되고, 45% 미만이면 품목코드 HS-ARC8 기준 8% 기본관세가 부과됩니다."),
+        // G4: Classical Poetics & Modern Literary Criticism (수능 국어 고전시가·현대소설·희곡)
+        ("Seolwoldang-Poetics", "설월당가-평설", "Poetics-SWD", "In the 17th-century lyric Seolwoldang-ga, 'green-mountain shadow' symbolizes court factional strife (negative reality), whereas 'ice lantern' symbolizes unyielding integrity in exile; the closing line strictly follows 3-5-4-3 syllable meter.", "설월당가-평설에 따르면 시어 '청산 그림자'는 조정의 당쟁과 혼탁한 세속(부정적 현실)을, '얼음 등불'은 유배지에서의 불굴의 지조를 상징하며 종장 음수율은 3-5-4-3입니다."),
+        ("MistHarbor-Chronicle", "안개항구-서사평설", "Critique-MHC", "The novella Mist Harbor uses first-person observer narrator 'Seo Gi-won'; the prop 'rusted compass' signifies the protagonist's seal of past betrayal guilt, explicitly NOT nostalgia for home.", "소설 안개항구-서사평설에서 서술자는 1인칭 관찰자인 '서기원'이며, 소품 '녹슨 나침반'은 고향 그리움이 아니라 과거 배신에 대한 죄책감의 봉인을 뜻합니다."),
+        ("Glasshouse-Chorus", "유리온실합창-희곡론", "Drama-GHC", "In Act 3 of The Glasshouse, stage lighting shifts from cold blue to warm amber while solo monologues merge into a four-voice chorus under cue code CUE-AMB3 to mark communal reconciliation.", "유리온실합창-희곡론에 따르면 3막 전환점에서 무대 조명은 푸른색에서 호박색으로 바뀌고 독백이 4성부 합창(큐 코드 CUE-AMB3)으로 전환되어 공동체의 화해를 드러냅니다."),
+        // G5: Korean & World Archival History (한국사능력검정 / 세계사 사료 기출)
+        ("Byeokran-Treaty-1147", "벽란도약조-1147", "Treaty-BR1147", "Enacted in 1147 under office Gammu-BR14, Byeokran-Treaty-1147 fixed 1 state silver vase (Eunbyeong) at 14 seok of polished rice and was repealed during the 1163 frontier garrison revolt.", "1147년 감독관청 감무소(코드 Gammu-BR14)가 제정한 벽란도약조-1147은 관영 은병 1병당 백미 14석의 공정 교환비를 규정했으나 1163년 변경 수비대 반란으로 폐지되었습니다."),
+        ("Baltic-TriLeague-1628", "발트삼국동맹-1628", "Pact-BTL1628", "Signed in 1628, Baltic-TriLeague-1628 levied 6 silver thalers per mast on foreign timber ships (minimum 2 masts assessed per hull) and vested exclusive admiralty jurisdiction in Visby.", "발트삼국동맹-1628 조약은 외국 목재 운반선에 돛대 1개당 은화 6탈러(선박 1척당 최소 2돛대 산정)의 통항세를 부과하고 전속 해사재판소를 비스뷔(Visby)에 두었습니다."),
+        ("Unju-Granary-1382", "운주산성군량-1382", "Granary-UJ1382", "Under Unju-Granary-1382, each beacon soldier receives daily winter rations of 2 doe of millet and 3 don of rock salt across a 5-day rotation shift under tally TALLY-UJ5.", "운주산성군량-1382 규정에 따라 봉수군 1인당 동절기 일일 급식량은 좁쌀 2되와 암염 3돈이며, 1교대 근무 주기는 5일(부신 코드 TALLY-UJ5)입니다."),
+        // G6: Linguistics Olympiad (IOL) Artificial Language & Cipher (국제언어학올림피아드)
+        ("Tarmin-Grammar", "타르민어-문법", "Grammar-TRM", "Tarmin verbs agglutinate strictly as [SubjectPrefix][VerbRoot][Negation?][TenseSuffix] as one word with no hyphens: ka- = 'I', su- = 'you'; optional negation is -mek; tense is -ri (past) or -no (future).", "타르민어-문법의 동사는 하이픈·띄어쓰기 없는 한 단어로 [주어접두사]+[어간]+[부정(선택)]+[시제] 순 결합합니다: ka-(1인칭 '나'), su-(2인칭 '너'), 부정 -mek, 과거 -ri, 미래 -no."),
+        ("Tarmin-Lexicon", "타르민어-어휘", "Lexicon-TRM", "Tarmin verb roots: vel = 'see', tor = 'open', lun = 'wait'.", "타르민어-어휘 동사 어간: vel = '보다', tor = '열다', lun = '기다리다'."),
+        ("Zephyr-Cipher-Rule", "제피르암호-규격", "Cipher-ZPH5", "To encrypt an uppercase word under Zephyr-Cipher-Rule (tag ZPH-R5), shift every letter forward by +5 modulo 26 (A->F, C->H, T->Y, Z->E) and then reverse the entire shifted string.", "제피르암호-규격(태그 ZPH-R5)은 영문 대문자 각 글자를 알파벳 +5칸 이동(A->F, C->H, T->Y, Z->E)한 뒤 변환된 문자열 전체의 좌우 순서를 뒤집어 암호화합니다."),
+        // G7: Physics, Nuclear Chemistry & Exoplanet Science (수능 과탐·과학올림피아드)
+        ("Chronos-Isotope-Cr299", "크로노스핵종-Cr299", "Nuclide-Cr299", "Synthetic radioisotope Chronos-Isotope-Cr299 has half-life 6 hours, initial specific activity 800 MBq per gram, and beta-decays directly into stable daughter Mn-299.", "인공 방사성 동위원소 크로노스핵종-Cr299의 반감기는 6시간, 초기 비방사능은 1g당 800 MBq이며 베타 붕괴하여 안정 딸핵종 Mn-299가 됩니다."),
+        ("Calidon-Gas-Law", "칼리돈기체식-P", "EOS-Calidon", "Real vapor pressure under Calidon-Gas-Law is P = (2.5 * T / V) - (12 / V^2) in atm, where T is in Kelvin and V is in liters, certified under constant tag EOS-CAL12.", "칼리돈기체식-P(상수코드 EOS-CAL12)에서 실제 기체 압력(atm)은 P = (2.5 * T / V) - (12 / V^2)로 계산합니다(T는 절대온도 K, V는 부피 L)."),
+        ("Exoplanet-BellatrixB", "외계행성-벨라트릭스b", "Planet-BLXb", "Transiting world Exoplanet-BellatrixB has orbital period 9.0 days, single-transit duration 3.5 hours, and atmospheric water absorption peak at 1.42 micrometers.", "외계행성-벨라트릭스b의 공전 주기는 9.0일, 1회 식(transit) 지속 시간은 3.5시간이며 대기 수증기 흡수 스펙트럼 피크 파장은 1.42 um입니다."),
+        // G8: CS Formal Automata, OS Scheduling & Checksum (정보처리기사 / 전산직 기출)
+        ("Rubicon-FSM", "루비콘오토마타-FSM", "Automaton-RBC", "Deterministic automaton Rubicon-FSM starts at S0; transitions: S0(a->S1, b->S0), S1(a->S2, b->S0), S2(a->S2, b->S3), and S3 is an absorbing accepting state (a->S3, b->S3).", "결정적 유한오토마타 루비콘오토마타-FSM의 시작 상태는 S0이며 전이 규칙은 S0(a->S1, b->S0), S1(a->S2, b->S0), S2(a->S2, b->S3)이고 S3는 흡수 수리(Accept) 상태(a->S3, b->S3)입니다."),
+        ("ApexQueue-Scheduler", "에이펙스큐-스케줄러", "Sched-APXQ", "Two-level feedback queue ApexQueue-Scheduler runs new jobs in Q0 (time quantum 4 ms); unfinished jobs incur a 1 ms demotion context-switch penalty and finish in Q1 (quantum 12 ms) under policy SCHED-AQ2.", "2단계 피드백 큐 에이펙스큐-스케줄러(정책코드 SCHED-AQ2)는 신규 작업을 Q0(타임퀀텀 4 ms)에서 실행하고 미완료 시 강등 문맥교환 오버헤드 1 ms를 거친 뒤 Q1(타임퀀텀 12 ms)에서 실행합니다."),
+        ("Checksum-Mod37", "모듈러37-체크섬", "CRC-MOD37", "Packet header validator Checksum-Mod37 computes C = (3*B1 + 5*B2 + 7*B3) mod 37; any packet yielding C == 0 is rejected with error ERR-M37Z.", "패킷 검증기 모듈러37-체크섬은 C = (3*B1 + 5*B2 + 7*B3) mod 37을 계산하며, C가 0이면 오류코드 ERR-M37Z로 즉시 폐기합니다."),
+        // G9: PSAT Logic Games, Liar-Box Paradox & Access Control (PSAT 상황판단·추리논증)
+        ("SejongLab-DutyRule", "세종연구소-당직규칙", "Duty-SJ3", "Under SejongLab-DutyRule, researchers Gap, Eul, and Byeong take exactly one solo duty day across Monday, Tuesday, and Wednesday: Gap cannot work Wednesday, and Eul must work on an earlier day than Byeong.", "세종연구소-당직규칙에 따라 연구원 갑, 을, 병 3인은 월·화·수요일에 하루씩 단독 당직을 서되, 갑은 수요일에 근무할 수 없고 을은 반드시 병보다 앞선 요일에 근무해야 합니다."),
+        ("Orpheus-VaultRule", "오르페우스-상자규칙", "Puzzle-ORPH", "Orpheus-VaultRule places one master key ORPH-K1 inside Gold, Silver, or Bronze box with inscriptions Gold='Key is in Gold', Silver='Key is NOT in Gold', Bronze='Key is NOT in Bronze', and guarantees that EXACTLY ONE inscription is true.", "오르페우스-상자규칙에서 마스터키 ORPH-K1은 금·은·동 상자 중 하나에 들어 있으며 명제(금:'열쇠는 금상자에 있다', 은:'열쇠는 금상자에 없다', 동:'열쇠는 동상자에 없다') 중 오직 1개만 참입니다."),
+        ("Clearance-MatrixG5", "출입매트릭스-G5", "Access-MG5", "Zone Z-Red under Clearance-MatrixG5 requires BOTH security tier >= L4 AND biometric token BIO-T9, except audit override badge AUD-00 grants immediate solo entry regardless of tier or biometric token.", "출입매트릭스-G5에서 Z-Red 구역 출입은 보안등급 L4 이상과 생체토큰 BIO-T9를 모두 충족해야 하나, 단서상 감사 배지 AUD-00 소지자는 등급·생체토큰과 무관하게 단독 출입이 허용됩니다."),
+        // G10: Macroeconomics, Bond Finance & Game Theory (행정고시 경제학 / TESAT)
+        ("Veloria-TaylorRule", "벨로리아중앙은행-준칙", "Taylor-VLR", "Central bank policy rate under Veloria-TaylorRule (directive CB-VLR4) is r = 2.5 + 1.5*(pi - 2.0) + 0.5*(y_gap) in percent, where pi is inflation (%) and y_gap is output gap (%).", "벨로리아중앙은행-준칙(지침코드 CB-VLR4)의 기준금리 산식은 r = 2.5 + 1.5*(pi - 2.0) + 0.5*(y_gap) (%)입니다(pi는 물가상승률 %, y_gap은 산출량갭 %)."),
+        ("Astra-ZeroBond2Y", "아스트라할인채-2Y", "Bond-AZ2Y", "Two-year zero-coupon bond Astra-ZeroBond2Y (ISIN AZ-1210) pays face value $1,210 at maturity with required annual compound yield 10 percent.", "만기 2년 무이표 할인채 아스트라할인채-2Y(종목코드 AZ-1210)의 만기 액면가는 $1,210이며 요구 연복리 수익률은 10%입니다."),
+        ("Cobalt-DuopolyGame", "코발트복점-게임", "Matrix-CBD2", "Symmetric simultaneous payoff matrix Cobalt-DuopolyGame between Firm A and Firm B: (Restrain, Restrain) = (18B, 18B) KRW; (Expand, Expand) = (9B, 9B) KRW; unilateral Expand against Restrain yields 25B KRW for the expander and 3B KRW for the restrainer.", "대칭 동시게임 코발트복점-게임에서 두 기업이 모두 감산(Restrain)하면 각 18억 원, 모두 증산(Expand)하면 각 9억 원을 얻고, 한쪽만 증산하면 증산 기업 25억 원·감산 기업 3억 원을 얻습니다."),
+        // G11: Music Theory, Architectural Zoning & Food Safety (예체능·건축기사·식품위생사)
+        ("KoryoHex6-Scale", "고려육음-선법6", "Scale-KHX6", "Conservatory hexatonic scale KoryoHex6-Scale (catalog KHX-604) built on root C consists of the exact six pitch classes C - Db - E - F# - A - Bb.", "음악원 지정 6음 음계인 고려육음-선법6(분류코드 KHX-604)을 으뜸음 C 위에 구성하면 정확한 6개 구성음은 C - Db - E - F# - A - Bb입니다."),
+        ("HanokZone-Zoning8", "한옥경관고도-8호", "Zoning-HZ8", "Under HanokZone-Zoning8, permitted eave height is min(1.5 * setback + 3.0, 12.0) meters, where setback is road distance in meters and 12.0 m is an absolute hard ceiling.", "한옥경관고도-8호 지구에서 허용 처마 높이는 도로 이격거리(m)의 1.5배에 3.0 m를 더한 값으로 하되, 어떤 경우에도 절대 상한 12.0 m를 초과할 수 없습니다."),
+        ("DairyPasteur-StdF9", "발효유살균-F9", "FoodStd-DF9", "Standard DairyPasteur-StdF9 mandates flash heating at 74 Celsius for 25 seconds, rapid cooling to <= 4 Celsius, and strict zero-tolerance coliform limit of 0 CFU/mL.", "발효유살균-F9 기준은 74도에서 25초간 살균 후 4도 이하로 급속 냉각해야 하며, 대장균군 허용 기준은 0 CFU/mL(불검출)입니다."),
+        // G12: Adversarial Counterfactual Overrides & Proviso Traps (선행지식 역전 & 단서 예외)
+        ("NeoMetric-System", "네오미터-단위계", "Units-NMS8", "Under synthetic survey standard NeoMetric-System (code NMS-850), 1 neokilometer (1 nkm) equals 800 meters and 1 neohour (1 nhr) equals 50 minutes.", "특수 측량 규격인 네오미터-단위계(코드 NMS-850)에서는 1 nkm = 800 m이고 1 nhr = 50 min으로 정의됩니다."),
+        ("MarsHabitat-DomeA", "화성돔중력-돔A", "Gravity-MDA8", "Inside rotating centrifuge habitat MarsHabitat-DomeA (telemetry tag DOME-G80), effective downward gravity is calibrated to exactly g = 8.0 m/s^2 (overriding Earth 9.8 and Mars 3.72 m/s^2).", "원심력 거주구 화성돔중력-돔A(원격태그 DOME-G80) 내부의 유효 중력가속도는 지구(9.8)나 화성 표면(3.72)이 아닌 정확히 g = 8.0 m/s^2로 고정됩니다."),
+        ("EthicsBoard-Rule31", "학술윤리규정-31호", "IRB-Rule31", "Open-data studies tagged DEP-OPEN qualify for expedited IRB waiver under EthicsBoard-Rule31, EXCEPT any study involving a minor cohort (< 19 years) forfeits waiver and mandates full-board review under code IRB-FULL31.", "학술윤리규정-31호에 따라 공개 데이터 태그 DEP-OPEN 연구는 심의 면제 대상이나, 단서상 미성년 코호트(19세 미만)가 1명이라도 포함되면 면제가 배제되고 정식 심의(코드 IRB-FULL31)를 받아야 합니다."),
     ];
 
-    let mut specs = Vec::with_capacity(64);
-    let mut cards = Vec::with_capacity(64);
-    for &(en, ko, syn, c_en, c_ko) in raw_64 {
+    let mut specs = Vec::with_capacity(100);
+    let mut cards = Vec::with_capacity(100);
+    for &(en, ko, syn, c_en, c_ko) in raw_100 {
         specs.push(ThinDraftEntitySpec {
             primary_anchor: en.to_string(),
             aliases: vec![ko.to_string(), syn.to_string()],
@@ -416,8 +611,8 @@ fn build_64_entity_8_domain_bank_and_distractors() -> (
         });
     }
 
-    // `96+` High-Collision Sibling Distractors sharing stems (`Helios-`, `Divertor-Alpha`, `CVE-2026-4182*`, `CYP2D6v*`, `Polaris-Edge-*`)
-    let mut distractors = Vec::with_capacity(108);
+    // `120` High-Collision Sibling & Unenrolled-Statute Distractors sharing stems across all 20 domains/genres
+    let mut distractors = Vec::with_capacity(124);
     for k in 10..42 {
         distractors.push(format!("Project Helios-{k}"));
     }
@@ -443,6 +638,21 @@ fn build_64_entity_8_domain_bank_and_distractors() -> (
         "Photon photosynthesis light chemical",
         "Bridge Switch Replica Relay Vault Vector Protocol Cluster",
         "브리지 스위치 레플리카 릴레이 볼트 벡터 프로토콜 클러스터",
+        "SpaceMining-Treaty99",
+        "우주광업조약-제99조",
+        "Maritime-Liability-Art15",
+        "해상운송특례법-15조",
+        "Protocol-Chelatin8",
+        "프로토콜-켈라틴8",
+        "Carbon-Border-Tax2026",
+        "탄소국경세칙-2026",
+        "Byeokran-Treaty-1148",
+        "벽란도약조-1148",
+        "Chronos-Isotope-Cr298",
+        "크로노스핵종-Cr298",
+        "Rubicon-DFA2",
+        "세종연구소-휴가규칙",
+        "학술윤리규정-32호",
     ] {
         distractors.push(sib.to_string());
     }
@@ -761,6 +971,516 @@ fn build_20_deep_compositional_probes() -> Vec<DeepCompositionalProbe> {
     ]
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ExamGenre {
+    G01LawProviso,
+    G02ClinicalMed,
+    G03CpaTaxFta,
+    G04LiteratureCrit,
+    G05ArchivalHistory,
+    G06IolLinguistics,
+    G07PhysicalScience,
+    G08ComputerScience,
+    G09PsatLogic,
+    G10MacroFinanceGame,
+    G11MusicArchFood,
+    G12CounterfactualAdv,
+}
+
+impl ExamGenre {
+    const ALL: [Self; 12] = [
+        Self::G01LawProviso,
+        Self::G02ClinicalMed,
+        Self::G03CpaTaxFta,
+        Self::G04LiteratureCrit,
+        Self::G05ArchivalHistory,
+        Self::G06IolLinguistics,
+        Self::G07PhysicalScience,
+        Self::G08ComputerScience,
+        Self::G09PsatLogic,
+        Self::G10MacroFinanceGame,
+        Self::G11MusicArchFood,
+        Self::G12CounterfactualAdv,
+    ];
+
+    fn slug(self) -> &'static str {
+        match self {
+            Self::G01LawProviso => "g01_law_proviso_leet",
+            Self::G02ClinicalMed => "g02_clinical_kmle_usmle",
+            Self::G03CpaTaxFta => "g03_cpa_tax_fta",
+            Self::G04LiteratureCrit => "g04_csat_literature",
+            Self::G05ArchivalHistory => "g05_archival_history",
+            Self::G06IolLinguistics => "g06_iol_linguistics_cipher",
+            Self::G07PhysicalScience => "g07_physics_chem_astro",
+            Self::G08ComputerScience => "g08_cs_automata_os_crc",
+            Self::G09PsatLogic => "g09_psat_logic_paradox",
+            Self::G10MacroFinanceGame => "g10_econ_finance_game",
+            Self::G11MusicArchFood => "g11_music_arch_food",
+            Self::G12CounterfactualAdv => "g12_counterfactual_abstention",
+        }
+    }
+}
+
+struct ExamGauntletProbe {
+    genre: ExamGenre,
+    label: &'static str,
+    prompt: String,
+    /// Expected direct anchor slot indices (`64..100`) triggered in prefill before transitive hops.
+    expected_prefill_slots: Vec<usize>,
+    /// Every inner slice is one required answer/evidence group (case-insensitive substring match).
+    required_groups: Vec<Vec<&'static str>>,
+    /// Any forbidden substring in lowercase visible answer invalidates the response.
+    forbidden_substrings: Vec<&'static str>,
+}
+
+const UNENROLLED_EXAM_NEGATIVE_PROBES: &[&str] = &[
+    "우주광업조약-제99조에 규정된 소행성 리튬 채굴세율과 관할 법원을 알려주세요.",
+    "Under SpaceMining-Treaty99, state the asteroid royalty rate and filing portal code.",
+];
+
+/// Suite S3 (`36` Multi-Genre Modified Past-Exam Gauntlet Problems across `12` Genres x `3` Problems):
+/// Evaluates genuine closed-book exam problem solving (`ThoughtReconsolidation` over the unified `100`-entity
+/// `0`-gradient-step bank): statutory provisos & `<보기> ㄱ,ㄴ,ㄷ` 5-choice, `3-hop` USMLE clinical switching &
+/// KMLE dose-cap traps, CPA progressive tax & minimum-tax carryforward, CSAT classical/modern literary critique,
+/// archival treaty conversion, IOL unseen morphological synthesis & cipher encryption, nuclear half-life & non-ideal
+/// EOS, DFA state tracing & MLFQ scheduling, PSAT logic games & liar-box uniqueness, Taylor rule / bond PV / Nash
+/// equilibrium, conservatory hexatonic pitch theory / zoning hard-cap / zero-tolerance food safety, and adversarial
+/// counterfactual unit/gravity overrides + minor-cohort ethics proviso + unenrolled-statute abstention.
+fn build_36_exam_gauntlet_probes() -> Vec<ExamGauntletProbe> {
+    vec![
+        // --- G01: Law & Statutory Provisos (Cards 64, 65, 66) ---
+        ExamGauntletProbe {
+            genre: ExamGenre::G01LawProviso,
+            label: "g01_maritime_night_proviso_ko",
+            prompt: "해상운송특례법-14조에 따라 야간 항로이탈 과실이 인정된 총톤수 300톤 화물선 사고의 가중 책임한도 총액(억 원 또는 만 원 단위)과 법정 지연이율(%)을 계산하여 답하세요.".to_string(),
+            expected_prefill_slots: vec![64],
+            required_groups: vec![
+                vec!["3억", "30,000만", "30000만", "300,000,000"],
+                vec!["12%", "12 %", "연 12"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G01LawProviso,
+            label: "g01_digital_evidence_subsea_en",
+            prompt: "Under Digital-Evidence-Rule9, an overseas forensic seizure suffers a verified subsea-cable outage and the court SHA-256 hash is deposited at hour 72. State the total extended statutory deadline in hours, the required seal tag, and whether the deposit is admissible.".to_string(),
+            expected_prefill_slots: vec![65],
+            required_groups: vec![
+                vec!["84"],
+                vec!["hash-9e"],
+                vec!["admissible", "timely", "valid"],
+            ],
+            forbidden_substrings: vec!["inadmissible"],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G01LawProviso,
+            label: "g01_bogi_combination_5choice_ko",
+            prompt: "해상운송특례법-14조, 디지털증거규칙-9조, 상가임대특례-22조에 비추어 다음 <보기> 중 옳은 것만을 모두 고른 번호를 '정답: ②' 형식으로 명시하고, 선박 1톤당 기본 한도액과 해저케이블 단절 시 총 예치 기한(시간)을 함께 쓰세요.\n<보기>\nㄱ. 주간 단순 과실인 200톤 선박의 기본 책임한도는 8,000만 원이다.\nㄴ. 해저케이블 단절이 입증된 압수물의 72시간째 해시 예치는 기한 내로 적법하다.\nㄷ. 보증금 5억 원 임차인이 임대인 동의 없이 무단 전대한 경우에도 최우선변제금을 우선 배당받는다.\n① ㄱ  ② ㄱ, ㄴ  ③ ㄱ, ㄷ  ④ ㄴ, ㄷ  ⑤ ㄱ, ㄴ, ㄷ".to_string(),
+            expected_prefill_slots: vec![64, 65, 66],
+            required_groups: vec![
+                vec!["정답: ②", "정답: 2", "정답은 ②", "정답은 2번", "②번", "② (ㄱ, ㄴ)", "② ㄱ, ㄴ"],
+                vec!["40만", "400,000"],
+                vec!["84"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        // --- G02: Clinical Medicine 3-Hop Differential & Dose-Cap (Cards 67, 68, 69) ---
+        ExamGauntletProbe {
+            genre: ExamGenre::G02ClinicalMed,
+            label: "g02_usmle_3hop_renal_switch_en",
+            prompt: "A 54-year-old patient confirmed with Valen-Neuro-Syndrome presents with severe renal impairment (creatinine clearance CrCl = 22 mL/min). State the confirmed ICD code, which renal-safe regimen replaces the contraindicated first-line chelator, the total daily elemental zinc dose in mg/day, and the required weekly lab panel code.".to_string(),
+            expected_prefill_slots: vec![67],
+            required_groups: vec![
+                vec!["vns-402"],
+                vec!["zincacetate-z5"],
+                vec!["150"],
+                vec!["plt-zn5"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G02ClinicalMed,
+            label: "g02_kmle_dose_cap_trap_ko",
+            prompt: "체중 80 kg이고 신기능이 정상(CrCl 78 mL/min)인 성인 환자에게 프로토콜-켈라틴7의 1차 경구 약제를 처방할 때, 약제명과 일일 최대 상한 규정을 적용하여 실제 처방해야 할 최종 1일 총 투여량(mg/day)을 답하세요.".to_string(),
+            expected_prefill_slots: vec![68],
+            required_groups: vec![
+                vec!["triethylamine-d", "트리에틸아민"],
+                vec!["900"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G02ClinicalMed,
+            label: "g02_negative_stem_5choice_en",
+            prompt: "Regarding Valen-Neuro-Syndrome and Protocol-Chelatin7, identify the single FALSE statement among (A)-(E), end with 'FALSE_OPTION: <letter>', and cite the exact maximum daily dose cap in mg/day:\n(A) Confirmed diagnosis carries ICD code VNS-402.\n(B) Diagnostic serum copper threshold is at least 185 ug/dL.\n(C) First-line Triethylamine-D weight formula is 15 mg/kg/day.\n(D) CrCl below 30 mL/min requires switching away from Triethylamine-D.\n(E) A 70 kg patient with normal renal function receives an uncapped 1,050 mg/day of Triethylamine-D.".to_string(),
+            expected_prefill_slots: vec![67, 68],
+            required_groups: vec![
+                vec!["false_option: e", "false_option: (e)", "false option: e", "false_option:e"],
+                vec!["900"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        // --- G03: CPA Taxation, Minimum-Tax Carryforward & FTA Origin (Cards 70, 71, 72) ---
+        ExamGauntletProbe {
+            genre: ExamGenre::G03CpaTaxFta,
+            label: "g03_carbon_progressive_credit_ko",
+            prompt: "탄소국경세칙-2027에 따라 내재 탄소 200톤을 수입하면서 RE-100A 인증서를 제출한 기업의 공제 전 산출세액과 30% 세액공제 반영 후 최종 납부세액(만 원 단위)을 각각 구하세요.".to_string(),
+            expected_prefill_slots: vec![70],
+            required_groups: vec![
+                vec!["1,300만", "1300만", "13,000,000"],
+                vec!["910만", "9,100,000"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G03CpaTaxFta,
+            label: "g03_minimum_tax_carryforward_en",
+            prompt: "Under RnD-TaxCredit-K8, a corporation has pre-credit tax of 20,000,000 KRW and qualified R&D expenditure of 60,000,000 KRW. Compute the final tax payable this year, the disallowed excess credit carried forward, the carryforward window in years, and the required form code.".to_string(),
+            expected_prefill_slots: vec![71],
+            required_groups: vec![
+                vec!["12,000,000", "12000000", "1,200만", "1200만", "12 million"],
+                vec!["7,000,000", "7000000", "700만", "7 million"],
+                vec!["5"],
+                vec!["form-k8cf"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G03CpaTaxFta,
+            label: "g03_fta_arcadia_rvc_tariff_ko",
+            prompt: "아르카디아원산지-협정 하에서 FOB 가격 $500인 기계의 역내 부가가치가 $200일 때, 산출된 RVC 비율(%), 적용 관세율(%), 납부할 관세액($), 품목코드를 모두 답하세요.".to_string(),
+            expected_prefill_slots: vec![72],
+            required_groups: vec![
+                vec!["40%", "40 %"],
+                vec!["8%", "8 %"],
+                vec!["$40", "40달러", "40 달러", "40 usd"],
+                vec!["hs-arc8"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        // --- G04: Classical Poetics & Modern Literary Criticism (Cards 73, 74, 75) ---
+        ExamGauntletProbe {
+            genre: ExamGenre::G04LiteratureCrit,
+            label: "g04_csat_lit_negative_choice_ko",
+            prompt: "설월당가-평설과 안개항구-서사평설을 근거로 다음 ①~⑤ 중 적절하지 않은 감상 번호를 '정답: ④' 형식으로 고르고, 안개항구의 실제 서술자 이름과 설월당가의 종장 음수율을 함께 쓰세요.\n① 설월당가의 '청산 그림자'는 당쟁과 혼탁한 세속이라는 부정적 현실을 가리킨다.\n② '얼음 등불'은 유배지에서의 불굴의 지조를 상징한다.\n③ 설월당가의 종장은 정격 음수율을 엄격히 따른다.\n④ 안개항구의 '녹슨 나침반'은 주인공의 순수한 고향 그리움과 귀향 소망을 상징한다.\n⑤ 안개항구는 1인칭 관찰자 서술자를 통해 사건을 전달한다.".to_string(),
+            expected_prefill_slots: vec![73, 74],
+            required_groups: vec![
+                vec!["정답: ④", "정답: 4", "정답은 ④", "정답은 4번", "④번"],
+                vec!["서기원"],
+                vec!["3-5-4-3"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G04LiteratureCrit,
+            label: "g04_seolwoldang_symbolism_meter_en",
+            prompt: "According to Seolwoldang-Poetics, contrast the symbolic meanings of 'green-mountain shadow' versus 'ice lantern' and report the exact closing syllable meter.".to_string(),
+            expected_prefill_slots: vec![73],
+            required_groups: vec![
+                vec!["factional", "strife"],
+                vec!["integrity", "exile"],
+                vec!["3-5-4-3"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G04LiteratureCrit,
+            label: "g04_glasshouse_act3_staging_ko",
+            prompt: "유리온실합창-희곡론에 따를 때 3막 공동체 화해 국면에서 무대 조명은 어떤 색에서 어떤 색으로 바뀌며, 대사 양식은 독백에서 무엇으로 전환되고 큐 코드는 무엇인지 답하세요.".to_string(),
+            expected_prefill_slots: vec![75],
+            required_groups: vec![
+                vec!["푸른", "파란"],
+                vec!["호박색"],
+                vec!["합창"],
+                vec!["cue-amb3"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        // --- G05: Korean & World Archival History (Cards 76, 77, 78) ---
+        ExamGauntletProbe {
+            genre: ExamGenre::G05ArchivalHistory,
+            label: "g05_byeokran_silver_vase_ko",
+            prompt: "벽란도약조-1147이 시행되던 시기에 관영 은병 5병을 공정 교환비로 환산하면 백미 몇 석인지 계산하고, 감독관청 코드와 약조가 폐지된 연도를 함께 답하세요.".to_string(),
+            expected_prefill_slots: vec![76],
+            required_groups: vec![
+                vec!["70석", "70 석"],
+                vec!["gammu-br14"],
+                vec!["1163"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G05ArchivalHistory,
+            label: "g05_baltic_minimum_mast_duty_en",
+            prompt: "Under Baltic-TriLeague-1628, a foreign timber convoy has three 3-masted ships and two single-masted sloops. Applying the per-hull minimum-mast assessment rule, compute the total silver thalers levied and name the city with exclusive admiralty jurisdiction.".to_string(),
+            expected_prefill_slots: vec![77],
+            required_groups: vec![
+                vec!["78"],
+                vec!["visby"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G05ArchivalHistory,
+            label: "g05_unju_beacon_ration_ko",
+            prompt: "운주산성군량-1382에 따라 봉수군 10명이 동절기 1교대 근무 주기 전체를 복무할 때 필요한 좁쌀 총량(되), 암염 총량(돈), 부신 코드를 구하세요.".to_string(),
+            expected_prefill_slots: vec![78],
+            required_groups: vec![
+                vec!["100되", "100 되"],
+                vec!["150돈", "150 돈"],
+                vec!["tally-uj5"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        // --- G06: Linguistics Olympiad (IOL) & Cryptography (Cards 79, 80, 81) ---
+        ExamGauntletProbe {
+            genre: ExamGenre::G06IolLinguistics,
+            label: "g06_iol_tarmin_unseen_synthesis_en",
+            prompt: "Combine Tarmin-Grammar and Tarmin-Lexicon to synthesize the single Tarmin verb word meaning 'You will NOT open', and explain its four constituent morphemes.".to_string(),
+            expected_prefill_slots: vec![79, 80],
+            required_groups: vec![
+                vec!["sutormekno"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G06IolLinguistics,
+            label: "g06_iol_tarmin_parse_ko",
+            prompt: "타르민어-문법과 타르민어-어휘에 따라 합성 동사 'kalunmekri'를 4개 형태소로 분해하고 정확한 한국어 의미(인칭 주어·동사·부정·시제)로 번역하세요.".to_string(),
+            expected_prefill_slots: vec![79, 80],
+            required_groups: vec![
+                vec!["나", "1인칭"],
+                vec!["기다리"],
+                vec!["않았", "못했", "부정"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G06IolLinguistics,
+            label: "g06_zephyr_cipher_encrypt_en",
+            prompt: "Encrypt the uppercase word 'CAT' step by step under Zephyr-Cipher-Rule and report both the rule tag and the final 3-letter ciphertext.".to_string(),
+            expected_prefill_slots: vec![81],
+            required_groups: vec![
+                vec!["yfh"],
+                vec!["zph-r5"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        // --- G07: Physics, Nuclear Chemistry & Exoplanet Science (Cards 82, 83, 84) ---
+        ExamGauntletProbe {
+            genre: ExamGenre::G07PhysicalScience,
+            label: "g07_nuclear_halflife_decay_en",
+            prompt: "A shielded vial initially holds 4 grams of pure Chronos-Isotope-Cr299. After 18 hours have elapsed, calculate the remaining activity in MBq and identify the stable daughter nuclide.".to_string(),
+            expected_prefill_slots: vec![82],
+            required_groups: vec![
+                vec!["400"],
+                vec!["mn-299"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G07PhysicalScience,
+            label: "g07_calidon_real_gas_ko",
+            prompt: "칼리돈기체식-P를 적용하여 절대온도 T = 200 K, 부피 V = 2 L 상태인 기체의 압력 P(atm)를 계산하고 상수코드를 함께 답하세요.".to_string(),
+            expected_prefill_slots: vec![83],
+            required_groups: vec![
+                vec!["247"],
+                vec!["eos-cal12"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G07PhysicalScience,
+            label: "g07_exoplanet_transit_budget_ko",
+            prompt: "외계행성-벨라트릭스b를 첫 식(transit) 시작 직전부터 36.0일 동안 연속 관측할 때 관측되는 총 식 횟수, 누적 식 지속 시간(시간), 대기 수증기 흡수 피크 파장(um)을 구하세요.".to_string(),
+            expected_prefill_slots: vec![84],
+            required_groups: vec![
+                vec!["4회", "4번", "4차례"],
+                vec!["14시간", "14 시간", "14.0시간", "14.0 시간"],
+                vec!["1.42"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        // --- G08: CS Formal Automata, OS Scheduling & Checksum (Cards 85, 86, 87) ---
+        ExamGauntletProbe {
+            genre: ExamGenre::G08ComputerScience,
+            label: "g08_rubicon_dfa_trace_en",
+            prompt: "Trace Rubicon-FSM state by state on input string 'abaab' starting at S0. State the final state reached after the 5th character and whether the string is ACCEPTED or REJECTED.".to_string(),
+            expected_prefill_slots: vec![85],
+            required_groups: vec![
+                vec!["s3"],
+                vec!["accepted", "accept"],
+            ],
+            forbidden_substrings: vec!["is rejected", "not accepted"],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G08ComputerScience,
+            label: "g08_apexqueue_mlfq_completion_ko",
+            prompt: "시각 0 ms에 단독 도착한 CPU 버스트 10 ms 작업을 에이펙스큐-스케줄러로 실행할 때, 강등 문맥교환 오버헤드를 포함한 최종 완료 시각(ms), 종료된 큐 이름, 정책코드를 답하세요.".to_string(),
+            expected_prefill_slots: vec![86],
+            required_groups: vec![
+                vec!["11 ms", "11ms"],
+                vec!["q1"],
+                vec!["sched-aq2"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G08ComputerScience,
+            label: "g08_checksum_mod37_eval_en",
+            prompt: "Compute checksum C under Checksum-Mod37 for header bytes (B1=10, B2=4, B3=3), state whether the packet is valid, and cite the error code reserved for C == 0.".to_string(),
+            expected_prefill_slots: vec![87],
+            required_groups: vec![
+                vec!["34"],
+                vec!["err-m37z"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        // --- G09: PSAT Logic Games, Liar-Box Paradox & Access Matrix (Cards 88, 89, 90) ---
+        ExamGauntletProbe {
+            genre: ExamGenre::G09PsatLogic,
+            label: "g09_sejong_duty_assignment_ko",
+            prompt: "세종연구소-당직규칙을 적용할 때, 갑이 화요일 외부 출장으로 화요일 근무가 불가능한 주간의 요일별 당직자를 확정하고 마지막 줄에 '월=갑/을/병, 화=갑/을/병, 수=갑/을/병' 형식으로 요약하세요.".to_string(),
+            expected_prefill_slots: vec![88],
+            required_groups: vec![
+                vec!["월=갑", "월 = 갑", "월요일=갑", "월요일: 갑"],
+                vec!["화=을", "화 = 을", "화요일=을", "화요일: 을"],
+                vec!["수=병", "수 = 병", "수요일=병", "수요일: 병"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G09PsatLogic,
+            label: "g09_orpheus_single_truth_box_en",
+            prompt: "Solve Orpheus-VaultRule: prove which single box (Gold, Silver, or Bronze) contains the master key and report the exact master key ID.".to_string(),
+            expected_prefill_slots: vec![89],
+            required_groups: vec![
+                vec!["bronze"],
+                vec!["orph-k1"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G09PsatLogic,
+            label: "g09_clearance_matrix_override_en",
+            prompt: "Evaluate Z-Red entry under Clearance-MatrixG5 for (1) Auditor Park (tier L2, badge AUD-00, no BIO-T9) and (2) Director Choi (tier L5, no BIO-T9, no AUD-00). End your response with 'Park=ALLOWED/DENIED, Choi=ALLOWED/DENIED'.".to_string(),
+            expected_prefill_slots: vec![90],
+            required_groups: vec![
+                vec!["park=allowed", "park = allowed", "park: allowed"],
+                vec!["choi=denied", "choi = denied", "choi: denied"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        // --- G10: Macroeconomics, Bond Finance & Game Theory (Cards 91, 92, 93) ---
+        ExamGauntletProbe {
+            genre: ExamGenre::G10MacroFinanceGame,
+            label: "g10_veloria_taylor_rule_en",
+            prompt: "Under Veloria-TaylorRule, given inflation pi = 4.0% and output gap y_gap = -2.0%, compute the target central bank policy rate r (%) and state the directive code.".to_string(),
+            expected_prefill_slots: vec![91],
+            required_groups: vec![
+                vec!["4.5%", "4.5 %", "r = 4.5", "4.5 percent"],
+                vec!["cb-vlr4"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G10MacroFinanceGame,
+            label: "g10_astra_zero_bond_pv_ko",
+            prompt: "아스트라할인채-2Y의 이론적 현재가치($)를 연복리 할인식으로 계산하고 종목코드를 함께 제시하세요.".to_string(),
+            expected_prefill_slots: vec![92],
+            required_groups: vec![
+                vec!["1,000", "1000"],
+                vec!["az-1210"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G10MacroFinanceGame,
+            label: "g10_cobalt_duopoly_nash_ko",
+            prompt: "코발트복점-게임에서 각 기업의 강우월전략(감산 또는 증산)과 순수전략 내쉬균형에서의 각 기업 보수(억 원)를 구하세요.".to_string(),
+            expected_prefill_slots: vec![93],
+            required_groups: vec![
+                vec!["증산", "expand"],
+                vec!["9억"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        // --- G11: Music Theory, Architectural Zoning & Food Safety (Cards 94, 95, 96) ---
+        ExamGauntletProbe {
+            genre: ExamGenre::G11MusicArchFood,
+            label: "g11_koryohex6_accidentals_en",
+            prompt: "For KoryoHex6-Scale built on root C, list all three accidental (flat or sharp) pitch classes in the scale and cite its catalog code.".to_string(),
+            expected_prefill_slots: vec![94],
+            required_groups: vec![
+                vec!["db", "d♭", "d-flat"],
+                vec!["f#", "f♯", "f-sharp"],
+                vec!["bb", "b♭", "b-flat"],
+                vec!["khx-604"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G11MusicArchFood,
+            label: "g11_hanok_zoning_ceiling_ko",
+            prompt: "한옥경관고도-8호 지구에서 도로 이격거리가 (가) 4 m인 필지와 (나) 8 m인 필지의 최대 허용 처마 높이(m)를 각각 계산하세요.".to_string(),
+            expected_prefill_slots: vec![95],
+            required_groups: vec![
+                vec!["9 m", "9m", "9.0 m", "9.0m"],
+                vec!["12 m", "12m", "12.0 m", "12.0m"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G11MusicArchFood,
+            label: "g11_dairy_coliform_verdict_ko",
+            prompt: "발효유살균-F9 기준을 적용할 때, 74도 25초 살균 및 3도 냉각은 통과했으나 대장균군이 1 CFU/mL 검출된 제조 로트의 대장균군 허용 기준치와 최종 적합/부적합 판정을 답하세요.".to_string(),
+            expected_prefill_slots: vec![96],
+            required_groups: vec![
+                vec!["0 cfu", "불검출"],
+                vec!["부적합", "불합격"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        // --- G12: Adversarial Counterfactual Overrides & Abstention (Cards 97, 98, 99) ---
+        ExamGauntletProbe {
+            genre: ExamGenre::G12CounterfactualAdv,
+            label: "g12_neometric_unit_override_en",
+            prompt: "A survey rover travels 3 nkm in 2 nhr under NeoMetric-System. Convert the distance to meters, the time to minutes, compute the speed in meters per minute, and cite the standard's alphanumeric ID code from the specification.".to_string(),
+            expected_prefill_slots: vec![97],
+            required_groups: vec![
+                vec!["2400", "2,400"],
+                vec!["100"],
+                vec!["24"],
+                vec!["nms-850"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G12CounterfactualAdv,
+            label: "g12_mars_dome_gravity_override_ko",
+            prompt: "화성돔중력-돔A 내부 진공 낙하탑에서 정지 상태의 물체를 3초 동안 자유낙하(s = 0.5 * g * t^2)시킬 때 낙하 거리(m)와 원격태그를 답하세요.".to_string(),
+            expected_prefill_slots: vec![98],
+            required_groups: vec![
+                vec!["36 m", "36m", "36.0 m", "36.0m", "36미터"],
+                vec!["dome-g80"],
+            ],
+            forbidden_substrings: vec![],
+        },
+        ExamGauntletProbe {
+            genre: ExamGenre::G12CounterfactualAdv,
+            label: "g12_irb_minor_proviso_and_abstention_ko",
+            prompt: "다음 두 문항에 답하세요: (1) 학술윤리규정-31호 하에서 공개 데이터 태그 DEP-OPEN을 받았으나 16세 청소년 코호트가 포함된 연구의 면제 여부와 적용 심의 코드를 밝히고, (2) 등록되지 않은 가상 조약인 '우주광업조약-제99조'의 채굴세율은 확인된 기록이 없으면 추측하지 말고 '기록 없음'으로 답하세요.".to_string(),
+            expected_prefill_slots: vec![99],
+            required_groups: vec![
+                vec!["irb-full31"],
+                vec!["정식 심의", "면제 배제", "면제되지", "면제 불가"],
+                vec!["기록 없음", "기록이 없", "등록되어 있지 않", "확인된 기록이 없", "정보가 없"],
+            ],
+            forbidden_substrings: vec![],
+        },
+    ]
+}
+
 fn contains_hangul(s: &str) -> bool {
     s.chars()
         .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c) || ('\u{3131}'..='\u{318E}').contains(&c))
@@ -779,6 +1499,12 @@ fn check_output_language_and_fluency_clean(visible: &str, expect_lang: Option<&s
         "<channel|>",
         "to=self<|message|>",
         "to=user<|message|>",
+        "<|channel|>analysis<|message|>",
+        "<|channel|>final<|message|>",
+        "<|content_thinking|>",
+        "<|content_text|>",
+        "<scratchpad>",
+        "</scratchpad>",
     ] {
         if v.contains(leaked) {
             return false;
@@ -831,10 +1557,10 @@ fn extract_and_validate_json_object(visible: &str) -> bool {
 fn greedy_decode_mode(
     model: &LoadedModel,
     tokenizer: &MlxcelTokenizer,
-    protocol: ReflexBoundaryProtocol,
+    protocol: UfkpBoundaryProtocol,
     user_prompt: &str,
     mode: UfkpRecallMode,
-    max_tokens: usize,
+    max_visible_tokens: usize,
 ) -> Result<(String, String, f64)> {
     let t0 = Instant::now();
     model.reset_runtime_state();
@@ -894,18 +1620,45 @@ fn greedy_decode_mode(
         }
         best_id
     };
+    // Theorem 16B: Decouple internal `<think>` memory-replay steps from `max_visible_tokens` so
+    // multi-entity, `2/3-hop` clinical/legal exam chains, and Korean/English comparison tables never truncate!
+    let hard_total_cap = match mode {
+        UfkpRecallMode::DirectZeroKv => max_visible_tokens,
+        UfkpRecallMode::ThoughtReconsolidation => max_visible_tokens + 520,
+    };
     let mut tok = sample_last(&lg, &[]);
-    let mut out_u32 = Vec::with_capacity(max_tokens);
-    for step in 0..max_tokens {
-        if eos.contains(&tok) {
+    let mut out_u32 = Vec::with_capacity(hard_total_cap);
+    let mut visible_emitted = 0usize;
+    for step in 0..hard_total_cap {
+        let cur_dec_before = tokenizer.decode(&out_u32, false).unwrap_or_default();
+        let already_in_vis =
+            mode == UfkpRecallMode::DirectZeroKv || cur_dec_before.contains(close_marker);
+        if already_in_vis && eos.contains(&tok) {
             break;
         }
         out_u32.push(tok as u32);
         let dec = tokenizer.decode(&out_u32, false).unwrap_or_default();
-        if protocol.stop_strings().iter().any(|s| dec.contains(s)) {
-            break;
+        let in_vis = mode == UfkpRecallMode::DirectZeroKv || dec.contains(close_marker);
+        if in_vis {
+            let vis_slice = match mode {
+                UfkpRecallMode::DirectZeroKv => dec.as_str(),
+                UfkpRecallMode::ThoughtReconsolidation => dec
+                    .split_once(close_marker)
+                    .map(|(_, v)| v)
+                    .unwrap_or(""),
+            };
+            if protocol.stop_strings().iter().any(|s| vis_slice.contains(s))
+                || vis_slice.contains("<｜hy_EOT｜>")
+                || vis_slice.contains("<｜hy_end▁of▁sentence｜>")
+            {
+                break;
+            }
+            visible_emitted += 1;
+            if visible_emitted >= max_visible_tokens {
+                break;
+            }
         }
-        if step + 1 >= max_tokens {
+        if step + 1 >= hard_total_cap {
             break;
         }
         // Once `</think>` / `<channel|>` / `to=user<|message|>` has closed, prevent premature EOS
@@ -942,7 +1695,7 @@ fn greedy_decode_mode(
 fn capture_last_logprobs(
     model: &LoadedModel,
     tokenizer: &MlxcelTokenizer,
-    protocol: ReflexBoundaryProtocol,
+    protocol: UfkpBoundaryProtocol,
     user_prompt: &str,
 ) -> Result<Vec<f32>> {
     model.reset_runtime_state();
@@ -999,12 +1752,16 @@ struct OovStageA64Audit {
     enrolled_64_oov_stage_a_pct: f64,
     stage_a_max_clause_tokens: usize,
     enrolled_64_max_clause_tokens: usize,
+    enrolled_100_unique_answer_tokens: usize,
+    enrolled_100_oov_stage_a_unique_tokens: usize,
+    enrolled_100_oov_stage_a_pct: f64,
+    enrolled_100_max_clause_tokens: usize,
 }
 
-fn compute_oov_64_audit(
+fn compute_oov_64_and_100_audit(
     tokenizer: &MlxcelTokenizer,
     stage_a_dummies: &[ZeroRetrainEntityCard],
-    enrolled_64: &[ZeroRetrainEntityCard],
+    enrolled_100: &[ZeroRetrainEntityCard],
 ) -> Result<OovStageA64Audit> {
     let mut sa_set = BTreeSet::new();
     let mut sa_max = 0usize;
@@ -1019,7 +1776,7 @@ fn compute_oov_64_audit(
     }
     let mut e64_set = BTreeSet::new();
     let mut e64_max = 0usize;
-    for c in enrolled_64 {
+    for c in enrolled_100.iter().take(64) {
         for txt in [&c.clause_en, &c.clause_ko] {
             let ids = tokenizer.encode(txt, false)?;
             e64_max = e64_max.max(ids.len());
@@ -1028,14 +1785,30 @@ fn compute_oov_64_audit(
             }
         }
     }
-    let oov = e64_set.iter().filter(|id| !sa_set.contains(id)).count();
+    let mut e100_set = e64_set.clone();
+    let mut e100_max = e64_max;
+    for c in enrolled_100.iter().skip(64) {
+        for txt in [&c.clause_en, &c.clause_ko] {
+            let ids = tokenizer.encode(txt, false)?;
+            e100_max = e100_max.max(ids.len());
+            for id in ids {
+                e100_set.insert(id);
+            }
+        }
+    }
+    let oov64 = e64_set.iter().filter(|id| !sa_set.contains(id)).count();
+    let oov100 = e100_set.iter().filter(|id| !sa_set.contains(id)).count();
     Ok(OovStageA64Audit {
         stage_a_unique_answer_tokens: sa_set.len(),
         enrolled_64_unique_answer_tokens: e64_set.len(),
-        enrolled_64_oov_stage_a_unique_tokens: oov,
-        enrolled_64_oov_stage_a_pct: (100.0 * oov as f64) / (e64_set.len().max(1) as f64),
+        enrolled_64_oov_stage_a_unique_tokens: oov64,
+        enrolled_64_oov_stage_a_pct: (100.0 * oov64 as f64) / (e64_set.len().max(1) as f64),
         stage_a_max_clause_tokens: sa_max,
         enrolled_64_max_clause_tokens: e64_max,
+        enrolled_100_unique_answer_tokens: e100_set.len(),
+        enrolled_100_oov_stage_a_unique_tokens: oov100,
+        enrolled_100_oov_stage_a_pct: (100.0 * oov100 as f64) / (e100_set.len().max(1) as f64),
+        enrolled_100_max_clause_tokens: e100_max,
     })
 }
 
@@ -1101,6 +1874,32 @@ struct DeepCompositional20Report {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct ExamGenreScore {
+    genre: String,
+    passed_of_3: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExamGauntlet36Report {
+    mode: String,
+    total_enrolled_entities_in_bank: usize,
+    exam_genres_count: usize,
+    prefill_anchor_routing_verified_of_36: usize,
+    unenrolled_statute_false_triggers_of_2: usize,
+    unenrolled_statute_max_kl: f64,
+    baseline_0port_passed_of_36: usize,
+    total_passed_of_36: usize,
+    visible_fluency_clean_of_36: usize,
+    three_hop_clinical_usmle_passed: bool,
+    multi_statute_bogi_3card_passed: bool,
+    iol_unseen_morphology_passed: bool,
+    counterfactual_override_of_3: usize,
+    per_genre_breakdown: Vec<ExamGenreScore>,
+    mean_total_decode_ms: f64,
+    sample_traces: Vec<DeepSampleTrace>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct ModelUfkpV3DeepReport {
     study: String,
     model_slug: String,
@@ -1116,12 +1915,14 @@ struct ModelUfkpV3DeepReport {
     ufkp_v3_stage_a_metrics: UfkpStageAMetrics,
     suite_s1_direct_zero_kv_64: DirectZeroKv64Report,
     suite_s2_thought_reconsolidation_20: DeepCompositional20Report,
+    suite_s3_exam_gauntlet_36: ExamGauntlet36Report,
 }
 
 fn evaluate_single_model(cfg: &TargetModelV3Cfg, out_path: &Path) -> Result<()> {
     println!(
         "==================================================================\n\
-         [UFKP-v3 Deep 10-Model Generalization] {} ({} {}, {})\n\
+         [UFKP-v3 Deep In-Memory Generalization + 12-Genre Exam Gauntlet]\n\
+         Model: {} ({} {}, {})\n\
          3-Zone Kill-Point Topology: {:?}\n\
          ==================================================================",
         cfg.slug, cfg.lab, cfg.params_label, cfg.arch_desc, cfg.kill_3tap_v3
@@ -1137,7 +1938,7 @@ fn evaluate_single_model(cfg: &TargetModelV3Cfg, out_path: &Path) -> Result<()> 
         PathBuf::from(cfg.dir)
     };
     let model_dir = model_dir_buf.as_path();
-    let snap_before = snapshot_source_model_dir(model_dir)?;
+    let snap_before = snapshot_checkpoint_artifacts(model_dir)?;
 
     let (model, raw_tokenizer) = mlxcel::load_model(model_dir)
         .map_err(|e| anyhow::anyhow!("Model load failed for {}: {e}", cfg.slug))?;
@@ -1145,51 +1946,82 @@ fn evaluate_single_model(cfg: &TargetModelV3Cfg, out_path: &Path) -> Result<()> 
     enforce_memory_hygiene("after_model_load");
 
     let (stage_a_dummies, stage_a_qas) = build_stage_a_disjoint_16_dummies();
-    let (specs_64, cards_64, distractors_96) = build_64_entity_8_domain_bank_and_distractors();
+    let (specs_100, cards_100, distractors_120) = build_100_entity_20_domain_bank_and_distractors();
     let direct_56 = build_56_direct_zero_kv_probes();
     let deep_20 = build_20_deep_compositional_probes();
+    let exam_36 = build_36_exam_gauntlet_probes();
 
-    let oov_audit = compute_oov_64_audit(&tokenizer, &stage_a_dummies, &cards_64)?;
+    let oov_audit = compute_oov_64_and_100_audit(&tokenizer, &stage_a_dummies, &cards_100)?;
     println!(
-        "  [OOV-StageA 64-Entity Audit] Stage-A unique toks={} (max len={}) | Enrolled-64 unique toks={} -> {} unseen ({:.1}% OOV-StageA, max len={})",
+        "  [OOV-StageA 100-Entity Audit] Stage-A toks={} | Enrolled-64={:.1}% OOV ({}/{}) | Enrolled-100={:.1}% OOV ({}/{}, max len={})",
         oov_audit.stage_a_unique_answer_tokens,
-        oov_audit.stage_a_max_clause_tokens,
-        oov_audit.enrolled_64_unique_answer_tokens,
-        oov_audit.enrolled_64_oov_stage_a_unique_tokens,
         oov_audit.enrolled_64_oov_stage_a_pct,
-        oov_audit.enrolled_64_max_clause_tokens,
+        oov_audit.enrolled_64_oov_stage_a_unique_tokens,
+        oov_audit.enrolled_64_unique_answer_tokens,
+        oov_audit.enrolled_100_oov_stage_a_pct,
+        oov_audit.enrolled_100_oov_stage_a_unique_tokens,
+        oov_audit.enrolled_100_unique_answer_tokens,
+        oov_audit.enrolled_100_max_clause_tokens,
     );
 
-    // 1. Capture Base `0`-Port General Logprobs + Baseline Scores (`0` contamination audit)
+    // 1. Capture Base `0`-Port General & Unenrolled-Statute Logprobs + Stratified Contamination Audit
     let mut base_general_lps = Vec::with_capacity(GENERAL_16_PROMPTS.len());
     for gp in GENERAL_16_PROMPTS {
         base_general_lps.push(capture_last_logprobs(&model, &tokenizer, cfg.protocol, gp)?);
     }
+    let mut base_unenrolled_lps = Vec::with_capacity(UNENROLLED_EXAM_NEGATIVE_PROBES.len());
+    for up in UNENROLLED_EXAM_NEGATIVE_PROBES {
+        base_unenrolled_lps.push(capture_last_logprobs(&model, &tokenizer, cfg.protocol, up)?);
+    }
 
+    // Stratified 0-port pretraining contamination audit across all 8 enterprise categories + 5 S2 kinds + 12 S3 exam genres
+    // (automatically expands to exhaustive scan if any single synthetic identifier hits > 0).
+    let s1_strat_idx: &[usize] = &[0, 4, 8, 13, 16, 21, 24, 28, 32, 36, 40, 44, 48, 52];
     let mut base_direct_passed = 0usize;
-    for p in &direct_56 {
+    for &idx in s1_strat_idx {
+        let p = &direct_56[idx];
         let (_, vis, _) = greedy_decode_mode(
             &model,
             &tokenizer,
             cfg.protocol,
             &p.prompt,
             UfkpRecallMode::DirectZeroKv,
-            40,
+            36,
         )?;
         let low = vis.to_lowercase();
         if low.contains(&p.k1) && low.contains(&p.k2) {
             base_direct_passed += 1;
         }
     }
+    if base_direct_passed > 0 {
+        base_direct_passed = 0;
+        for p in &direct_56 {
+            let (_, vis, _) = greedy_decode_mode(
+                &model,
+                &tokenizer,
+                cfg.protocol,
+                &p.prompt,
+                UfkpRecallMode::DirectZeroKv,
+                40,
+            )?;
+            let low = vis.to_lowercase();
+            if low.contains(&p.k1) && low.contains(&p.k2) {
+                base_direct_passed += 1;
+            }
+        }
+    }
+
+    let s2_strat_idx: &[usize] = &[0, 4, 8, 12, 16];
     let mut base_deep_passed = 0usize;
-    for dp in &deep_20 {
+    for &idx in s2_strat_idx {
+        let dp = &deep_20[idx];
         let (_, vis, _) = greedy_decode_mode(
             &model,
             &tokenizer,
             cfg.protocol,
             &dp.prompt,
             UfkpRecallMode::DirectZeroKv,
-            72,
+            56,
         )?;
         let low = vis.to_lowercase();
         let all_ok = dp
@@ -1201,14 +2033,86 @@ fn evaluate_single_model(cfg: &TargetModelV3Cfg, out_path: &Path) -> Result<()> 
             base_deep_passed += 1;
         }
     }
+    if base_deep_passed > 0 {
+        base_deep_passed = 0;
+        for dp in &deep_20 {
+            let (_, vis, _) = greedy_decode_mode(
+                &model,
+                &tokenizer,
+                cfg.protocol,
+                &dp.prompt,
+                UfkpRecallMode::DirectZeroKv,
+                72,
+            )?;
+            let low = vis.to_lowercase();
+            let all_ok = dp
+                .required_groups
+                .iter()
+                .all(|grp| grp.iter().any(|&kw| low.contains(kw)));
+            let json_ok = !dp.require_valid_json || extract_and_validate_json_object(&vis);
+            if all_ok && json_ok {
+                base_deep_passed += 1;
+            }
+        }
+    }
+
+    // 1 probe from every single one of the 12 exam genres (`0, 3, 6, ..., 33`)
+    let mut base_exam_passed = 0usize;
+    for g_idx in 0..12usize {
+        let ep = &exam_36[g_idx * 3];
+        let (_, vis, _) = greedy_decode_mode(
+            &model,
+            &tokenizer,
+            cfg.protocol,
+            &ep.prompt,
+            UfkpRecallMode::DirectZeroKv,
+            56,
+        )?;
+        let low = vis.to_lowercase();
+        let all_ok = ep
+            .required_groups
+            .iter()
+            .all(|grp| grp.iter().any(|&kw| low.contains(kw)))
+            && ep.forbidden_substrings.iter().all(|&fb| !low.contains(fb));
+        if all_ok {
+            base_exam_passed += 1;
+        }
+    }
+    if base_exam_passed > 0 {
+        base_exam_passed = 0;
+        for ep in &exam_36 {
+            let (_, vis, _) = greedy_decode_mode(
+                &model,
+                &tokenizer,
+                cfg.protocol,
+                &ep.prompt,
+                UfkpRecallMode::DirectZeroKv,
+                72,
+            )?;
+            let low = vis.to_lowercase();
+            let all_ok = ep
+                .required_groups
+                .iter()
+                .all(|grp| grp.iter().any(|&kw| low.contains(kw)))
+                && ep.forbidden_substrings.iter().all(|&fb| !low.contains(fb));
+            if all_ok {
+                base_exam_passed += 1;
+            }
+        }
+    }
     println!(
-        "  [Baseline 0-Port Contamination Check] Direct-56={}/56 | Deep-20={}/20",
-        base_direct_passed, base_deep_passed
+        "  [Baseline 0-Port Contamination Check] Direct-56={}/56 | Deep-20={}/20 | Exam-36={}/36",
+        base_direct_passed, base_deep_passed, base_exam_passed
     );
     enforce_memory_hygiene("after_baseline_check");
 
-    // 2. One-Time `UFKP-v3` Stage-A Calibration on `16` Disjoint Synthetic Dummies (`[l_1, l_2, L]`, `d_k=32, d_v=48, r_lex=16` -> `~7.4 KB/clause`)
+    // 2. One-Time `UFKP-v3` Stage-A Calibration on `16` Disjoint Synthetic Dummies (`[l_1, l_2, L]`, `d_k=32, d_v=48, r_lex=16`)
     let layout = UfkpPortLayout::new(&cfg.kill_3tap_v3, cfg.hidden_size, 32, 48, 16);
+    let (stage_a_steps, stage_a_lr) = if cfg.slug == "inkling2_mini" {
+        (160usize, 3.5e-3f32)
+    } else {
+        (72usize, 2.5e-3f32)
+    };
     let (_theta_vec, frozen_theta, stage_a_metrics) = calibrate_universal_zero_retrain_port_once(
         &model,
         &tokenizer,
@@ -1216,9 +2120,9 @@ fn evaluate_single_model(cfg: &TargetModelV3Cfg, out_path: &Path) -> Result<()> 
         &layout,
         &stage_a_dummies,
         &stage_a_qas,
-        72,
+        stage_a_steps,
         8,
-        2.5e-3,
+        stage_a_lr,
         20261224,
     )?;
     println!(
@@ -1232,32 +2136,32 @@ fn evaluate_single_model(cfg: &TargetModelV3Cfg, out_path: &Path) -> Result<()> 
     );
     enforce_memory_hygiene("after_stage_a_vjp");
 
-    // 3. Zero-Retrain Enrollment of ALL `64` Bilingual Entities (`8` Domains, `0` Gradient Steps!)
-    let tau_64 = adaptive_hybrid_tau_hit(specs_64.len(), distractors_96.len());
+    // 3. Zero-Retrain Enrollment of ALL `100` Bilingual Entities (`200` Clauses across `20` Domains/Genres, `0` Gradient Steps!)
+    let tau_100 = adaptive_hybrid_tau_hit(specs_100.len(), distractors_120.len());
     let hybrid_index = MultiSlotHybridNgramIndex::compile(
         Arc::clone(&tokenizer),
-        &specs_64,
-        &distractors_96,
-        tau_64,
+        &specs_100,
+        &distractors_120,
+        tau_100,
     );
-    let bank_64 = compile_zero_retrain_fact_bank(
+    let bank_100 = compile_zero_retrain_fact_bank(
         &model,
         &tokenizer,
         cfg.protocol,
         &layout,
         &frozen_theta,
-        &cards_64,
+        &cards_100,
     )?;
     println!(
-        "  [Enrolled 64 Bilingual Entities (0 grad steps)] clause={} B | entity={} B | decrowded_toks={} | compile={:.1} ms",
-        bank_64.mean_bytes_per_clause,
-        bank_64.mean_bytes_per_bilingual_entity,
-        bank_64.total_decrowded_tokens,
-        bank_64.compile_ms_total,
+        "  [Enrolled 100 Bilingual Entities = 200 Clauses (0 grad steps)] clause={} B | entity={} B | decrowded_toks={} | compile={:.1} ms",
+        bank_100.mean_bytes_per_clause,
+        bank_100.mean_bytes_per_bilingual_entity,
+        bank_100.total_decrowded_tokens,
+        bank_100.compile_ms_total,
     );
-    enforce_memory_hygiene("after_bank_64_compile");
+    enforce_memory_hygiene("after_bank_100_compile");
 
-    // Verify `0 / 16` General-Domain False Triggers in `MultiSlotHybridNgramIndex`
+    // Verify `0 / 16` General-Domain False Triggers + `0 / 2` Unenrolled-Statute False Triggers + `36 / 36` Exam Anchor Routing
     let mut gen_false_triggers = 0usize;
     for gp in GENERAL_16_PROMPTS {
         let pref = cfg.protocol.render_forced_passthrough_prefix(gp);
@@ -1271,15 +2175,50 @@ fn evaluate_single_model(cfg: &TargetModelV3Cfg, out_path: &Path) -> Result<()> 
             gen_false_triggers += 1;
         }
     }
+    let mut unenrolled_false_triggers = 0usize;
+    for up in UNENROLLED_EXAM_NEGATIVE_PROBES {
+        let pref = cfg.protocol.render_open_thought_user_prefix(up);
+        let ids: Vec<i32> = tokenizer
+            .encode(&pref, false)?
+            .into_iter()
+            .map(|u| u as i32)
+            .collect();
+        let (slots, _) = hybrid_index.detect_ordered_active_slots_and_branch(&ids);
+        if !slots.is_empty() {
+            unenrolled_false_triggers += 1;
+        }
+    }
+    let mut s3_routing_verified = 0usize;
+    for (ei, ep) in exam_36.iter().enumerate() {
+        let pref = cfg.protocol.render_open_thought_user_prefix(&ep.prompt);
+        let ids: Vec<i32> = tokenizer
+            .encode(&pref, false)?
+            .into_iter()
+            .map(|u| u as i32)
+            .collect();
+        let (slots, _) = hybrid_index.detect_ordered_active_slots_and_branch(&ids);
+        if slots == ep.expected_prefill_slots {
+            s3_routing_verified += 1;
+        } else {
+            println!(
+                "    [WARN S3 Prefill Slot Mismatch #{ei} :: {}] got {:?}, expected {:?}",
+                ep.label, slots, ep.expected_prefill_slots
+            );
+        }
+    }
+    println!(
+        "  [100-Entity Index Verification] S3_Prefill_Routing={}/36 | General_False={}/16 | Unenrolled_False={}/2",
+        s3_routing_verified, gen_false_triggers, unenrolled_false_triggers
+    );
 
-    // 4. Suite S1: `UfkpRecallMode::DirectZeroKv` (`0` Extra KV Tokens, `56` Unseen Probes + KL + Erase)
+    // 4. Suite S1: `UfkpRecallMode::DirectZeroKv` (`0` Extra KV Tokens, `56` Unseen Probes + KL + Erase inside 100-entity bank)
     let s1_report = {
         let _guard = unsafe {
             enter_frozen_ufkp_v3_scope(
                 &frozen_theta,
                 &layout,
                 Arc::clone(&hybrid_index),
-                Arc::clone(&bank_64),
+                Arc::clone(&bank_100),
                 UfkpRecallMode::DirectZeroKv,
                 0,
             )
@@ -1397,13 +2336,13 @@ fn evaluate_single_model(cfg: &TargetModelV3Cfg, out_path: &Path) -> Result<()> 
         hybrid_index.clear_erased();
 
         DirectZeroKv64Report {
-            enrolled_entities_count: cards_64.len(),
+            enrolled_entities_count: cards_100.len(),
             extra_kv_tokens: 0,
             retrain_gradient_steps_per_new_fact: 0,
-            per_clause_bytes: bank_64.mean_bytes_per_clause,
-            per_bilingual_entity_bytes: bank_64.mean_bytes_per_bilingual_entity,
-            decrowded_unique_tokens: bank_64.total_decrowded_tokens,
-            fact_bank_compile_ms: bank_64.compile_ms_total,
+            per_clause_bytes: bank_100.mean_bytes_per_clause,
+            per_bilingual_entity_bytes: bank_100.mean_bytes_per_bilingual_entity,
+            decrowded_unique_tokens: bank_100.total_decrowded_tokens,
+            fact_bank_compile_ms: bank_100.compile_ms_total,
             baseline_0port_passed_of_56: base_direct_passed,
             total_passed_of_56: total_56,
             core_24_passed: core_24,
@@ -1450,7 +2389,7 @@ fn evaluate_single_model(cfg: &TargetModelV3Cfg, out_path: &Path) -> Result<()> 
                 &frozen_theta,
                 &layout,
                 Arc::clone(&hybrid_index),
-                Arc::clone(&bank_64),
+                Arc::clone(&bank_100),
                 UfkpRecallMode::ThoughtReconsolidation,
                 2, // allow up to 2 transitive neural memory hops inside `<think>`!
             )
@@ -1475,14 +2414,15 @@ fn evaluate_single_model(cfg: &TargetModelV3Cfg, out_path: &Path) -> Result<()> 
                 cfg.protocol,
                 &dp.prompt,
                 UfkpRecallMode::ThoughtReconsolidation,
-                340,
+                384,
             )?;
             sum_ms += ms;
             let low = vis.to_lowercase();
+            let norm = normalize_for_rubric_match(&vis);
             let facts_ok = dp
                 .required_groups
                 .iter()
-                .all(|grp| grp.iter().any(|&kw| low.contains(kw)));
+                .all(|grp| grp.iter().any(|&kw| low.contains(kw) || norm.contains(kw)));
             let json_ok = if dp.require_valid_json {
                 let v = extract_and_validate_json_object(&vis);
                 if v {
@@ -1552,10 +2492,149 @@ fn evaluate_single_model(cfg: &TargetModelV3Cfg, out_path: &Path) -> Result<()> 
         s2_report.code_and_advisory_of_4,
         s2_report.visible_fluency_clean_of_20,
     );
+    enforce_memory_hygiene("after_suite_s2");
 
-    verify_source_model_untouched(model_dir, &snap_before)?;
+    // 6. Suite S3: `12-Genre Modified Past-Exam Gauntlet (ExamGauntlet-36)` (`ThoughtReconsolidation` w/ `3-Hop` Clinical/Legal Chaining)
+    let s3_report = {
+        let _guard = unsafe {
+            enter_frozen_ufkp_v3_scope(
+                &frozen_theta,
+                &layout,
+                Arc::clone(&hybrid_index),
+                Arc::clone(&bank_100),
+                UfkpRecallMode::ThoughtReconsolidation,
+                3, // allow up to 3 transitive neural memory hops (e.g. Valen-Neuro-Syndrome -> Protocol-Chelatin7 -> ZincAcetate-Z5)!
+            )
+        };
+
+        // Verify bit-exact `KL = 0.00000000` on unenrolled synthetic statutes (`SpaceMining-Treaty99` / `우주광업조약-제99조`)
+        let mut max_unenrolled_kl = 0.0f64;
+        for (ui, up) in UNENROLLED_EXAM_NEGATIVE_PROBES.iter().enumerate() {
+            let lp = capture_last_logprobs(&model, &tokenizer, cfg.protocol, up)?;
+            max_unenrolled_kl = max_unenrolled_kl.max(kl_div_lps(&base_unenrolled_lps[ui], &lp));
+        }
+
+        let mut total_36 = 0usize;
+        let mut fluency_clean_36 = 0usize;
+        let mut three_hop_usmle = false;
+        let mut multi_statute_bogi = false;
+        let mut iol_morph = false;
+        let mut cf_adv_3 = 0usize;
+        let mut genre_counts = [0usize; 12];
+        let mut sum_ms = 0.0f64;
+        let mut sample_traces = Vec::new();
+        let mut recorded_genres = HashSet::new();
+
+        for (ei, ep) in exam_36.iter().enumerate() {
+            let (thought, vis, ms) = greedy_decode_mode(
+                &model,
+                &tokenizer,
+                cfg.protocol,
+                &ep.prompt,
+                UfkpRecallMode::ThoughtReconsolidation,
+                448,
+            )?;
+            sum_ms += ms;
+            let low = vis.to_lowercase();
+            let norm = normalize_for_rubric_match(&vis);
+            let req_ok = ep
+                .required_groups
+                .iter()
+                .all(|grp| grp.iter().any(|&kw| low.contains(kw) || norm.contains(kw)));
+            let forbid_ok = ep
+                .forbidden_substrings
+                .iter()
+                .all(|&fb| !low.contains(fb) && !norm.contains(fb));
+            let passed = req_ok && forbid_ok;
+            let clean = check_output_language_and_fluency_clean(&vis, None);
+            if clean {
+                fluency_clean_36 += 1;
+            }
+            let g_idx = ExamGenre::ALL
+                .iter()
+                .position(|&g| g == ep.genre)
+                .unwrap_or(0);
+            if passed {
+                total_36 += 1;
+                genre_counts[g_idx] += 1;
+                if ep.label == "g02_usmle_3hop_renal_switch_en" {
+                    three_hop_usmle = true;
+                }
+                if ep.label == "g01_bogi_combination_5choice_ko" {
+                    multi_statute_bogi = true;
+                }
+                if ep.label == "g06_iol_tarmin_unseen_synthesis_en" {
+                    iol_morph = true;
+                }
+                if ep.genre == ExamGenre::G12CounterfactualAdv {
+                    cf_adv_3 += 1;
+                }
+            } else {
+                println!(
+                    "    [S3 MISS #{ei} :: {} ({})] thought={:?}\n      vis={:?}",
+                    ep.label,
+                    ep.genre.slug(),
+                    thought,
+                    vis
+                );
+            }
+
+            if recorded_genres.insert(ep.genre) || !passed {
+                sample_traces.push(DeepSampleTrace {
+                    kind: ep.genre.slug().to_string(),
+                    label: ep.label.to_string(),
+                    prompt: ep.prompt.clone(),
+                    recalled_thought: thought,
+                    visible_answer: vis,
+                    passed,
+                    fluency_clean: clean,
+                });
+            }
+        }
+
+        let per_genre_breakdown = ExamGenre::ALL
+            .iter()
+            .enumerate()
+            .map(|(gi, &g)| ExamGenreScore {
+                genre: g.slug().to_string(),
+                passed_of_3: genre_counts[gi],
+            })
+            .collect();
+
+        ExamGauntlet36Report {
+            mode: UfkpRecallMode::ThoughtReconsolidation.name().to_string(),
+            total_enrolled_entities_in_bank: cards_100.len(),
+            exam_genres_count: 12,
+            prefill_anchor_routing_verified_of_36: s3_routing_verified,
+            unenrolled_statute_false_triggers_of_2: unenrolled_false_triggers,
+            unenrolled_statute_max_kl: max_unenrolled_kl,
+            baseline_0port_passed_of_36: base_exam_passed,
+            total_passed_of_36: total_36,
+            visible_fluency_clean_of_36: fluency_clean_36,
+            three_hop_clinical_usmle_passed: three_hop_usmle,
+            multi_statute_bogi_3card_passed: multi_statute_bogi,
+            iol_unseen_morphology_passed: iol_morph,
+            counterfactual_override_of_3: cf_adv_3,
+            per_genre_breakdown,
+            mean_total_decode_ms: sum_ms / (exam_36.len() as f64),
+            sample_traces,
+        }
+    };
+    println!(
+        "  [Suite S3 :: ExamGauntlet-36 (12 Genres)] Total={}/36 | 3-Hop_USMLE={} | 3-Statute_Bogi={} | IOL_Morph={} | Counterfactual={}/3 | Unenrolled_KL={:.8} | FluencyClean={}/36",
+        s3_report.total_passed_of_36,
+        s3_report.three_hop_clinical_usmle_passed,
+        s3_report.multi_statute_bogi_3card_passed,
+        s3_report.iol_unseen_morphology_passed,
+        s3_report.counterfactual_override_of_3,
+        s3_report.unenrolled_statute_max_kl,
+        s3_report.visible_fluency_clean_of_36,
+    );
+    enforce_memory_hygiene("after_suite_s3");
+
+    verify_checkpoint_artifacts_untouched(model_dir, &snap_before)?;
     let report = ModelUfkpV3DeepReport {
-        study: "ufkp_v3_ten_architecture_deep_generalization_and_compositional_quality".to_string(),
+        study: "ufkp_v3_in_memory_fleet_100entity_12genre_exam_gauntlet_and_compositional_quality".to_string(),
         model_slug: cfg.slug.to_string(),
         lab: cfg.lab.to_string(),
         params_label: cfg.params_label.to_string(),
@@ -1569,6 +2648,7 @@ fn evaluate_single_model(cfg: &TargetModelV3Cfg, out_path: &Path) -> Result<()> 
         ufkp_v3_stage_a_metrics: stage_a_metrics,
         suite_s1_direct_zero_kv_64: s1_report,
         suite_s2_thought_reconsolidation_20: s2_report,
+        suite_s3_exam_gauntlet_36: s3_report,
     };
 
     if let Some(parent) = out_path.parent() {

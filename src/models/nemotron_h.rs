@@ -2373,6 +2373,11 @@ impl NemotronHModel {
 
         let mut cache_idx = 0usize;
         for abs in layer_range.clone() {
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(abs, &h)
+            {
+                h = port_h;
+            }
             let layer = &self.layers[abs];
             let block_type = self.block_types[abs];
             if block_type.needs_cache() {
@@ -2719,6 +2724,9 @@ impl NemotronHModel {
         if crate::special::external_engram::is_external_engram_active() {
             crate::special::external_engram::observe_gemma4_forward_tokens(inputs);
         }
+        if crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active() {
+            crate::special::gemma4_12b_ngram_lora_port::observe_gemma4_port_tokens(inputs);
+        }
         let h = self.embeddings.forward(inputs);
         self.forward_layer_stack(h, caches)
     }
@@ -2789,6 +2797,9 @@ impl NemotronHModel {
     ) -> UniquePtr<MlxArray> {
         if crate::special::external_engram::is_external_engram_active() {
             crate::special::external_engram::observe_gemma4_forward_tokens(inputs);
+        }
+        if crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active() {
+            crate::special::gemma4_12b_ngram_lora_port::observe_gemma4_port_tokens(inputs);
         }
         let h = self.embeddings.forward(inputs);
         let h = self.hidden_layer_stack(h, caches);
@@ -2958,6 +2969,13 @@ impl NemotronHModel {
             } else {
                 None
             };
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                    layer_num, &h,
+                )
+            {
+                h = port_h;
+            }
 
             if block_type.needs_cache() {
                 let cache_entry = &mut caches[cache_idx];
@@ -3038,7 +3056,56 @@ impl NemotronHModel {
             );
         }
 
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                self.layers.len(),
+                &h,
+            )
+        {
+            h = port_h;
+        }
         self.norm_f.forward(&h)
+    }
+
+    pub fn forward_prefix_frozen(
+        &self,
+        input_ids: &MlxArray,
+        end_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let end = end_layer.min(self.layers.len());
+        let mut caches: Vec<NemotronLayerCache> = (0..end)
+            .filter_map(|i| self.make_layer_cache(i))
+            .collect();
+        let h = self.forward_stage(input_ids, 0..end, true, false, &mut caches);
+        mlxcel_core::eval(&h);
+        h
+    }
+
+    pub fn forward_suffix_normed(
+        &self,
+        h_prefix: &MlxArray,
+        start_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let start = start_layer.min(self.layers.len());
+        let n = self.layers.len();
+        let mut caches: Vec<NemotronLayerCache> = (start..n)
+            .filter_map(|i| self.make_layer_cache(i))
+            .collect();
+        let mut h = if start < n {
+            self.forward_stage(h_prefix, start..n, false, false, &mut caches)
+        } else {
+            mlxcel_core::copy(h_prefix)
+        };
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(n, &h)
+        {
+            h = port_h;
+        }
+        self.norm_f.forward(&h)
+    }
+
+    pub fn logits_from_normed(&self, normed_h: &MlxArray) -> UniquePtr<MlxArray> {
+        self.lm_head.forward(normed_h)
     }
 
     pub fn load(model_path: &str) -> Result<(Self, NemotronHConfig), Box<dyn std::error::Error>> {

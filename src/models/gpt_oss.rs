@@ -1113,6 +1113,9 @@ impl GptOssModel {
         if crate::special::external_engram::is_external_engram_active() {
             crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
         }
+        if crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active() {
+            crate::special::gemma4_12b_ngram_lora_port::observe_gemma4_port_tokens(input_ids);
+        }
         let shape = mlxcel_core::array_shape(input_ids);
         let seq_len = shape[1];
 
@@ -1227,6 +1230,11 @@ impl GptOssModel {
                 }
             }
         }
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(n_layers, &h)
+        {
+            h = port_h;
+        }
 
         if crate::special::layer_embed::is_active() {
             let norm_all = self.norm.forward(&h);
@@ -1270,6 +1278,153 @@ impl GptOssModel {
         match &self.lm_head {
             Some(head) => head.forward(&h),
             None => self.embed_tokens.as_linear(&h),
+        }
+    }
+
+    pub fn forward_prefix_frozen(
+        &self,
+        input_ids: &MlxArray,
+        end_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let end = end_layer.min(self.layers.len());
+        let modes = KvCacheLayerModes::new();
+        let mut caches = modes.build_layer_state(&self.layer_kinds());
+        let mut h = self.embed_tokens.forward(input_ids);
+        let shape = mlxcel_core::array_shape(&h);
+        let seq_len = shape[1];
+        let batch = shape[0];
+        let act_dt = mlxcel_core::array_dtype(&h);
+        let full_mask = (seq_len > 1)
+            .then(|| {
+                self.layer_types
+                    .iter()
+                    .position(|t| t == "full_attention")
+                    .and_then(|li| {
+                        prefill_causal_mask(
+                            seq_len,
+                            0,
+                            batch,
+                            self.layers[li].self_attn.prefill_attention(),
+                            act_dt,
+                        )
+                    })
+            })
+            .flatten();
+        let sliding_mask = (seq_len > 1)
+            .then(|| {
+                self.layer_types
+                    .iter()
+                    .position(|t| t == "sliding_attention")
+                    .and_then(|li| {
+                        prefill_sliding_window_mask(
+                            seq_len,
+                            0,
+                            self.sliding_window,
+                            batch,
+                            self.layers[li].self_attn.prefill_attention(),
+                            act_dt,
+                            SlidingPrefillKeys::Rotating,
+                        )
+                    })
+            })
+            .flatten();
+        for i in 0..end {
+            let mask = if self.layer_types[i] == "full_attention" {
+                full_mask.as_deref()
+            } else {
+                sliding_mask.as_deref()
+            };
+            h = self.layers[i].forward_at_layer(
+                Some(i),
+                &h,
+                layer_state_as_interface(&mut caches[i]),
+                mask,
+            );
+        }
+        mlxcel_core::eval(&h);
+        h
+    }
+
+    pub fn forward_suffix_normed(
+        &self,
+        h_prefix: &MlxArray,
+        start_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let start = start_layer.min(self.layers.len());
+        let modes = KvCacheLayerModes::new();
+        let mut caches = modes.build_layer_state(&self.layer_kinds());
+        let mut h = mlxcel_core::copy(h_prefix);
+        let shape = mlxcel_core::array_shape(&h);
+        let seq_len = shape[1];
+        let batch = shape[0];
+        let act_dt = mlxcel_core::array_dtype(&h);
+        let full_mask = (seq_len > 1)
+            .then(|| {
+                self.layer_types
+                    .iter()
+                    .position(|t| t == "full_attention")
+                    .and_then(|li| {
+                        prefill_causal_mask(
+                            seq_len,
+                            0,
+                            batch,
+                            self.layers[li].self_attn.prefill_attention(),
+                            act_dt,
+                        )
+                    })
+            })
+            .flatten();
+        let sliding_mask = (seq_len > 1)
+            .then(|| {
+                self.layer_types
+                    .iter()
+                    .position(|t| t == "sliding_attention")
+                    .and_then(|li| {
+                        prefill_sliding_window_mask(
+                            seq_len,
+                            0,
+                            self.sliding_window,
+                            batch,
+                            self.layers[li].self_attn.prefill_attention(),
+                            act_dt,
+                            SlidingPrefillKeys::Rotating,
+                        )
+                    })
+            })
+            .flatten();
+        for i in start..self.layers.len() {
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(i, &h)
+            {
+                h = port_h;
+            }
+            let mask = if self.layer_types[i] == "full_attention" {
+                full_mask.as_deref()
+            } else {
+                sliding_mask.as_deref()
+            };
+            h = self.layers[i].forward_at_layer(
+                Some(i),
+                &h,
+                layer_state_as_interface(&mut caches[i]),
+                mask,
+            );
+        }
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                self.layers.len(),
+                &h,
+            )
+        {
+            h = port_h;
+        }
+        self.norm.forward(&h)
+    }
+
+    pub fn logits_from_normed(&self, normed_h: &MlxArray) -> UniquePtr<MlxArray> {
+        match &self.lm_head {
+            Some(head) => head.forward(normed_h),
+            None => self.embed_tokens.as_linear(normed_h),
         }
     }
 
@@ -1608,6 +1763,10 @@ pub struct GptOssWrapper {
 }
 
 impl GptOssWrapper {
+    pub fn inner_text_model(&self) -> &GptOssModel {
+        &self.model
+    }
+
     pub fn new(model: GptOssModel) -> Self {
         let kv_cache_layer_modes = KvCacheLayerModes::new();
         let fallback = RefCell::new(kv_cache_layer_modes.build_layer_state(&model.layer_kinds()));

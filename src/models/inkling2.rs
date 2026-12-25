@@ -400,11 +400,52 @@ impl Inkling2Model {
         let mut blocks = copy_all(blocks_prefix);
         let start = split_visit.min(self.layer_indices.len());
         for (visit, &index) in self.layer_indices.iter().enumerate().skip(start) {
+            if let Some(port_x) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(visit, &x)
+            {
+                x = port_x;
+            }
             let mut visit_rows: Vec<&mut InklingLayerCache> = vec![&mut caches[visit]];
             x = self.layers[index].forward(&x, &mut blocks, &mut visit_rows, None);
         }
         let out = self.final_input.forward(&blocks, &x);
-        mlxcel_core::squeeze_axis(&mlxcel_core::utils::slice_axis(&out, -2, 0, 1), -2)
+        let mut out =
+            mlxcel_core::squeeze_axis(&mlxcel_core::utils::slice_axis(&out, -2, 0, 1), -2);
+        if let Some(port_out) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                self.layer_indices.len(),
+                &out,
+            )
+        {
+            out = port_out;
+        }
+        out
+    }
+
+    /// Evaluates terminal `RMSNorm` only (used by white-box `gamma_eff` readout calibration).
+    pub fn norm_only(&self, pre_norm_h: &MlxArray) -> UniquePtr<MlxArray> {
+        self.norm.forward(pre_norm_h)
+    }
+
+    /// Projects pre-norm `[1, N_sup, H]` hidden rows through `norm` + `head` WITHOUT `30 * tanh(z / 30)` softcap.
+    pub fn raw_logits_from_pre_norm_unsoftcapped(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
+        let text = &self.config.text_config;
+        let h = self.norm.forward(hidden);
+        let h = mlxcel_core::astype(
+            &mlxcel_core::astype(&h, mlxcel_core::array_dtype(&self.embed_norm.weight)),
+            dtype::FLOAT32,
+        );
+        let _rows = self.row_invariant_scope(&mlxcel_core::array_shape(&h));
+        let logits = match &self.head {
+            Head::Dense(weight) => row_invariant::dense(&h, weight),
+            Head::Quantized(head) => row_invariant::per_row(&h, |h| head.forward(h)),
+        };
+        let width = text.logits_width() as i32;
+        if *mlxcel_core::array_shape(&logits).last().unwrap_or(&0) > width {
+            mlxcel_core::utils::slice_axis(&logits, -1, 0, width)
+        } else {
+            logits
+        }
     }
 
     /// Projects pre-norm `[1, N_sup, H]` hidden rows through `norm` + `head` + softcap.
@@ -535,6 +576,11 @@ impl Inkling2Model {
             {
                 x = ext_x;
             }
+            if let Some(port_x) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(visit, &x)
+            {
+                x = port_x;
+            }
             capture(visit, &x);
             let _layer_guard = crate::special::rank2_adapter::enter_layer_visit(
                 visit,
@@ -552,8 +598,14 @@ impl Inkling2Model {
             }
         }
         let out = self.final_input.forward(&blocks, &x);
-        let out = mlxcel_core::squeeze_axis(&mlxcel_core::utils::slice_axis(&out, -2, 0, 1), -2);
+        let mut out =
+            mlxcel_core::squeeze_axis(&mlxcel_core::utils::slice_axis(&out, -2, 0, 1), -2);
         let visits = self.layer_indices.len();
+        if let Some(port_out) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(visits, &out)
+        {
+            out = port_out;
+        }
         if capture_ids.contains(&visits) {
             let normalized =
                 mlxcel_core::astype(&self.norm.forward(&out), mlxcel_core::array_dtype(&x));
@@ -633,6 +685,9 @@ impl Inkling2Model {
     ) -> UniquePtr<MlxArray> {
         if crate::special::external_engram::is_external_engram_active() {
             crate::special::external_engram::observe_gemma4_forward_tokens(input);
+        }
+        if crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active() {
+            crate::special::gemma4_12b_ngram_lora_port::observe_gemma4_port_tokens(input);
         }
         let embeddings = self.normalized_input_embeddings(input);
         self.logits(&embeddings, caches, last_pos)

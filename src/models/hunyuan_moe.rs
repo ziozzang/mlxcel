@@ -1212,6 +1212,9 @@ impl HunyuanMoeModel {
         if crate::special::external_engram::is_external_engram_active() {
             crate::special::external_engram::observe_gemma4_forward_tokens(input_ids);
         }
+        if crate::special::gemma4_12b_ngram_lora_port::is_ngram_lora_port_active() {
+            crate::special::gemma4_12b_ngram_lora_port::observe_gemma4_port_tokens(input_ids);
+        }
         let mut h = self.embed_tokens.forward(input_ids);
 
         let mask = mask.map(mlxcel_core::copy);
@@ -1220,6 +1223,11 @@ impl HunyuanMoeModel {
         let mut shared_kv: Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> = None;
 
         for (i, layer) in self.layers.iter().enumerate() {
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(i, &h)
+            {
+                h = port_h;
+            }
             // Determine if we should use shared KV
             let use_shared = self.use_cla && (i % self.cla_share_factor) != 0;
 
@@ -1241,6 +1249,14 @@ impl HunyuanMoeModel {
                 shared_kv = Some((k, v));
             }
         }
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                self.layers.len(),
+                &h,
+            )
+        {
+            h = port_h;
+        }
 
         let h = mlxcel_core::generate::select_row(h, row);
 
@@ -1257,6 +1273,93 @@ impl HunyuanMoeModel {
 
     pub fn make_caches(&self) -> Vec<KVCache> {
         (0..self.layers.len()).map(|_| KVCache::new()).collect()
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn forward_prefix_frozen(
+        &self,
+        input_ids: &MlxArray,
+        end_layer: usize,
+    ) -> (
+        UniquePtr<MlxArray>,
+        Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+    ) {
+        let end = end_layer.min(self.layers.len());
+        let mut caches = self.make_caches();
+        let mut h = self.embed_tokens.forward(input_ids);
+        let mut shared_kv: Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> = None;
+        for i in 0..end {
+            let use_shared = self.use_cla && (i % self.cla_share_factor) != 0;
+            let kv_ref = if use_shared {
+                shared_kv
+                    .as_ref()
+                    .and_then(|(k, v)| Some((k.as_ref()?, v.as_ref()?)))
+            } else {
+                None
+            };
+            let (new_h, kv_out) = self.layers[i].forward(i, &h, &mut caches[i], None, kv_ref);
+            h = new_h;
+            if let Some((k, v)) = kv_out {
+                mlxcel_core::eval(&k);
+                mlxcel_core::eval(&v);
+                shared_kv = Some((k, v));
+            }
+        }
+        mlxcel_core::eval(&h);
+        (h, shared_kv)
+    }
+
+    pub fn forward_suffix_normed(
+        &self,
+        h_prefix: &MlxArray,
+        shared_kv_prefix: Option<(&MlxArray, &MlxArray)>,
+        start_layer: usize,
+    ) -> UniquePtr<MlxArray> {
+        let start = start_layer.min(self.layers.len());
+        let mut caches = self.make_caches();
+        let mut h = mlxcel_core::copy(h_prefix);
+        let mut shared_kv: Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> =
+            shared_kv_prefix.map(|(k, v)| (mlxcel_core::copy(k), mlxcel_core::copy(v)));
+        for i in start..self.layers.len() {
+            if let Some(port_h) =
+                crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(i, &h)
+            {
+                h = port_h;
+            }
+            let use_shared = self.use_cla && (i % self.cla_share_factor) != 0;
+            let kv_ref = if use_shared {
+                shared_kv
+                    .as_ref()
+                    .and_then(|(k, v)| Some((k.as_ref()?, v.as_ref()?)))
+            } else {
+                None
+            };
+            let (new_h, kv_out) = self.layers[i].forward(i, &h, &mut caches[i], None, kv_ref);
+            h = new_h;
+            if let Some((k, v)) = kv_out {
+                shared_kv = Some((k, v));
+            }
+        }
+        if let Some(port_h) =
+            crate::special::gemma4_12b_ngram_lora_port::maybe_apply_ngram_lora_port(
+                self.layers.len(),
+                &h,
+            )
+        {
+            h = port_h;
+        }
+        self.norm.forward(&h)
+    }
+
+    pub fn logits_from_normed(&self, normed_h: &MlxArray) -> UniquePtr<MlxArray> {
+        if let Some(head) = &self.lm_head {
+            head.forward(normed_h)
+        } else {
+            self.embed_tokens.as_linear(normed_h)
+        }
     }
 
     pub fn forward_batched_impl(
