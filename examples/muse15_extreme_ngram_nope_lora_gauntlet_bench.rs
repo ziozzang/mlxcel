@@ -295,7 +295,7 @@ const MUSE_CONFIGS: &[MuseApexModelCfg] = &[
         hyperfocus_primary_st: "~/special_adapters/r3bos_muse15_cog_focus_concentration.safetensors",
         hyperfocus_secondary_st: "~/special_adapters/r3bos_muse15_neuro_systemizing_precision.safetensors",
         hyperfocus_core_range: (26, 45),
-        hyperfocus_gamma: 0.045,
+        hyperfocus_gamma: 0.010,
     },
     MuseApexModelCfg {
         slug: "muse_glimmer_1_5_30b_nvfp4",
@@ -312,7 +312,7 @@ const MUSE_CONFIGS: &[MuseApexModelCfg] = &[
         hyperfocus_primary_st: "~/special_adapters/r3bos_muse15_cog_focus_concentration.safetensors",
         hyperfocus_secondary_st: "~/special_adapters/r3bos_muse15_neuro_systemizing_precision.safetensors",
         hyperfocus_core_range: (26, 45),
-        hyperfocus_gamma: 0.045,
+        hyperfocus_gamma: 0.010,
     },
     MuseApexModelCfg {
         slug: "muse_glimmer_30b",
@@ -4999,6 +4999,7 @@ fn is_quantitative_or_cipher_prompt(p: &str) -> bool {
         || low.contains("json object")
         || low.contains("<보기>")
         || low.contains("trace the clinical pathway")
+        || low.contains("simultaneously audit ")
     {
         return false;
     }
@@ -5906,7 +5907,7 @@ fn evaluate_muse_7axis_arm(
         for (i, pr) in x2_16.iter().enumerate() {
             let (ok, _, _, tr) = score_probe(
                 pr,
-                320,
+                560,
                 &mut sum_ms,
                 &mut tot_inline,
                 &mut tot_py,
@@ -5936,7 +5937,7 @@ fn evaluate_muse_7axis_arm(
         for (i, pr) in x3_16.iter().enumerate() {
             let (ok, _, _, tr) = score_probe(
                 pr,
-                360,
+                560,
                 &mut sum_ms,
                 &mut tot_inline,
                 &mut tot_py,
@@ -5973,7 +5974,7 @@ fn evaluate_muse_7axis_arm(
         for (i, pr) in x4_16.iter().enumerate() {
             let (ok, _, _, tr) = score_probe(
                 pr,
-                340,
+                540,
                 &mut sum_ms,
                 &mut tot_inline,
                 &mut tot_py,
@@ -6003,7 +6004,7 @@ fn evaluate_muse_7axis_arm(
         for (i, pr) in x5_16.iter().enumerate() {
             let (ok, strict_j, valid_j, tr) = score_probe(
                 pr,
-                280,
+                480,
                 &mut sum_ms,
                 &mut tot_inline,
                 &mut tot_py,
@@ -7352,9 +7353,9 @@ fn run_muse15_extreme_gauntlet(
     let mut nope_orig_indices = Vec::new();
     let mut nope_only_targets = Vec::new();
     for (ti, t) in all_targets.iter().enumerate() {
-        if parse_layer_and_module_kind(&t.prefix)
-            .is_some_and(|(l, _)| cfg.global_nope_hub_lora_layers.contains(&l))
-        {
+        if parse_layer_and_module_kind(&t.prefix).is_some_and(|(l, _)| {
+            cfg.global_nope_hub_lora_layers.contains(&l) && l + 1 < cfg.num_layers
+        }) {
             nope_orig_indices.push(ti);
             nope_only_targets.push(t.clone());
         }
@@ -7369,7 +7370,7 @@ fn run_muse15_extreme_gauntlet(
             false,
             &pos_probes,
             &nb_probes,
-            20,
+            16,
             None,
             20261225,
         )?;
@@ -8123,9 +8124,9 @@ fn patch_arm3_in_place_muse15_gauntlet(
     let mut nope_orig_indices = Vec::new();
     let mut nope_only_targets = Vec::new();
     for (ti, t) in all_targets.iter().enumerate() {
-        if parse_layer_and_module_kind(&t.prefix)
-            .is_some_and(|(l, _)| cfg.global_nope_hub_lora_layers.contains(&l))
-        {
+        if parse_layer_and_module_kind(&t.prefix).is_some_and(|(l, _)| {
+            cfg.global_nope_hub_lora_layers.contains(&l) && l + 1 < cfg.num_layers
+        }) {
             nope_orig_indices.push(ti);
             nope_only_targets.push(t.clone());
         }
@@ -8140,7 +8141,7 @@ fn patch_arm3_in_place_muse15_gauntlet(
             false,
             &pos_probes,
             &nb_probes,
-            20,
+            16,
             None,
             20261225,
         )?;
