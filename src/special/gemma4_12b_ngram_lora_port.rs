@@ -746,6 +746,27 @@ pub fn maybe_apply_ngram_lora_port_delta_with_scale_ref(
     h: &MlxArray,
     scale_ref: &MlxArray,
 ) -> Option<UniquePtr<MlxArray>> {
+    let res_cls =
+        super::whitebox_cls_kv_harvester::maybe_apply_residual_cls_lora_delta(layer_idx, h);
+    let port_delta = maybe_apply_ngram_lora_port_delta_inner(layer_idx, h, scale_ref);
+    match (res_cls, port_delta) {
+        (None, d) => d,
+        (Some(r), None) => Some(mlxcel_core::astype(&r, mlxcel_core::array_dtype(scale_ref))),
+        (Some(r), Some(p)) => {
+            let sum = mlxcel_core::add(
+                &mlxcel_core::astype(&r, dtype::FLOAT32),
+                &mlxcel_core::astype(&p, dtype::FLOAT32),
+            );
+            Some(mlxcel_core::astype(&sum, mlxcel_core::array_dtype(scale_ref)))
+        }
+    }
+}
+
+fn maybe_apply_ngram_lora_port_delta_inner(
+    layer_idx: usize,
+    h: &MlxArray,
+    scale_ref: &MlxArray,
+) -> Option<UniquePtr<MlxArray>> {
     if super::universal_zero_retrain_ngram_port::is_universal_zero_retrain_port_active() {
         if let Some(d) = super::universal_zero_retrain_ngram_port::maybe_apply_universal_zero_retrain_port_delta(
             layer_idx, h, scale_ref,

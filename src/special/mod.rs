@@ -43,14 +43,15 @@ pub mod thought_boundary_drafter;
 pub mod ttl_ontology_engram;
 pub mod universal_reflex_lora;
 pub mod universal_zero_retrain_ngram_port;
-pub mod virtual_python_vm;
 pub mod rank2_adapter;
 pub mod registry;
 pub mod routes;
 pub mod scanner;
 pub mod stats;
 pub mod virtual_engram;
+pub mod virtual_python_vm;
 pub mod vision_tap;
+pub mod whitebox_cls_kv_harvester;
 
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};

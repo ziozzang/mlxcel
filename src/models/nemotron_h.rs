@@ -1375,6 +1375,36 @@ impl NemotronHMoEGate {
     /// Used by: [`Self::forward`] and the MTP verify block, which forms the
     /// gate product itself (`nemotron_h_mtp_block_verify`).
     fn select(&self, gates: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        if crate::special::ple_trainer::is_autograd_active()
+            || mlxcel_core::runtime_lora::is_traced_vjp_active()
+        {
+            let orig_scores =
+                mlxcel_core::sigmoid(&mlxcel_core::astype(gates, mlxcel_core::dtype::FLOAT32));
+            let biased = mlxcel_core::add(
+                &orig_scores,
+                &mlxcel_core::astype(&self.e_score_correction_bias, mlxcel_core::dtype::FLOAT32),
+            );
+            let neg_biased = mlxcel_core::negative(&biased);
+            let full_idx = mlxcel_core::stop_gradient(&mlxcel_core::argpartition(
+                &neg_biased,
+                (self.top_k as i32) - 1,
+                -1,
+            ));
+            let n_rows = mlxcel_core::array_shape(&full_idx)[0];
+            let k_i32 = self.top_k as i32;
+            let topk_indices = mlxcel_core::slice(&full_idx, &[0, 0], &[n_rows, k_i32]);
+            let mut topk_scores = mlxcel_core::take_along_axis(&orig_scores, &topk_indices, -1);
+            if self.top_k > 1 && self.norm_topk_prob {
+                let denom = mlxcel_core::add(
+                    &mlxcel_core::sum_axis(&topk_scores, -1, true),
+                    &mlxcel_core::from_slice_f32(&[1e-20], &[1]),
+                );
+                topk_scores = mlxcel_core::divide(&topk_scores, &denom);
+            }
+            topk_scores = mlxcel_core::multiply_scalar(&topk_scores, self.routed_scaling_factor);
+            return (topk_indices, topk_scores);
+        }
+
         // Use fused C++ gate function (matches Python @mx.compile group_expert_select)
         let mut indices = mlxcel_core::UniquePtr::null();
         let mut scores = mlxcel_core::UniquePtr::null();
