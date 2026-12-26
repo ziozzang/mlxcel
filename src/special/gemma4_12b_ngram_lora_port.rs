@@ -48,6 +48,7 @@ static NGRAM_LORA_PORT_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub fn is_ngram_lora_port_active() -> bool {
     NGRAM_LORA_PORT_ACTIVE.load(Ordering::Relaxed)
         || super::universal_zero_retrain_ngram_port::is_universal_zero_retrain_port_active()
+        || super::universal_cross_lingual_ngram::is_universal_cross_lingual_port_active()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -648,6 +649,7 @@ pub unsafe fn enter_inference_port_scope(
 
 pub fn reset_inference_port_turn() {
     super::universal_zero_retrain_ngram_port::reset_universal_zero_retrain_turn();
+    super::universal_cross_lingual_ngram::reset_universal_cross_lingual_turn();
     PORT_CTX.with(|c| {
         if let Some(ctx) = c.borrow_mut().as_mut() {
             ctx.rolling_turn_tokens.clear();
@@ -660,6 +662,9 @@ pub fn reset_inference_port_turn() {
 
 /// Called at the top of `Gemma4TextModel` / `MuseGlimmerTextModel` / `Qwen35Model` during live prefill / decode.
 pub fn observe_gemma4_port_tokens(input_ids: &MlxArray) {
+    if super::universal_cross_lingual_ngram::is_universal_cross_lingual_port_active() {
+        super::universal_cross_lingual_ngram::observe_cross_lingual_port_tokens(input_ids);
+    }
     if super::universal_zero_retrain_ngram_port::is_universal_zero_retrain_port_active() {
         super::universal_zero_retrain_ngram_port::observe_universal_port_tokens(input_ids);
     }
@@ -767,6 +772,20 @@ fn maybe_apply_ngram_lora_port_delta_inner(
     h: &MlxArray,
     scale_ref: &MlxArray,
 ) -> Option<UniquePtr<MlxArray>> {
+    if super::universal_cross_lingual_ngram::is_universal_cross_lingual_port_active() {
+        if let Some(d) =
+            super::universal_cross_lingual_ngram::maybe_apply_cross_lingual_port_delta(
+                layer_idx, h, scale_ref,
+            )
+        {
+            return Some(d);
+        }
+        if !super::universal_zero_retrain_ngram_port::is_universal_zero_retrain_port_active()
+            && !NGRAM_LORA_PORT_ACTIVE.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+    }
     if super::universal_zero_retrain_ngram_port::is_universal_zero_retrain_port_active() {
         if let Some(d) = super::universal_zero_retrain_ngram_port::maybe_apply_universal_zero_retrain_port_delta(
             layer_idx, h, scale_ref,

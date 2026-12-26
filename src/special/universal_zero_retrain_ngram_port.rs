@@ -1375,7 +1375,7 @@ pub fn observe_universal_port_tokens(input_ids: &MlxArray) {
     });
 }
 
-fn rms_norm_pure_2d(x_2d: &MlxArray) -> UniquePtr<MlxArray> {
+pub(crate) fn rms_norm_pure_2d(x_2d: &MlxArray) -> UniquePtr<MlxArray> {
     let ms = mlxcel_core::mean_axis(&mlxcel_core::square(x_2d), -1, true);
     let eps = mlxcel_core::from_slice_f32(&[1e-6], &[1]);
     mlxcel_core::divide(x_2d, &mlxcel_core::sqrt(&mlxcel_core::add(&ms, &eps)))
@@ -1387,7 +1387,7 @@ fn softplus_scalar(x: &MlxArray) -> UniquePtr<MlxArray> {
 }
 
 /// Computes the neural `UFKP-v3` semantic + wrap-free Gaussian positional attention distribution `alpha` (`[N_act, S]`).
-fn compute_ufkp_alpha_2d(
+pub(crate) fn compute_ufkp_alpha_2d(
     theta: &MlxArray,
     layout: &UfkpPortLayout,
     pl: &UfkpLayerOffsets,
@@ -1428,7 +1428,7 @@ fn compute_ufkp_alpha_2d(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_ufkp_rows_delta_2d(
+pub(crate) fn compute_ufkp_rows_delta_2d(
     theta: &MlxArray,
     layout: &UfkpPortLayout,
     pl: &UfkpLayerOffsets,
@@ -1541,7 +1541,7 @@ fn compute_ufkp_rows_delta_2d(
 /// At the Pre-Final-Norm Terminal Tap (`is_top_tap == true`), cancels `90%` of the base `<|im_end|>`
 /// premature-stop state and injects `5.0 * s_rms * u_clean(tag_tok)` so `<think>..close` framing tags
 /// emit deterministically before `delta_h = None` releases the unmodified base model.
-fn compute_structural_token_delta_2d(
+pub(crate) fn compute_structural_token_delta_2d(
     _theta: &MlxArray,
     _layout: &UfkpPortLayout,
     _pl: &UfkpLayerOffsets,
@@ -1897,7 +1897,7 @@ fn model_has_logit_softcapping(model: &LoadedModel) -> bool {
     false
 }
 
-fn infer_universal_hidden_size(model: &LoadedModel) -> Result<usize> {
+pub fn infer_universal_hidden_size(model: &LoadedModel) -> Result<usize> {
     if let Some(w) = extract_gemma4_wrapper(model) {
         let z_in = mlxcel_core::from_slice_i32(&[0], &[1, 1]);
         let t = w.inner_text_model().precompute_trunk_for_ngram_graft(&z_in, 0);
@@ -2149,7 +2149,7 @@ fn extract_universal_final_norm_eff_gain(model: &LoadedModel, h_dim: usize) -> R
 /// Desaturates ALREADY `8`-pass de-crowded pre-norm readout vectors `u_rows_v_h` (`Theorem 14` & `16A`)
 /// below the `BF16` `30 * tanh(z / 30)` saturation ceiling (`z_sat = 103.0`) in ONE batched probe pass
 /// (`< 20 ms`, `0` redundant per-token `lm_head` sweeps!) using `1`-channel `argmin_d |gamma_eff[d]|` ballast.
-fn build_structural_desaturated_readout_map(
+pub(crate) fn build_structural_desaturated_readout_map(
     model: &LoadedModel,
     struct_uniq_ids: &[i32],
     u_rows_v_h: &MlxArray,
@@ -2527,7 +2527,7 @@ pub fn build_decrowded_prenorm_readout_rows(
 }
 
 /// Captures unit-RMS `[S_clause, H]` base hidden states at `tap_layers` for one canonical clause (`0` gradient steps).
-fn capture_clause_base_states(
+pub(crate) fn capture_clause_base_states(
     model: &LoadedModel,
     tokenizer: &MlxcelTokenizer,
     protocol: UfkpBoundaryProtocol,
@@ -2602,7 +2602,7 @@ fn capture_clause_base_states(
 }
 
 /// Symmetric per-row `INT8` quantization + exact `INT8 -> FP32` reconstruction (`1 byte/dim + f16 scale`).
-fn quantize_dequantize_int8_rows_2d(mat_2d: &MlxArray) -> (UniquePtr<MlxArray>, usize) {
+pub(crate) fn quantize_dequantize_int8_rows_2d(mat_2d: &MlxArray) -> (UniquePtr<MlxArray>, usize) {
     mlxcel_core::eval(mat_2d);
     let sh = mlxcel_core::array_shape(mat_2d);
     let rows = sh[0] as usize;
