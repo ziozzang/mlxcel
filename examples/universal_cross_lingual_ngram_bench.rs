@@ -601,7 +601,7 @@ fn decode_universal_turn(
         });
     }
 
-    let max_thought_tokens = if enable_cot_vm_relay { 320usize } else { 220usize };
+    let max_thought_tokens = if enable_cot_vm_relay { 360usize } else { 260usize };
     let hard_cap = max_thought_tokens + max_visible_tokens + 40;
     let mut tok = sample_last(&lg, &[]);
     let mut out_u32 = Vec::with_capacity(hard_cap);
@@ -1670,6 +1670,7 @@ struct SuiteX1CrossLingualRecallReport {
     blacklisted_background_sink_channels: usize,
     calibrated_tau_glob_iso: f32,
     calibrated_tau_glob_sib: f32,
+    calibrated_tau_row_z_iso: f32,
     calibrated_tau_fused_iso: f32,
     calibrated_tau_bootstrap_quarantine: f32,
     mean_simhash_lsh_candidate_reduction_ratio: f64,
@@ -1714,6 +1715,16 @@ struct SuiteX2SiblingsDecoysLocalityReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct SuiteX3CompositionalProbeDiag {
+    label: String,
+    lang: String,
+    recalled_slots: Vec<usize>,
+    both_slots_retrieved: bool,
+    json_valid: bool,
+    math_exact: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct SuiteX3HaystackSweepReceipt {
     target_haystack_tokens: usize,
     actual_haystack_tokens: usize,
@@ -1725,7 +1736,11 @@ struct SuiteX3HaystackSweepReceipt {
     consolidated_xl_ufkp_v4_bank_bytes: usize,
     document_kv_tokens_retained_after_wipe: usize,
     foreign_single_entity_recall_of_12: usize,
+    two_entity_both_slots_retrieved_of_4: usize,
+    two_entity_json_valid_of_4: usize,
+    two_entity_math_exact_of_4: usize,
     two_entity_compositional_json_valid_and_exact_of_4: usize,
+    two_entity_compositional_probes: Vec<SuiteX3CompositionalProbeDiag>,
     total_foreign_post_wipe_exact_of_16: usize,
     accuracy_pct: f64,
 }
@@ -2332,6 +2347,7 @@ fn run_xl_ufkp_v4_study_for_model(spec: &XlTargetModelSpec) -> Result<ModelXlUfk
         blacklisted_background_sink_channels: t1_ref.blacklisted_sink_channels_count,
         calibrated_tau_glob_iso: t1_ref.tau_glob_iso,
         calibrated_tau_glob_sib: t1_ref.tau_glob_sib,
+        calibrated_tau_row_z_iso: t1_ref.tau_row_z_iso,
         calibrated_tau_fused_iso: t1_ref.tau_fused_iso,
         calibrated_tau_bootstrap_quarantine: t1_ref.tau_bootstrap_quarantine,
         mean_simhash_lsh_candidate_reduction_ratio: mean_lsh_red,
@@ -2413,7 +2429,7 @@ fn run_xl_ufkp_v4_study_for_model(spec: &XlTargetModelSpec) -> Result<ModelXlUfk
             true,
             false,
             sp.prompt,
-            110,
+            150,
         )?;
         let tel = last_xl_ufkp_v4_turn_telemetry();
         if tel.final_active_queue.first() == Some(&sp.expected_slot) {
@@ -2685,6 +2701,10 @@ fn run_xl_ufkp_v4_study_for_model(spec: &XlTargetModelSpec) -> Result<ModelXlUfk
 
         let mut single_12_ok = 0usize;
         let mut json_4_ok = 0usize;
+        let mut comp_both_slots_4 = 0usize;
+        let mut comp_json_valid_4 = 0usize;
+        let mut comp_math_exact_4 = 0usize;
+        let mut comp_probe_diags: Vec<SuiteX3CompositionalProbeDiag> = Vec::with_capacity(4);
         {
             let _g = unsafe {
                 enter_frozen_xl_ufkp_v4_scope(
@@ -2698,8 +2718,6 @@ fn run_xl_ufkp_v4_study_for_model(spec: &XlTargetModelSpec) -> Result<ModelXlUfk
                 )
             };
             for pr in &x3_probes {
-                let _ = pr.label;
-                let _ = pr.lang;
                 let tr = decode_universal_turn(
                     &model,
                     &tokenizer,
@@ -2707,16 +2725,52 @@ fn run_xl_ufkp_v4_study_for_model(spec: &XlTargetModelSpec) -> Result<ModelXlUfk
                     true,
                     pr.is_two_entity_json,
                     pr.prompt,
-                    if pr.is_two_entity_json { 180 } else { 110 },
+                    if pr.is_two_entity_json { 220 } else { 150 },
                 )?;
+                let tel = last_xl_ufkp_v4_turn_telemetry();
                 if pr.is_two_entity_json {
-                    let kw_ok = check_fact_keywords(&tr.visible, pr.required_all, &[]);
-                    let serde_ok = extract_json_object_slice(&tr.visible)
+                    let both_slots_retrieved = pr.required_all.len() >= 2
+                        && pr.required_all[..2].iter().all(|&req_code| {
+                            let rc_low = req_code.to_ascii_lowercase();
+                            tel.final_active_queue.iter().any(|&s_idx| {
+                                cons_xl
+                                    .enrolled_cards
+                                    .get(s_idx)
+                                    .is_some_and(|card| {
+                                        card.source_clause
+                                            .to_ascii_lowercase()
+                                            .contains(&rc_low)
+                                    })
+                            })
+                        });
+                    let json_valid = extract_json_object_slice(&tr.visible)
                         .and_then(|js| serde_json::from_str::<serde_json::Value>(js).ok())
                         .is_some();
-                    if kw_ok && serde_ok {
+                    let math_exact = pr
+                        .required_all
+                        .last()
+                        .is_some_and(|&ans| check_fact_keywords(&tr.visible, &[ans], &[]));
+                    let kw_ok = check_fact_keywords(&tr.visible, pr.required_all, &[]);
+                    if both_slots_retrieved {
+                        comp_both_slots_4 += 1;
+                    }
+                    if json_valid {
+                        comp_json_valid_4 += 1;
+                    }
+                    if math_exact {
+                        comp_math_exact_4 += 1;
+                    }
+                    if kw_ok && json_valid {
                         json_4_ok += 1;
                     }
+                    comp_probe_diags.push(SuiteX3CompositionalProbeDiag {
+                        label: pr.label.to_string(),
+                        lang: pr.lang.to_string(),
+                        recalled_slots: tel.final_active_queue,
+                        both_slots_retrieved,
+                        json_valid,
+                        math_exact,
+                    });
                 } else if check_fact_keywords(&tr.visible, pr.required_all, &[]) {
                     single_12_ok += 1;
                 }
@@ -2724,7 +2778,7 @@ fn run_xl_ufkp_v4_study_for_model(spec: &XlTargetModelSpec) -> Result<ModelXlUfk
         }
         let tot_16 = single_12_ok + json_4_ok;
         println!(
-            "  [Suite X3 ({} tok) Results] NoiseShed={}/{} ({:.1}%) | Harvested={}/15 | Bank={} B (0 KV tok!) | SingleForeign={}/12 | 2-Entity JSON={}/4 | Total={}/16 ({:.1}%)",
+            "  [Suite X3 ({} tok) Results] NoiseShed={}/{} ({:.1}%) | Harvested={}/15 | Bank={} B (0 KV tok!) | SingleForeign={}/12 | 2-Entity JSON={}/4 (BothSlots={}/4, JsonValid={}/4, MathExact={}/4) | Total={}/16 ({:.1}%)",
             doc_ids.len(),
             noise_shed,
             spliced_noise_toks,
@@ -2733,6 +2787,9 @@ fn run_xl_ufkp_v4_study_for_model(spec: &XlTargetModelSpec) -> Result<ModelXlUfk
             cons_xl.bank_total_bytes,
             single_12_ok,
             json_4_ok,
+            comp_both_slots_4,
+            comp_json_valid_4,
+            comp_math_exact_4,
             tot_16,
             (tot_16 as f64) * 100.0 / 16.0
         );
@@ -2747,7 +2804,11 @@ fn run_xl_ufkp_v4_study_for_model(spec: &XlTargetModelSpec) -> Result<ModelXlUfk
             consolidated_xl_ufkp_v4_bank_bytes: cons_xl.bank_total_bytes,
             document_kv_tokens_retained_after_wipe: 0,
             foreign_single_entity_recall_of_12: single_12_ok,
+            two_entity_both_slots_retrieved_of_4: comp_both_slots_4,
+            two_entity_json_valid_of_4: comp_json_valid_4,
+            two_entity_math_exact_of_4: comp_math_exact_4,
             two_entity_compositional_json_valid_and_exact_of_4: json_4_ok,
+            two_entity_compositional_probes: comp_probe_diags,
             total_foreign_post_wipe_exact_of_16: tot_16,
             accuracy_pct: (tot_16 as f64) * 100.0 / 16.0,
         });
@@ -3180,7 +3241,7 @@ fn run_xl_ufkp_v4_study_for_model(spec: &XlTargetModelSpec) -> Result<ModelXlUfk
                 true,
                 false,
                 sp.prompt,
-                100,
+                150,
             )?;
             let tel = last_xl_ufkp_v4_turn_telemetry();
             (tr, tel)
