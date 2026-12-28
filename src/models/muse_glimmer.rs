@@ -286,6 +286,14 @@ impl MuseGlimmerTextModel {
         self.lm_head.forward(normed_h)
     }
 
+    /// Returns `(hidden_size, per_layer_is_global_nope)` for white-box `J_LoRA-v2` anatomy gating.
+    pub(crate) fn whitebox_anatomy(&self) -> (usize, Vec<bool>) {
+        (
+            self.hidden_size,
+            self.layers.iter().map(|l| !l.use_sliding).collect(),
+        )
+    }
+
     /// Extracts a compact `[H, V_sub]` float32 readout matrix in bounded `256`-row chunks (`< 50 MB` transient RAM).
     pub fn build_subvocab_head_weight_t(&self, subvocab_ids: &[i32]) -> UniquePtr<MlxArray> {
         let h_dim = self.hidden_size as i32;

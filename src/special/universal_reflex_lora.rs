@@ -49,13 +49,15 @@ use crate::tokenizer::MlxcelTokenizer;
 
 use super::gemma4_ngram_ple::extract_gemma4_wrapper;
 
-fn extract_gemma4_text_model(model: &LoadedModel) -> Result<(&Gemma4TextModel, Option<f32>)> {
+pub(crate) fn extract_gemma4_text_model(
+    model: &LoadedModel,
+) -> Result<(&Gemma4TextModel, Option<f32>)> {
     let w = extract_gemma4_wrapper(model)
         .ok_or_else(|| anyhow::anyhow!("LoadedModel is not a Gemma-4 variant"))?;
     Ok((w.inner_text_model(), w.final_logit_softcapping()))
 }
 
-fn extract_qwen35_text_model(model: &LoadedModel) -> Option<&crate::models::Qwen35Model> {
+pub(crate) fn extract_qwen35_text_model(model: &LoadedModel) -> Option<&crate::models::Qwen35Model> {
     match model {
         LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => Some(m),
         LoadedModel::Qwen35VLM(v) | LoadedModel::Qwen35MoeVLM(v) => Some(&v.text_model),
@@ -782,7 +784,7 @@ pub fn encode_trajectory(
     })
 }
 
-enum UniversalPrefixSnapshot {
+pub(crate) enum UniversalPrefixSnapshot {
     DenseHidden {
         split_layer: usize,
         h_prefix: UniquePtr<MlxArray>,
@@ -800,12 +802,12 @@ enum UniversalPrefixSnapshot {
     },
 }
 
-struct ActiveSubVocabCache {
-    subvocab_ids: Vec<i32>,
-    w_sub_t: UniquePtr<MlxArray>, // `[H, V_sub]` F32
-    ctrl_sub_cols: Vec<i32>,      // indices inside `0..V_sub` for `|S_ctrl|` control tokens
-    ctrl_raw_ids: Vec<i32>,       // raw vocab IDs for `|S_ctrl|` control tokens
-    hidden_size: usize,
+pub(crate) struct ActiveSubVocabCache {
+    pub(crate) subvocab_ids: Vec<i32>,
+    pub(crate) w_sub_t: UniquePtr<MlxArray>, // `[H, V_sub]` F32
+    pub(crate) ctrl_sub_cols: Vec<i32>,      // indices inside `0..V_sub` for `|S_ctrl|` control tokens
+    pub(crate) ctrl_raw_ids: Vec<i32>,       // raw vocab IDs for `|S_ctrl|` control tokens
+    pub(crate) hidden_size: usize,
 }
 
 pub struct TrainedSparseSubVocabAdapter {
@@ -926,15 +928,15 @@ pub fn collect_control_and_concept_vocab_ids(
     set.into_iter().collect()
 }
 
-struct CachedUniversalExample {
-    snapshot: UniversalPrefixSnapshot,
-    sup_pos_arr: UniquePtr<MlxArray>,
-    tgt_col_arr: UniquePtr<MlxArray>,
-    tgt_sub_col_arr: Option<UniquePtr<MlxArray>>,
-    n_sup: i32,
+pub(crate) struct CachedUniversalExample {
+    pub(crate) snapshot: UniversalPrefixSnapshot,
+    pub(crate) sup_pos_arr: UniquePtr<MlxArray>,
+    pub(crate) tgt_col_arr: UniquePtr<MlxArray>,
+    pub(crate) tgt_sub_col_arr: Option<UniquePtr<MlxArray>>,
+    pub(crate) n_sup: i32,
 }
 
-fn build_cached_example(
+pub(crate) fn build_cached_example(
     model: &LoadedModel,
     ex: &EncodedTrajectory,
     split_layer_or_visit: usize,
@@ -2609,11 +2611,11 @@ fn capture_last_token_hidden_at_layer(
     Ok(mlxcel_core::utils::array_to_vec_f32(&last))
 }
 
-fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
 }
 
-fn normalize_f64(v: &mut [f64]) -> f64 {
+pub(crate) fn normalize_f64(v: &mut [f64]) -> f64 {
     let n = dot_f64(v, v).sqrt();
     if n > 1e-12 {
         for x in v.iter_mut() {
@@ -2624,7 +2626,7 @@ fn normalize_f64(v: &mut [f64]) -> f64 {
 }
 
 /// Modified Gram-Schmidt orthonormalization of up to `max_basis` directions in `R^D`.
-fn mgs_orthonormal_basis(vectors: &[Vec<f64>], max_basis: usize) -> Vec<Vec<f64>> {
+pub(crate) fn mgs_orthonormal_basis(vectors: &[Vec<f64>], max_basis: usize) -> Vec<Vec<f64>> {
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(max_basis);
     for raw in vectors {
         if basis.len() >= max_basis {
@@ -2644,7 +2646,7 @@ fn mgs_orthonormal_basis(vectors: &[Vec<f64>], max_basis: usize) -> Vec<Vec<f64>
     basis
 }
 
-fn project_onto_nullspace(v: &[f64], null_basis: &[Vec<f64>]) -> Vec<f64> {
+pub(crate) fn project_onto_nullspace(v: &[f64], null_basis: &[Vec<f64>]) -> Vec<f64> {
     let mut out = v.to_vec();
     for u in null_basis {
         let proj = dot_f64(&out, u);

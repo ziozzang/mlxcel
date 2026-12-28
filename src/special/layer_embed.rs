@@ -216,6 +216,93 @@ pub(crate) fn forward_tokens_only(model: &LoadedModel, tokens: &[i32]) -> Result
     Ok(())
 }
 
+/// Execute ONE single frozen forward pass (`0` VJP / `0` autograd!) capturing:
+/// 1. `last_token` FP32 hidden vector (`[H]`) for every stage (`"embed"`, `"layer_0"`, ..., `"layer_{L-1}"`, `"final_norm"`), AND
+/// 2. `last_token` FP32 full-vocabulary logits (`[V]`).
+pub(crate) fn capture_all_stages_and_last_logits_once(
+    model: &LoadedModel,
+    tokens: &[i32],
+) -> Result<(std::collections::BTreeMap<String, Vec<f32>>, Vec<f32>)> {
+    if tokens.is_empty() {
+        bail!("capture_all_stages_and_last_logits_once requires non-empty tokens");
+    }
+    model.reset_runtime_state();
+    let _guard = enter_prompt_capture(
+        true,
+        true,
+        None,
+        Vec::new(),
+        None,
+        false,
+        0,
+        None,
+        false,
+    );
+    let l = tokens.len();
+    let input_ids = mlxcel_core::from_slice_i32(tokens, &[1, l as i32]);
+    let active_schedule = super::active_layer_schedule(model.num_layers());
+    let layer_state = match active_schedule.as_deref() {
+        Some(sched) => model.make_layer_state_for_schedule(sched),
+        None => model.make_layer_state(),
+    };
+    let out = if let Some(mut layers) = layer_state {
+        let req = LayerStateForward {
+            input_ids: &input_ids,
+            input_embeddings: None,
+            mask: None,
+            last_pos: None,
+            row_last_pos: None,
+            seq_ids: None,
+        };
+        let mut slice: &mut [mlxcel_core::cache::LayerState] = &mut layers;
+        model
+            .forward_layer_state(&req, std::slice::from_mut(&mut slice))
+            .map_err(|e| anyhow::anyhow!("capture_all_stages forward_layer_state failed: {e}"))?
+    } else {
+        let mut caches = match active_schedule.as_deref() {
+            Some(sched) => (0..sched.len())
+                .map(|_| mlxcel_core::layers::KVCache::new())
+                .collect(),
+            None => model.make_caches(),
+        };
+        model.forward(&input_ids, &mut caches, None)
+    };
+
+    let sh = mlxcel_core::array_shape(&out);
+    if sh.len() != 3 || sh[1] < 1 {
+        bail!("unexpected logits shape {sh:?} in capture_all_stages_and_last_logits_once");
+    }
+    let last_t = sh[1] - 1;
+    let vocab = sh[2];
+    let last_lg = mlxcel_core::astype(
+        &mlxcel_core::reshape(
+            &mlxcel_core::slice(&out, &[0, last_t, 0], &[1, last_t + 1, vocab]),
+            &[vocab],
+        ),
+        dtype::FLOAT32,
+    );
+    mlxcel_core::eval(&last_lg);
+    let logits_vec = mlxcel_core::utils::array_to_vec_f32(&last_lg);
+
+    let (names, n_pools, h, raw, _) = finish_prompt_capture()?;
+    let mut stage_map = std::collections::BTreeMap::new();
+    if n_pools >= 1 && h > 0 {
+        // Pool 0 (`last_token`) occupies the first `names.len() * h` floats in `raw`.
+        for (si, name) in names.into_iter().enumerate() {
+            let byte_start = si * h * 4;
+            let byte_end = byte_start + h * 4;
+            if byte_end <= raw.len() {
+                let vec: Vec<f32> = raw[byte_start..byte_end]
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                stage_map.insert(name, vec);
+            }
+        }
+    }
+    Ok((stage_map, logits_vec))
+}
+
 /// Fast single-instruction check (`Ordering::Relaxed`) for normal inference paths.
 #[inline(always)]
 pub fn is_active() -> bool {

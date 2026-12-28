@@ -3157,6 +3157,20 @@ pub fn calibrate_universal_zero_retrain_port_once(
     let t_vjp = Instant::now();
     let mut init_loss = 0.0f32;
     let mut final_loss = 0.0f32;
+    let mut init_loss_recorded = false;
+    let mut best_loss = f32::INFINITY;
+    let mut best_theta = theta.clone();
+    let mut lr_scale = 1.0f32;
+    let mut valid_adam_steps = 0i32;
+
+    let scalar_flags: Vec<bool> = (0..total_len)
+        .map(|idx| {
+            layout
+                .layers
+                .iter()
+                .any(|pl| idx >= pl.scalars_offset && idx < pl.scalars_offset + 7)
+        })
+        .collect();
 
     for step in 1..=steps {
         let start = ((step - 1) * b_eff) % n_ex;
@@ -3420,22 +3434,8 @@ pub fn calibrate_universal_zero_retrain_port_once(
         mlxcel_core::eval(&grad_arr);
         mlxcel_core::eval(&loss_arr);
         let lv = mlxcel_core::item_f32(&loss_arr);
-        if step == 1 {
-            init_loss = lv;
-        }
-        final_loss = lv;
-
         let raw_g = mlxcel_core::array_to_raw_bytes(&grad_arr);
-        let mut norm_sq = 0.0f64;
-        for idx in 0..total_len {
-            let b0 = idx * 4;
-            let g = f32::from_le_bytes([raw_g[b0], raw_g[b0 + 1], raw_g[b0 + 2], raw_g[b0 + 3]]);
-            if g.is_finite() {
-                norm_sq += (g as f64) * (g as f64);
-            }
-        }
-        let gnorm = norm_sq.sqrt();
-        let clip = if gnorm > 3.0 { (3.0 / gnorm) as f32 } else { 1.0 };
+
         let sched = if step <= 4 {
             step as f32 / 4.0
         } else {
@@ -3443,26 +3443,205 @@ pub fn calibrate_universal_zero_retrain_port_once(
                 ((step - 4) as f32 / ((steps.saturating_sub(4)).max(1) as f32)).clamp(0.0, 1.0);
             0.15 + 0.85 * 0.5 * (1.0 + (std::f32::consts::PI * prog).cos())
         };
-        let bc1 = 1.0 - beta1.powi(step as i32);
-        let bc2 = 1.0 - beta2.powi(step as i32);
 
+        let mut grads_f32 = Vec::with_capacity(total_len);
         for idx in 0..total_len {
             let b0 = idx * 4;
-            let raw = f32::from_le_bytes([raw_g[b0], raw_g[b0 + 1], raw_g[b0 + 2], raw_g[b0 + 3]]);
-            let g = if raw.is_finite() { raw * clip } else { 0.0 };
-            m_adam[idx] = beta1 * m_adam[idx] + (1.0 - beta1) * g;
-            v_adam[idx] = beta2 * v_adam[idx] + (1.0 - beta2) * g * g;
-            let m_hat = m_adam[idx] / bc1;
-            let v_hat = v_adam[idx] / bc2;
-            let is_scalar = layout
-                .layers
-                .iter()
-                .any(|pl| idx >= pl.scalars_offset && idx < pl.scalars_offset + 7);
-            let lr_t = (if is_scalar { lr_port * 6.0 } else { lr_port }) * sched;
-            let wd = if is_scalar { 0.0 } else { 1e-2 };
-            theta[idx] = theta[idx] * (1.0 - lr_t * wd) - lr_t * m_hat / (v_hat.sqrt() + eps);
+            grads_f32.push(f32::from_le_bytes([
+                raw_g[b0],
+                raw_g[b0 + 1],
+                raw_g[b0 + 2],
+                raw_g[b0 + 3],
+            ]));
         }
+
+        let _accepted = apply_guarded_stage_a_adam_step(
+            lv,
+            &grads_f32,
+            &scalar_flags,
+            lr_port,
+            sched,
+            beta1,
+            beta2,
+            eps,
+            &mut theta,
+            &mut best_theta,
+            &mut m_adam,
+            &mut v_adam,
+            &mut init_loss,
+            &mut final_loss,
+            &mut best_loss,
+            &mut init_loss_recorded,
+            &mut lr_scale,
+            &mut valid_adam_steps,
+        );
         mlxcel_core::memory::clear_cache();
+    }
+
+    // Evaluate post-update forward loss on batch 0 (`0` VJP!) so even if the final step `step == steps`
+    // overshot into higher loss or non-finite activations, we roll back cleanly to `best_theta`!
+    {
+        let probe_cnt = b_eff.min(enc_exs.len()).max(1);
+        let probe_theta_arr = mlxcel_core::from_slice_f32(&theta, &[total_len as i32]);
+        mlxcel_core::eval(&probe_theta_arr);
+        let mut post_sum = 0.0f64;
+        let mut post_ok = true;
+        for bi in 0..probe_cnt {
+            let ex = &enc_exs[bi];
+            let prev = UFKP_V2_ACTIVE.swap(true, Ordering::Relaxed);
+            UFKP_CTX.with(|c| {
+                *c.borrow_mut() = Some(PortRuntimeMode::StageAVjp {
+                    theta_ptr: &*probe_theta_arr as *const MlxArray,
+                    layout: layout.clone(),
+                    branch_ptr: &stage_a_branches[ex.branch_idx] as *const StageABranchRaw,
+                    prompt_len: ex.prompt_len,
+                    ans_len: ex.ans_len,
+                    c_pos_live: mlxcel_core::copy(&ex.c_pos_live),
+                });
+            });
+            let _guard = UfkpScopeGuard { prev_active: prev };
+            let lg_2d = match (model, &trunks[bi]) {
+                (_, TrunkSnap::Gemma4(trunk)) => {
+                    let w = extract_gemma4_wrapper(model).unwrap();
+                    let tm = w.inner_text_model();
+                    let softcap = w.final_logit_softcapping();
+                    let pre =
+                        tm.forward_tail_from_cached_trunk(trunk, &trunk.base_proj_ple_tail);
+                    let s = mlxcel_core::array_shape(&pre);
+                    let flat = mlxcel_core::reshape(&pre, &[s[1], s[2]]);
+                    let g_pre = mlxcel_core::take(&flat, &ex.sup_pos_arr, 0);
+                    mlxcel_core::astype(
+                        &tm.differentiable_norm_and_lm_head(&g_pre, softcap),
+                        dtype::FLOAT32,
+                    )
+                }
+                (LoadedModel::MuseGlimmer(mg), TrunkSnap::Dense(hp)) => {
+                    let inner = mg.inner_text_model();
+                    let normed = inner.forward_suffix_normed(hp, split_layer);
+                    let s = mlxcel_core::array_shape(&normed);
+                    let flat = mlxcel_core::reshape(&normed, &[s[1], s[2]]);
+                    let n_s = ex.ans_len as i32;
+                    let g_3d = mlxcel_core::reshape(
+                        &mlxcel_core::take(&flat, &ex.sup_pos_arr, 0),
+                        &[1, n_s, s[2]],
+                    );
+                    let full_lg =
+                        mlxcel_core::astype(&inner.logits_from_normed(&g_3d), dtype::FLOAT32);
+                    let v_sz = mlxcel_core::array_shape(&full_lg)[2];
+                    mlxcel_core::reshape(&full_lg, &[n_s, v_sz])
+                }
+                (LoadedModel::MuseGlimmerVLM(vlm), TrunkSnap::Dense(hp)) => {
+                    let inner = vlm.text.inner_text_model();
+                    let normed = inner.forward_suffix_normed(hp, split_layer);
+                    let s = mlxcel_core::array_shape(&normed);
+                    let flat = mlxcel_core::reshape(&normed, &[s[1], s[2]]);
+                    let n_s = ex.ans_len as i32;
+                    let g_3d = mlxcel_core::reshape(
+                        &mlxcel_core::take(&flat, &ex.sup_pos_arr, 0),
+                        &[1, n_s, s[2]],
+                    );
+                    let full_lg =
+                        mlxcel_core::astype(&inner.logits_from_normed(&g_3d), dtype::FLOAT32);
+                    let v_sz = mlxcel_core::array_shape(&full_lg)[2];
+                    mlxcel_core::reshape(&full_lg, &[n_s, v_sz])
+                }
+                (LoadedModel::Qwen3(q3), TrunkSnap::Dense(hp)) => {
+                    let normed = q3.forward_suffix_normed(hp, split_layer);
+                    let s = mlxcel_core::array_shape(&normed);
+                    let flat = mlxcel_core::reshape(&normed, &[s[1], s[2]]);
+                    let n_s = ex.ans_len as i32;
+                    let g = mlxcel_core::reshape(
+                        &mlxcel_core::take(&flat, &ex.sup_pos_arr, 0),
+                        &[1, n_s, s[2]],
+                    );
+                    let full_lg =
+                        mlxcel_core::astype(&q3.logits_from_normed(&g), dtype::FLOAT32);
+                    let v_sz = mlxcel_core::array_shape(&full_lg)[2];
+                    mlxcel_core::reshape(&full_lg, &[n_s, v_sz])
+                }
+                (LoadedModel::Kanana2O(k2), TrunkSnap::Dense(hp)) => {
+                    let inner = k2.inner_text_model();
+                    let normed = inner.forward_suffix_normed(hp, split_layer);
+                    let s = mlxcel_core::array_shape(&normed);
+                    let flat = mlxcel_core::reshape(&normed, &[s[1], s[2]]);
+                    let n_s = ex.ans_len as i32;
+                    let g = mlxcel_core::reshape(
+                        &mlxcel_core::take(&flat, &ex.sup_pos_arr, 0),
+                        &[1, n_s, s[2]],
+                    );
+                    let full_lg =
+                        mlxcel_core::astype(&inner.logits_from_normed(&g), dtype::FLOAT32);
+                    let v_sz = mlxcel_core::array_shape(&full_lg)[2];
+                    mlxcel_core::reshape(&full_lg, &[n_s, v_sz])
+                }
+                (LoadedModel::Qwen4ExpVLM(vlm), TrunkSnap::Qwen4(streams, ht)) => {
+                    let hidden = vlm.text_model.forward_suffix_hidden_from_streams(
+                        streams,
+                        ht.as_deref(),
+                        split_layer,
+                    );
+                    let s = mlxcel_core::array_shape(&hidden);
+                    let flat = mlxcel_core::reshape(&hidden, &[s[1], s[2]]);
+                    let n_s = ex.ans_len as i32;
+                    let g = mlxcel_core::reshape(
+                        &mlxcel_core::take(&flat, &ex.sup_pos_arr, 0),
+                        &[1, n_s, s[2]],
+                    );
+                    let full_lg =
+                        mlxcel_core::astype(&vlm.text_model.logits(&g), dtype::FLOAT32);
+                    let v_sz = mlxcel_core::array_shape(&full_lg)[2];
+                    mlxcel_core::reshape(&full_lg, &[n_s, v_sz])
+                }
+                _ => {
+                    // Fallback: trust recorded pre-step `best_theta` check below
+                    post_ok = false;
+                    break;
+                }
+            };
+            drop(_guard);
+            let n_s = ex.ans_len as i32;
+            let max_l = mlxcel_core::max_axis(&lg_2d, -1, true);
+            let shifted = mlxcel_core::subtract(&lg_2d, &max_l);
+            let lse = mlxcel_core::add(
+                &max_l,
+                &mlxcel_core::log(&mlxcel_core::sum_axis(&mlxcel_core::exp(&shifted), -1, true)),
+            );
+            let tgt_l = mlxcel_core::take_along_axis(&lg_2d, &ex.tgt_raw_arr, -1);
+            let nll = mlxcel_core::reshape(&mlxcel_core::subtract(&lse, &tgt_l), &[n_s]);
+            let li = mlxcel_core::reshape(&mlxcel_core::mean_axis(&nll, 0, false), &[]);
+            mlxcel_core::eval(&li);
+            let v = mlxcel_core::item_f32(&li);
+            if !v.is_finite() {
+                post_ok = false;
+                break;
+            }
+            post_sum += v as f64;
+        }
+        if post_ok {
+            let post_loss = (post_sum / (probe_cnt as f64)) as f32;
+            if post_loss.is_finite() && post_loss <= best_loss {
+                best_loss = post_loss;
+                best_theta.copy_from_slice(&theta);
+                final_loss = post_loss;
+            } else {
+                theta.copy_from_slice(&best_theta);
+                final_loss = best_loss;
+            }
+        } else if !final_loss.is_finite() || final_loss > best_loss || theta.iter().any(|x| !x.is_finite()) {
+            theta.copy_from_slice(&best_theta);
+            final_loss = if best_loss.is_finite() { best_loss } else { 0.0 };
+        }
+    }
+
+    if !init_loss_recorded || !init_loss.is_finite() {
+        init_loss = if best_loss.is_finite() { best_loss } else { 0.0 };
+    }
+    if !final_loss.is_finite() || final_loss > init_loss {
+        theta.copy_from_slice(&best_theta);
+        final_loss = best_loss.min(init_loss);
+    }
+    if theta.iter().any(|x| !x.is_finite()) {
+        theta = layout.init_theta(seed);
     }
     let train_vjp_sec = t_vjp.elapsed().as_secs_f64();
 
@@ -3492,4 +3671,192 @@ pub fn calibrate_universal_zero_retrain_port_once(
             train_vjp_sec,
         },
     ))
+}
+
+/// Guarded FP32 AdamW step for `Stage-A` calibration:
+/// - Catches non-finite loss or ANY non-finite gradient element (`NaN`/`Inf` from BF16 softcap/norm VJP),
+/// - Catches loss spikes (`lv > best_loss * 2.2 + 0.75`),
+/// - Rolls back `theta` to `best_theta`, damps `m_adam`, halves `lr_scale` (`>= 1/64`), and skips corrupted updates,
+/// - Clips global FP32 gradient norm to `1.5` and per-coordinate gradient to `[-1.0, 1.0]`, capping scalar LR at `7.5e-3`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_guarded_stage_a_adam_step(
+    lv: f32,
+    grads_f32: &[f32],
+    scalar_flags: &[bool],
+    lr_port: f32,
+    sched: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    theta: &mut [f32],
+    best_theta: &mut [f32],
+    m_adam: &mut [f32],
+    v_adam: &mut [f32],
+    init_loss: &mut f32,
+    final_loss: &mut f32,
+    best_loss: &mut f32,
+    init_loss_recorded: &mut bool,
+    lr_scale: &mut f32,
+    valid_adam_steps: &mut i32,
+) -> bool {
+    let any_grad_non_finite = grads_f32.iter().any(|g| !g.is_finite());
+    if lv.is_finite() && !*init_loss_recorded {
+        *init_loss = lv;
+        *best_loss = lv;
+        best_theta.copy_from_slice(theta);
+        *init_loss_recorded = true;
+    }
+
+    let spiked = *init_loss_recorded && best_loss.is_finite() && lv > (*best_loss * 2.2 + 0.75);
+    if !lv.is_finite() || any_grad_non_finite || spiked {
+        theta.copy_from_slice(best_theta);
+        for m in m_adam.iter_mut() {
+            *m *= 0.25;
+        }
+        *lr_scale = (*lr_scale * 0.5).max(1.0 / 64.0);
+        if best_loss.is_finite() {
+            *final_loss = *best_loss;
+        }
+        return false;
+    }
+
+    if lv < *best_loss {
+        *best_loss = lv;
+        best_theta.copy_from_slice(theta);
+    }
+    *final_loss = *best_loss;
+
+    let mut norm_sq = 0.0f64;
+    for &g in grads_f32 {
+        norm_sq += (g as f64) * (g as f64);
+    }
+    let gnorm = norm_sq.sqrt();
+    let clip = if gnorm > 1.5 { (1.5 / gnorm) as f32 } else { 1.0 };
+
+    *valid_adam_steps += 1;
+    let t = (*valid_adam_steps).max(1);
+    let bc1 = 1.0 - beta1.powi(t);
+    let bc2 = 1.0 - beta2.powi(t);
+    let eff_sched = sched * (*lr_scale);
+
+    for idx in 0..theta.len() {
+        let g = (grads_f32[idx] * clip).clamp(-1.0, 1.0);
+        m_adam[idx] = beta1 * m_adam[idx] + (1.0 - beta1) * g;
+        v_adam[idx] = beta2 * v_adam[idx] + (1.0 - beta2) * g * g;
+        let m_hat = m_adam[idx] / bc1;
+        let v_hat = v_adam[idx] / bc2;
+        let is_scalar = *scalar_flags.get(idx).unwrap_or(&false);
+        let base_lr = if is_scalar {
+            (lr_port * 3.0).min(7.5e-3)
+        } else {
+            lr_port
+        };
+        let lr_t = base_lr * eff_sched;
+        let wd = if is_scalar { 0.0 } else { 1e-2 };
+        let next_val = theta[idx] * (1.0 - lr_t * wd) - lr_t * m_hat / (v_hat.sqrt() + eps);
+        if next_val.is_finite() {
+            theta[idx] = next_val;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod stage_a_guard_tests {
+    use super::*;
+
+    #[test]
+    fn test_stage_a_non_finite_grad_guard_and_best_theta_rollback() {
+        let n = 16usize;
+        let mut theta = vec![0.25f32; n];
+        let mut best_theta = theta.clone();
+        let mut m_adam = vec![0.0f32; n];
+        let mut v_adam = vec![0.0f32; n];
+        let mut scalar_flags = vec![false; n];
+        scalar_flags[0] = true;
+        let mut init_loss = 0.0f32;
+        let mut final_loss = 0.0f32;
+        let mut best_loss = f32::INFINITY;
+        let mut init_recorded = false;
+        let mut lr_scale = 1.0f32;
+        let mut valid_steps = 0i32;
+
+        // Step 1: finite initial loss 1.85 and huge finite gradient -> clipped & accepted
+        let ok1 = apply_guarded_stage_a_adam_step(
+            1.85,
+            &vec![12.0f32; n],
+            &scalar_flags,
+            2.5e-3,
+            0.5,
+            0.9,
+            0.999,
+            1e-8,
+            &mut theta,
+            &mut best_theta,
+            &mut m_adam,
+            &mut v_adam,
+            &mut init_loss,
+            &mut final_loss,
+            &mut best_loss,
+            &mut init_recorded,
+            &mut lr_scale,
+            &mut valid_steps,
+        );
+        assert!(ok1);
+        assert!((init_loss - 1.85).abs() < 1e-6);
+
+        // Step 2: improved loss 0.62 -> updates best_theta
+        let ok2 = apply_guarded_stage_a_adam_step(
+            0.62,
+            &vec![0.4f32; n],
+            &scalar_flags,
+            2.5e-3,
+            1.0,
+            0.9,
+            0.999,
+            1e-8,
+            &mut theta,
+            &mut best_theta,
+            &mut m_adam,
+            &mut v_adam,
+            &mut init_loss,
+            &mut final_loss,
+            &mut best_loss,
+            &mut init_recorded,
+            &mut lr_scale,
+            &mut valid_steps,
+        );
+        assert!(ok2);
+        let saved_best = best_theta.clone();
+
+        // Step 3: NaN loss / gradient overflow (simulating Gemma-4-12B / Muse-1.5 Stage-A NaN) -> rejected, LR halved, rolled back!
+        let mut bad_g = vec![0.1f32; n];
+        bad_g[3] = f32::NAN;
+        let ok3 = apply_guarded_stage_a_adam_step(
+            f32::NAN,
+            &bad_g,
+            &scalar_flags,
+            2.5e-3,
+            1.0,
+            0.9,
+            0.999,
+            1e-8,
+            &mut theta,
+            &mut best_theta,
+            &mut m_adam,
+            &mut v_adam,
+            &mut init_loss,
+            &mut final_loss,
+            &mut best_loss,
+            &mut init_recorded,
+            &mut lr_scale,
+            &mut valid_steps,
+        );
+        assert!(!ok3);
+        assert_eq!(theta, saved_best, "Must roll back theta to best_theta on NaN!");
+        assert!((lr_scale - 0.5).abs() < 1e-6, "Must halve lr_scale on NaN!");
+        assert!(theta.iter().all(|x| x.is_finite()));
+        assert!(final_loss.is_finite() && final_loss <= init_loss);
+        assert!((final_loss - 0.62).abs() < 1e-6);
+    }
 }

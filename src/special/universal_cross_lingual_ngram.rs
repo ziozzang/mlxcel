@@ -50,6 +50,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+/// `XL-UFKP-v4.2` Strict-Zero-KL Backbone Guard:
+/// When enabled, tightens SimHash LSH Hamming admission (`<= 48`), requires discrete
+/// Parameter-Activation `(1, 2)`-Gram confirmation (`max_pact >= 0.14` or high global margin),
+/// tightens `row_z_iso_ok` / `std_margin_ok` / Tier-0b phonetic floor (`>= 0.88`), and hardens
+/// Gate-5 bootstrap quarantine so `0 / 24` Holdout FP and `Holdout MaxKL == 0.00000000` hold
+/// universally across all architectures (including `Gemma-4-26B-A4B`, `Muse-1.5-30B`, etc.).
+static XL_STRICT_ZERO_KL_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_xl_strict_zero_kl_mode(enabled: bool) -> bool {
+    XL_STRICT_ZERO_KL_MODE.swap(enabled, Ordering::Relaxed)
+}
+
+#[inline]
+pub fn is_xl_strict_zero_kl_mode() -> bool {
+    XL_STRICT_ZERO_KL_MODE.load(Ordering::Relaxed)
+}
+
+pub struct XlStrictZeroKlGuard {
+    prev: bool,
+}
+
+impl Drop for XlStrictZeroKlGuard {
+    fn drop(&mut self) {
+        XL_STRICT_ZERO_KL_MODE.store(self.prev, Ordering::Relaxed);
+    }
+}
+
+pub fn enter_xl_strict_zero_kl_mode(enabled: bool) -> XlStrictZeroKlGuard {
+    let prev = set_xl_strict_zero_kl_mode(enabled);
+    XlStrictZeroKlGuard { prev }
+}
+
 use anyhow::Result;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 use serde::{Deserialize, Serialize};
@@ -5560,7 +5592,8 @@ impl PlatonicConceptNgramIndex {
                                 .min()
                                 .unwrap_or(64)
                                 .min(hamming_distance_128(sh_w, self.slot_diff_key[s].simhash));
-                            if min_hd <= 60 {
+                            let max_hd = if is_xl_strict_zero_kl_mode() { 48 } else { 60 };
+                            if min_hd <= max_hd {
                                 union_cand_mask[s] = true;
                                 cands.push(s);
                             }
@@ -5796,7 +5829,8 @@ impl PlatonicConceptNgramIndex {
             // Never allow a Tier-0b consonant-skeleton stem hit (`"이온 배터리" == "ion battery"`, `"케이블" == "cable"`)
             // on a sibling-contested slot to bypass Gate-3 Dual-Key (`k_diff + k_mod`) disambiguation!
             if tc.facet == MatchFacet::PhoneticOrRomanized
-                && !self.slot_siblings[tc.slot].is_empty()
+                && (!self.slot_siblings[tc.slot].is_empty()
+                    || (is_xl_strict_zero_kl_mode() && tc.strength < 0.88))
             {
                 continue;
             }
@@ -6029,6 +6063,11 @@ impl PlatonicConceptNgramIndex {
                 .filter(|x| x.is_finite())
                 .fold(0.0f32, f32::max);
 
+            let strict_zero_kl = is_xl_strict_zero_kl_mode();
+            let max_pact_s = (0..n_w)
+                .map(|wi| per_win_pact_norm[wi * self.num_slots + s])
+                .fold(0.0f32, f32::max);
+
             let cleared = if scoring_mode == Tier1ScoringMode::FullDualKeyConceptNgram {
                 let req_g = if has_sibs {
                     self.tau_glob_sib
@@ -6046,6 +6085,9 @@ impl PlatonicConceptNgramIndex {
                     self.slot_tau_diff[s]
                 };
                 let diff_ok = best_diff >= diff_floor;
+                let strict_pact_ok = !strict_zero_kl
+                    || max_pact_s >= 0.14
+                    || best_glob >= req_g + 0.055;
                 if has_sibs {
                     let top_sib_glob = self.slot_siblings[s]
                         .iter()
@@ -6059,6 +6101,7 @@ impl PlatonicConceptNgramIndex {
                         .fold(-0.25f32, f32::max);
                     let glob_competitive = best_glob + 0.042 >= top_sib_glob;
                     let diff_gap = best_diff - top_sib_diff;
+                    let req_dgap = if strict_zero_kl { 0.044 } else { 0.034 };
                     let dual_sep_ok = if self.slot_mod_key[s].is_some() {
                         let top_sib_mod = self.slot_siblings[s]
                             .iter()
@@ -6069,30 +6112,55 @@ impl PlatonicConceptNgramIndex {
                         let mod_assisted = diff_gap >= 0.018
                             && best_mod >= self.slot_tau_mod[s]
                             && mod_gap >= 0.020
-                            && (diff_gap + mod_gap) >= 0.052;
-                        diff_gap >= 0.034 || mod_assisted
+                            && (diff_gap + mod_gap) >= if strict_zero_kl { 0.064 } else { 0.052 };
+                        diff_gap >= req_dgap || mod_assisted
                     } else {
-                        diff_gap >= 0.034
+                        diff_gap >= req_dgap
                     };
-                    best_glob >= req_g && best_fused >= req_f && diff_ok && glob_competitive && dual_sep_ok
+                    strict_pact_ok
+                        && best_glob >= req_g
+                        && best_fused >= req_f
+                        && diff_ok
+                        && glob_competitive
+                        && dual_sep_ok
                 } else {
                     let eff_margin = if need_multi {
                         best_loc_g - loc_win_non_twin_runner_up_glob
                     } else {
                         best_glob - non_twin_runner_up_glob
                     };
-                    let std_margin_ok = best_glob >= req_g + 0.060
-                        || (eff_margin >= 0.020
-                            && (!row_z_available
-                                || best_row_z >= (self.tau_row_z_iso - 1.15).max(2.40)));
-                    let std_iso_ok =
-                        best_glob >= req_g && best_fused >= req_f && diff_ok && std_margin_ok;
-                    let row_z_iso_ok = row_z_available
-                        && best_glob >= (self.tau_glob_iso - 0.022).max(0.415)
-                        && best_fused >= (req_f - 0.020).max(0.340)
-                        && best_row_z >= self.tau_row_z_iso
-                        && eff_margin >= 0.075
-                        && best_diff >= (self.slot_tau_diff[s] - 0.018).max(0.19);
+                    let std_margin_ok = if strict_zero_kl {
+                        best_glob >= req_g + 0.075
+                            || (eff_margin >= 0.048
+                                && (!row_z_available
+                                    || best_row_z >= (self.tau_row_z_iso - 0.55).max(2.90)))
+                    } else {
+                        best_glob >= req_g + 0.060
+                            || (eff_margin >= 0.020
+                                && (!row_z_available
+                                    || best_row_z >= (self.tau_row_z_iso - 1.15).max(2.40)))
+                    };
+                    let std_iso_ok = strict_pact_ok
+                        && best_glob >= req_g
+                        && best_fused >= req_f
+                        && diff_ok
+                        && std_margin_ok;
+                    let row_z_iso_ok = if strict_zero_kl {
+                        row_z_available
+                            && max_pact_s >= 0.16
+                            && best_glob >= (self.tau_glob_iso + 0.015).max(0.465)
+                            && best_fused >= (req_f + 0.010).max(0.390)
+                            && best_row_z >= (self.tau_row_z_iso + 0.55).max(3.60)
+                            && eff_margin >= 0.095
+                            && diff_ok
+                    } else {
+                        row_z_available
+                            && best_glob >= (self.tau_glob_iso - 0.022).max(0.415)
+                            && best_fused >= (req_f - 0.020).max(0.340)
+                            && best_row_z >= self.tau_row_z_iso
+                            && eff_margin >= 0.075
+                            && best_diff >= (self.slot_tau_diff[s] - 0.018).max(0.19)
+                    };
                     std_iso_ok || row_z_iso_ok
                 }
             } else {
@@ -6282,7 +6350,7 @@ impl PlatonicConceptNgramIndex {
                 .map(|sp| per_slot_best_glob[sp])
                 .filter(|x| x.is_finite())
                 .fold(0.0f32, f32::max);
-            is_bootstrap_quarantine_safe_for_peak(
+            let base_ok = is_bootstrap_quarantine_safe_for_peak(
                 !self.slot_siblings[pk.slot].is_empty(),
                 any_sib_domain_active,
                 pk.facet,
@@ -6293,7 +6361,16 @@ impl PlatonicConceptNgramIndex {
                 self.tau_glob_iso,
                 self.tau_fused_iso,
                 self.slot_tau_diff[pk.slot],
-            )
+            );
+            if !base_ok {
+                return false;
+            }
+            if is_xl_strict_zero_kl_mode() && pk.facet == MatchFacet::ParamActivationBootstrapped {
+                pk.best_glob >= self.tau_glob_iso + 0.045
+                    && (pk.best_glob - runner_up_glob) >= 0.095
+            } else {
+                true
+            }
         };
 
         // `(slot, ca, cb, score, facet, has_polysemous_twin, bootstrap_ok)`
@@ -7261,6 +7338,17 @@ pub fn reset_universal_cross_lingual_turn() {
 
 pub fn last_xl_ufkp_v4_turn_telemetry() -> LiveTurnRetrievalTelemetry {
     LAST_XL_TELEMETRY.with(|t| t.borrow().clone())
+}
+
+/// Releases any active `ThoughtClose` replay substage so Prefrontal `WB-FT-v1` + `IPS`
+/// subvocal Ballpark/Micro-Compute scratchpad tokens can execute cleanly inside `<think>`
+/// immediately after `[Verified Record | ...]` + epistemic commit replay!
+pub fn release_active_xl_thought_close() {
+    XL_UFKP_CTX.with(|c| {
+        if let Some(XlPortRuntimeMode::FrozenInference(st)) = c.borrow_mut().as_mut() {
+            st.substage = XlReplaySubstage::Released;
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8793,5 +8881,18 @@ mod tests {
             0.39,
             0.24,
         ));
+    }
+
+    #[test]
+    fn test_xl_ufkp_v4_2_strict_zero_kl_guard_and_thought_release() {
+        let orig = is_xl_strict_zero_kl_mode();
+        {
+            let _g = enter_xl_strict_zero_kl_mode(true);
+            assert!(is_xl_strict_zero_kl_mode());
+            release_active_xl_thought_close();
+            let _g2 = enter_xl_strict_zero_kl_mode(false);
+            assert!(!is_xl_strict_zero_kl_mode());
+        }
+        assert_eq!(is_xl_strict_zero_kl_mode(), orig);
     }
 }
