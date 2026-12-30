@@ -54,6 +54,7 @@ pub mod virtual_python_vm;
 pub mod vision_tap;
 pub mod whitebox_cls_kv_harvester;
 pub mod whitebox_minimal_compute_ft;
+pub mod whitebox_opd_rsi_diffusion;
 
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
