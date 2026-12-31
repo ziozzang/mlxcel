@@ -271,6 +271,62 @@ impl MuseGlimmerTextModel {
         self.norm.forward(&h)
     }
 
+    /// Runs physical top-veneer decapitated band `start_layer..=hub_layer` (`[hub_layer+1..L)`,
+    /// `final_norm`, `softcap`, and `lm_head` skipped), capturing `(h_mid_seq, h_hub_pass1_seq,
+    /// optional_h_hub_microloop_last)` with an optional 1-Token Damped Mid-Core Micro-Loop (`0` output tokens).
+    pub(crate) fn forward_deveneered_hub_and_microloop(
+        &self,
+        h_prefix: &MlxArray,
+        start_layer: usize,
+        mid_layer: usize,
+        hub_layer: usize,
+        microloop_beta: Option<f32>,
+    ) -> (
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        Option<UniquePtr<MlxArray>>,
+    ) {
+        let n_l = self.layers.len();
+        let start = start_layer.min(n_l.saturating_sub(1));
+        let hub = hub_layer.clamp(start, n_l.saturating_sub(1));
+        let mid = mid_layer.clamp(start, hub);
+        let mut caches = self.make_muse_caches();
+        let mut h = mlxcel_core::copy(h_prefix);
+        let mut h_mid_opt: Option<UniquePtr<MlxArray>> = None;
+        for i in start..=hub {
+            h = self.layers[i].forward(&h, &mut caches[i], None);
+            if i == mid {
+                h_mid_opt = Some(mlxcel_core::copy(&h));
+            }
+        }
+        let h_mid = h_mid_opt.unwrap_or_else(|| mlxcel_core::copy(&h));
+        let h_loop_opt = microloop_beta.map(|beta| {
+            let sh = mlxcel_core::array_shape(h_prefix);
+            let (b, s, d) = (sh[0], sh[1], sh[2]);
+            let h_sp_last = mlxcel_core::slice(h_prefix, &[0, s - 1, 0], &[b, s, d]);
+            let h_hb_last = mlxcel_core::slice(&h, &[0, s - 1, 0], &[b, s, d]);
+            let h_in2 = mlxcel_core::add(
+                &mlxcel_core::multiply_scalar(&h_sp_last, 1.0 - beta),
+                &mlxcel_core::multiply_scalar(&h_hb_last, beta),
+            );
+            if crate::special::ple_trainer::is_autograd_active() {
+                let mut h_aug = mlxcel_core::concatenate(h_prefix, &h_in2, 1);
+                let mut caches_aug = self.make_muse_caches();
+                for i in start..=hub {
+                    h_aug = self.layers[i].forward(&h_aug, &mut caches_aug[i], None);
+                }
+                mlxcel_core::slice(&h_aug, &[0, s, 0], &[b, s + 1, d])
+            } else {
+                let mut h2 = h_in2;
+                for i in start..=hub {
+                    h2 = self.layers[i].forward(&h2, &mut caches[i], None);
+                }
+                h2
+            }
+        });
+        (h_mid, h, h_loop_opt)
+    }
+
     /// Projects normalized `[1, N_sup, H]` hidden rows through `lm_head` + `softcap_logits`.
     pub fn logits_from_normed(&self, normed_h: &MlxArray) -> UniquePtr<MlxArray> {
         let logits = self.lm_head.forward(normed_h);

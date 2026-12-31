@@ -5898,6 +5898,172 @@ impl Gemma4TextModel {
         h
     }
 
+    /// Runs physical top-veneer decapitated band `trunk.split_layer..=hub_layer` (`[hub_layer+1..L)`,
+    /// `final_norm`, `softcap(30.0)`, and `262k lm_head` skipped), capturing `(h_mid_seq, h_hub_pass1_seq,
+    /// optional_h_hub_microloop_last)` with an optional 1-Token Damped Mid-Core Micro-Loop (`0` output tokens).
+    pub(crate) fn forward_deveneered_hub_and_microloop(
+        &self,
+        trunk: &Gemma4CachedTrunk,
+        mid_layer: usize,
+        hub_layer: usize,
+        microloop_beta: Option<f32>,
+    ) -> (
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        Option<UniquePtr<MlxArray>>,
+    ) {
+        let n_layers = self.layers.len();
+        let start = trunk.split_layer.min(n_layers.saturating_sub(1));
+        let hub = hub_layer.clamp(start, n_layers.saturating_sub(1));
+        let mid = mid_layer.clamp(start, hub);
+        let b = trunk.batch;
+        let l = trunk.seq_len;
+        let ple_dim = self.config.hidden_size_per_layer_input as i32;
+        let mut h = mlxcel_core::copy(&trunk.h_split);
+        let mut caches = self.make_caches();
+        let (global_mask, sliding_mask) = if l > 1 {
+            text_prefill_masks(
+                self.first_sliding_attention(),
+                &h,
+                &caches,
+                l,
+                self.config.sliding_window as i32,
+            )
+        } else {
+            (None, None)
+        };
+        let mut local_shared_kv: HashMap<usize, (UniquePtr<MlxArray>, UniquePtr<MlxArray>)> =
+            HashMap::new();
+        let mut h_mid_opt: Option<UniquePtr<MlxArray>> = None;
+
+        for i in start..=hub {
+            let layer = &self.layers[i];
+            let mut dummy_cache = SharedKvCachePlaceholder::default();
+            let cache: &mut dyn CacheInterface = match caches[i].as_interface_opt() {
+                Some(c) => c,
+                None => &mut dummy_cache,
+            };
+            let mut shared_kv = None;
+            if layer.self_attn.is_kv_shared_layer
+                && let Some(ref_idx) = layer.self_attn.kv_shared_layer_index
+            {
+                if let Some((k, v)) = local_shared_kv.get(&ref_idx) {
+                    shared_kv = Some((k.as_ref().unwrap(), v.as_ref().unwrap()));
+                } else if let Some((k, v)) = trunk.shared_kv_snapshot.get(&ref_idx) {
+                    shared_kv = Some((k.as_ref().unwrap(), v.as_ref().unwrap()));
+                }
+            }
+            let local_mask = match layer.layer_type.as_str() {
+                "full_attention" => global_mask.as_ref().map(|m| m.as_ref().unwrap()),
+                _ => sliding_mask.as_ref().map(|m| m.as_ref().unwrap()),
+            };
+            let rel_idx = (i - trunk.split_layer) as i32;
+            let layer_input = (ple_dim > 0)
+                .then(|| slice_layer_input(&trunk.base_proj_ple_tail, rel_idx, b, l, ple_dim));
+            let (next_h, stored_kv) =
+                layer.forward(&h, local_mask, cache, layer_input.as_deref(), shared_kv);
+            h = next_h;
+            if let Some((keys, values)) = stored_kv {
+                local_shared_kv.insert(i, (keys, values));
+            }
+            if i == mid {
+                h_mid_opt = Some(mlxcel_core::copy(&h));
+            }
+        }
+        let h_mid = h_mid_opt.unwrap_or_else(|| mlxcel_core::copy(&h));
+
+        let h_loop_opt = microloop_beta.map(|beta| {
+            let d = mlxcel_core::array_shape(&trunk.h_split)[2];
+            let h_sp_last = mlxcel_core::slice(&trunk.h_split, &[0, l - 1, 0], &[b, l, d]);
+            let h_hb_last = mlxcel_core::slice(&h, &[0, l - 1, 0], &[b, l, d]);
+            let h_in2 = mlxcel_core::add(
+                &mlxcel_core::multiply_scalar(&h_sp_last, 1.0 - beta),
+                &mlxcel_core::multiply_scalar(&h_hb_last, beta),
+            );
+            if crate::special::ple_trainer::is_autograd_active() {
+                let l_aug = l + 1;
+                let mut h_aug = mlxcel_core::concatenate(&trunk.h_split, &h_in2, 1);
+                let mut caches_aug = self.make_caches();
+                let (g_mask_aug, s_mask_aug) = text_prefill_masks(
+                    self.first_sliding_attention(),
+                    &h_aug,
+                    &caches_aug,
+                    l_aug,
+                    self.config.sliding_window as i32,
+                );
+                let mut local_shared_aug: HashMap<usize, (UniquePtr<MlxArray>, UniquePtr<MlxArray>)> =
+                    HashMap::new();
+                for i in start..=hub {
+                    let layer = &self.layers[i];
+                    let mut dummy_cache = SharedKvCachePlaceholder::default();
+                    let cache: &mut dyn CacheInterface = match caches_aug[i].as_interface_opt() {
+                        Some(c) => c,
+                        None => &mut dummy_cache,
+                    };
+                    let mut ext_shared_hold: Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> = None;
+                    let mut shared_kv = None;
+                    if layer.self_attn.is_kv_shared_layer
+                        && let Some(ref_idx) = layer.self_attn.kv_shared_layer_index
+                    {
+                        if let Some((k, v)) = local_shared_aug.get(&ref_idx) {
+                            shared_kv = Some((k.as_ref().unwrap(), v.as_ref().unwrap()));
+                        } else if let Some((k, v)) = trunk.shared_kv_snapshot.get(&ref_idx) {
+                            let ks = mlxcel_core::array_shape(k);
+                            let k_last = mlxcel_core::slice(k, &[0, 0, l - 1, 0], &[ks[0], ks[1], l, ks[3]]);
+                            let v_last = mlxcel_core::slice(v, &[0, 0, l - 1, 0], &[ks[0], ks[1], l, ks[3]]);
+                            ext_shared_hold = Some((
+                                mlxcel_core::concatenate(k, &k_last, 2),
+                                mlxcel_core::concatenate(v, &v_last, 2),
+                            ));
+                            if let Some((ref ke, ref ve)) = ext_shared_hold {
+                                shared_kv = Some((ke.as_ref().unwrap(), ve.as_ref().unwrap()));
+                            }
+                        }
+                    }
+                    let local_mask = match layer.layer_type.as_str() {
+                        "full_attention" => g_mask_aug.as_ref().map(|m| m.as_ref().unwrap()),
+                        _ => s_mask_aug.as_ref().map(|m| m.as_ref().unwrap()),
+                    };
+                    let rel_idx = (i - trunk.split_layer) as i32;
+                    let li_aug = (ple_dim > 0).then(|| {
+                        let full_li =
+                            slice_layer_input(&trunk.base_proj_ple_tail, rel_idx, b, l, ple_dim);
+                        let li_last =
+                            mlxcel_core::slice(&full_li, &[0, l - 1, 0], &[b, l, ple_dim]);
+                        mlxcel_core::concatenate(&full_li, &li_last, 1)
+                    });
+                    let (next_h_aug, stored_kv) =
+                        layer.forward(&h_aug, local_mask, cache, li_aug.as_deref(), shared_kv);
+                    h_aug = next_h_aug;
+                    if let Some((keys, values)) = stored_kv {
+                        local_shared_aug.insert(i, (keys, values));
+                    }
+                }
+                mlxcel_core::slice(&h_aug, &[0, l, 0], &[b, l_aug, d])
+            } else {
+                let mut h2 = h_in2;
+                for i in start..=hub {
+                    let layer = &self.layers[i];
+                    let mut dummy_cache = SharedKvCachePlaceholder::default();
+                    let cache: &mut dyn CacheInterface = match caches[i].as_interface_opt() {
+                        Some(c) => c,
+                        None => &mut dummy_cache,
+                    };
+                    let rel_idx = (i - trunk.split_layer) as i32;
+                    let ple_1 = (ple_dim > 0).then(|| {
+                        let full_li =
+                            slice_layer_input(&trunk.base_proj_ple_tail, rel_idx, b, l, ple_dim);
+                        mlxcel_core::slice(&full_li, &[0, l - 1, 0], &[b, l, ple_dim])
+                    });
+                    let (next_h2, _) = layer.forward(&h2, None, cache, ple_1.as_deref(), None);
+                    h2 = next_h2;
+                }
+                h2
+            }
+        });
+        (h_mid, h, h_loop_opt)
+    }
+
     /// Full-stack (`0..num_layers`) differentiable pre-norm forward pass for autograd benchmarks.
     pub(crate) fn forward_pre_norm_for_autograd(
         &self,

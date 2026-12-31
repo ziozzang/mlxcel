@@ -1338,6 +1338,122 @@ impl Qwen4ExpModel {
         self.collapse_streams(&hidden, false)
     }
 
+    /// Runs physical top-veneer decapitated band `start_layer..=hub_layer` (`[hub_layer+1..L)`,
+    /// final `norm`, and `lm_head` skipped), returning collapsed `[B, L, hidden]` states at
+    /// `(mid_layer, hub_layer)` plus an optional 1-Token Damped Mid-Core Micro-Loop state (`[B, 1, hidden]`).
+    pub(crate) fn forward_deveneered_hub_and_microloop(
+        &self,
+        prefix_streams: &MlxArray,
+        host_tokens: Option<&[Vec<i64>]>,
+        start_layer: usize,
+        mid_layer: usize,
+        hub_layer: usize,
+        microloop_beta: Option<f32>,
+    ) -> (
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        Option<UniquePtr<MlxArray>>,
+    ) {
+        let n_l = self.layers.len();
+        let start = start_layer.min(n_l.saturating_sub(1));
+        let hub = hub_layer.clamp(start, n_l.saturating_sub(1));
+        let mid = mid_layer.clamp(start, hub);
+        let shape = mlxcel_core::array_shape(prefix_streams);
+        let (batch, seq_len, stream_dim) = (shape[0], shape[1], shape[2]);
+        let positions = Self::text_positions(batch, seq_len, 0);
+        let rope = RopeContext::new(&self.mrope, positions);
+        let mut caches = self.make_internal_caches();
+        let mut hidden = mlxcel_core::copy(prefix_streams);
+        let mut h_mid_opt: Option<UniquePtr<MlxArray>> = None;
+        for layer_idx in start..=hub {
+            hidden = self.layers[layer_idx].forward_captured(
+                hidden,
+                host_tokens,
+                &mut caches[layer_idx],
+                &rope,
+                None,
+            );
+            if layer_idx == mid {
+                h_mid_opt = Some(self.collapse_streams(&hidden, false));
+            }
+        }
+        let h_hub = self.collapse_streams(&hidden, false);
+        let h_mid = h_mid_opt.unwrap_or_else(|| mlxcel_core::copy(&h_hub));
+
+        let h_loop_opt = microloop_beta.map(|beta| {
+            let s_sp_last = mlxcel_core::slice(
+                prefix_streams,
+                &[0, seq_len - 1, 0],
+                &[batch, seq_len, stream_dim],
+            );
+            let s_hb_last = mlxcel_core::slice(
+                &hidden,
+                &[0, seq_len - 1, 0],
+                &[batch, seq_len, stream_dim],
+            );
+            let s_in2 = mlxcel_core::add(
+                &mlxcel_core::multiply_scalar(&s_sp_last, 1.0 - beta),
+                &mlxcel_core::multiply_scalar(&s_hb_last, beta),
+            );
+            if crate::special::ple_trainer::is_autograd_active() {
+                // Under `is_autograd_active()`, `QsaAttention` bypasses `kv.update_and_fetch` and runs
+                // pure full-sequence `differentiable_causal_sdpa`; concatenating `s_in2` at position `seq_len`
+                // computes the exact causal `[0..=seq_len]` re-entry output in pure differentiable MLX!
+                let s_aug = mlxcel_core::concatenate(prefix_streams, &s_in2, 1);
+                let pos_aug = Self::text_positions(batch, seq_len + 1, 0);
+                let rope_aug = RopeContext::new(&self.mrope, pos_aug);
+                let aug_toks = host_tokens.map(|ht| {
+                    ht.iter()
+                        .map(|row| {
+                            let mut r = row.clone();
+                            r.push(*row.last().unwrap_or(&0));
+                            r
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let mut caches_aug = self.make_internal_caches();
+                let mut h_aug = s_aug;
+                for layer_idx in start..=hub {
+                    h_aug = self.layers[layer_idx].forward_captured(
+                        h_aug,
+                        aug_toks.as_deref(),
+                        &mut caches_aug[layer_idx],
+                        &rope_aug,
+                        None,
+                    );
+                }
+                let s2_last = mlxcel_core::slice(
+                    &h_aug,
+                    &[0, seq_len, 0],
+                    &[batch, seq_len + 1, stream_dim],
+                );
+                self.collapse_streams(&s2_last, false)
+            } else {
+                // At inference (`!is_autograd_active()`), execute a true `1`-token GEMV pass (`seq_len = 1`)
+                // directly against the populated `caches[start..=hub]` (`0` redundant prefix work!).
+                let pos_1 = Self::text_positions(batch, 1, seq_len);
+                let rope_1 = RopeContext::new(&self.mrope, pos_1);
+                let tok_1 = host_tokens.map(|ht| {
+                    ht.iter()
+                        .map(|row| vec![*row.last().unwrap_or(&0)])
+                        .collect::<Vec<_>>()
+                });
+                let mut s2 = s_in2;
+                for layer_idx in start..=hub {
+                    s2 = self.layers[layer_idx].forward_captured(
+                        s2,
+                        tok_1.as_deref(),
+                        &mut caches[layer_idx],
+                        &rope_1,
+                        None,
+                    );
+                }
+                self.collapse_streams(&s2, false)
+            }
+        });
+        (h_mid, h_hub, h_loop_opt)
+    }
+
     /// Differentiable full-sequence forward pass returning `[1, L, vocab]` logits
     /// with fresh internal caches (for native in-server MLX VJP training).
     pub(crate) fn forward_logits_for_training(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
